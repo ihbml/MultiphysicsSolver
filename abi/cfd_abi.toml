@@ -1,6 +1,6 @@
 # Single-Source C-ABI Schema (Blueprint §3.1)
 abi_version = 2
-solver_abi_version = 1
+solver_abi_version = 2
 
 [struct.MeshingConfigC]
 size = 120
@@ -42,7 +42,7 @@ INVARIANT_VIOLATED = -20
 ABI_MISMATCH = -30
 
 [solver_struct.SolverConfigC]
-size = 112
+size = 224
 fields = [
   ["coupling_mode", "i32", 0],
   ["max_iters", "i32", 4],
@@ -62,6 +62,16 @@ fields = [
   ["kappa", "f64", 88],
   ["tol_rel", "f64", 96],
   ["linear_tol", "f64", 104],
+  ["anderson_m", "i32", 112],
+  ["gcro_dr_k", "i32", 116],
+  ["preconditioner_mode", "i32", 120],
+  ["enable_mrf", "i32", 124],
+  ["mrf_omega", "f64[3]", 128],
+  ["mrf_origin", "f64[3]", 152],
+  ["pseudo_cfl", "f64", 176],
+  ["beta_thermal", "f64", 184],
+  ["gravity", "f64[3]", 192],
+  ["t_ref", "f64", 216],
 ]
 
 [solver_struct.SolverPatchBcC]
@@ -81,7 +91,7 @@ fields = [
 ]
 
 [solver_struct.SolverReportC]
-size = 96
+size = 112
 fields = [
   ["status", "i32", 0],
   ["iterations", "i32", 4],
@@ -97,4 +107,7 @@ fields = [
   ["max_continuity_err", "f64", 72],
   ["elapsed_ms", "f64", 80],
   ["mass_imbalance", "f64", 88],
+  ["linear_iters_total", "i32", 96],
+  ["aa_steps_accepted", "i32", 100],
+  ["final_cfl", "f64", 104],
 ]

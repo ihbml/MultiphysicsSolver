@@ -155,7 +155,7 @@ def test_solver_abi_and_invalid_inputs() -> None:
     s_res = verify_solver_abi_against_schema(require_dll=True)
     assert m_res["native_checked"] is True
     assert s_res["native_checked"] is True
-    assert s_res["solver_abi_version"] == 1
+    assert s_res["solver_abi_version"] == 2
 
     pts, cells = _make_structured_hex(2, 2, 2)
     mesh = compute_difvm_topology_native(pts, cells)
@@ -179,10 +179,9 @@ def test_solver_abi_and_invalid_inputs() -> None:
     with pytest.raises(RuntimeError, match="INVARIANT_VIOLATED|FaceClass::invalid|d\\.S"):
         NativeFVMSolver.solve_flow(bad_mesh, config=NativeSolverConfig(max_iters=2))
 
-    # Reserved Coupled modes must cleanly report Sprint 2.5B boundary
-    for mode in (SolverCouplingMode.COUPLED_4X4, SolverCouplingMode.COUPLED_5X5):
-        with pytest.raises(RuntimeError, match="Sprint 2\\.5B"):
-            NativeFVMSolver.solve_flow(mesh, config=NativeSolverConfig(coupling_mode=mode))
+    # Out-of-range coupling mode must cleanly fail with INVALID_ARGUMENT
+    with pytest.raises(RuntimeError, match="Invalid coupling_mode"):
+        NativeFVMSolver.solve_flow(mesh, config=NativeSolverConfig(coupling_mode=99))
 
 
 def test_msvc_complex_step_and_dual_ad_parity() -> None:

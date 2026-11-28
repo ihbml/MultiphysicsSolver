@@ -23,12 +23,24 @@ class SolverCouplingMode(IntEnum):
     PIMPLE = 2
     COUPLED_4X4 = 3
     COUPLED_5X5 = 4
+    JFNK_COUPLED = 5
 
 
 class SolverLinearMode(IntEnum):
     AMG_IR_FGMRES = 0
     AMG_BICGSTAB = 1
     AMG_PCG = 2
+    GCRO_DR = 3
+    BLOCK_PCD_FGMRES = 4
+    CPR_FGMRES = 5
+
+
+class SolverPreconditionerMode(IntEnum):
+    AUTO = 0
+    BLOCK_JACOBI = 1
+    PCD_SCHUR = 2
+    CPR_2STAGE = 3
+    SIMPLE_RIGHT = 4
 
 
 class SolverPatchBcType(IntEnum):
@@ -68,6 +80,16 @@ class SolverConfigC(ctypes.Structure):
         ("kappa", ctypes.c_double),
         ("tol_rel", ctypes.c_double),
         ("linear_tol", ctypes.c_double),
+        ("anderson_m", ctypes.c_int32),
+        ("gcro_dr_k", ctypes.c_int32),
+        ("preconditioner_mode", ctypes.c_int32),
+        ("enable_mrf", ctypes.c_int32),
+        ("mrf_omega", ctypes.c_double * 3),
+        ("mrf_origin", ctypes.c_double * 3),
+        ("pseudo_cfl", ctypes.c_double),
+        ("beta_thermal", ctypes.c_double),
+        ("gravity", ctypes.c_double * 3),
+        ("t_ref", ctypes.c_double),
     ]
 
 
@@ -103,6 +125,9 @@ class SolverReportC(ctypes.Structure):
         ("max_continuity_err", ctypes.c_double),
         ("elapsed_ms", ctypes.c_double),
         ("mass_imbalance", ctypes.c_double),
+        ("linear_iters_total", ctypes.c_int32),
+        ("aa_steps_accepted", ctypes.c_int32),
+        ("final_cfl", ctypes.c_double),
     ]
 
 
@@ -143,7 +168,7 @@ def _verify_solver_abi(dll: ctypes.CDLL) -> None:
     if not raw:
         raise RuntimeError("cfd_solver_abi_layout_json() returned NULL")
     layout = json.loads(raw.decode("utf-8"))
-    if int(layout.get("solver_abi_version", -1)) != 1:
+    if int(layout.get("solver_abi_version", -1)) != 2:
         raise RuntimeError(f"Unsupported solver_abi_version={layout.get('solver_abi_version')}")
 
     structs = layout["structs"]
@@ -165,6 +190,9 @@ def _bind_signatures(dll: ctypes.CDLL) -> None:
 
     dll.cfd_solver_verify_ad_complex_step.restype = ctypes.c_int32
     dll.cfd_solver_verify_ad_complex_step.argtypes = [ctypes.POINTER(ctypes.c_double)]
+
+    dll.cfd_solver_verify_jfnk_jvp_complex_step.restype = ctypes.c_int32
+    dll.cfd_solver_verify_jfnk_jvp_complex_step.argtypes = [ctypes.POINTER(ctypes.c_double)]
 
     dll.cfd_solver_run_scalar_mms.restype = ctypes.c_int32
     dll.cfd_solver_run_scalar_mms.argtypes = [
@@ -248,9 +276,19 @@ class NativeSolverConfig:
     kappa: float = 0.025
     tol_rel: float = 1e-6
     linear_tol: float = 1e-10
+    anderson_m: int = 0
+    gcro_dr_k: int = 8
+    preconditioner_mode: SolverPreconditionerMode = SolverPreconditionerMode.AUTO
+    enable_mrf: bool = False
+    mrf_omega: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    mrf_origin: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    pseudo_cfl: float = 50.0
+    beta_thermal: float = 0.0
+    gravity: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    t_ref: float = 300.0
 
     def to_c(self) -> SolverConfigC:
-        return SolverConfigC(
+        c = SolverConfigC(
             coupling_mode=int(self.coupling_mode),
             max_iters=int(self.max_iters),
             piso_correctors=int(self.piso_correctors),
@@ -269,7 +307,30 @@ class NativeSolverConfig:
             kappa=float(self.kappa),
             tol_rel=float(self.tol_rel),
             linear_tol=float(self.linear_tol),
+            anderson_m=int(self.anderson_m),
+            gcro_dr_k=int(self.gcro_dr_k),
+            preconditioner_mode=int(self.preconditioner_mode),
+            enable_mrf=1 if self.enable_mrf else 0,
+            pseudo_cfl=float(self.pseudo_cfl),
+            beta_thermal=float(self.beta_thermal),
+            t_ref=float(self.t_ref),
         )
+        c.mrf_omega[0], c.mrf_omega[1], c.mrf_omega[2] = (
+            float(self.mrf_omega[0]),
+            float(self.mrf_omega[1]),
+            float(self.mrf_omega[2]),
+        )
+        c.mrf_origin[0], c.mrf_origin[1], c.mrf_origin[2] = (
+            float(self.mrf_origin[0]),
+            float(self.mrf_origin[1]),
+            float(self.mrf_origin[2]),
+        )
+        c.gravity[0], c.gravity[1], c.gravity[2] = (
+            float(self.gravity[0]),
+            float(self.gravity[1]),
+            float(self.gravity[2]),
+        )
+        return c
 
 
 @dataclass
@@ -322,6 +383,9 @@ class SolverResult:
     max_continuity_err: float
     elapsed_ms: float
     mass_imbalance: float
+    linear_iters_total: int = 0
+    aa_steps_accepted: int = 0
+    final_cfl: float = 0.0
     u: Optional[np.ndarray] = None
     p: Optional[np.ndarray] = None
     t: Optional[np.ndarray] = None
@@ -345,6 +409,9 @@ class SolverResult:
             max_continuity_err=float(rep.max_continuity_err),
             elapsed_ms=float(rep.elapsed_ms),
             mass_imbalance=float(rep.mass_imbalance),
+            linear_iters_total=int(rep.linear_iters_total),
+            aa_steps_accepted=int(rep.aa_steps_accepted),
+            final_cfl=float(rep.final_cfl),
             **fields,
         )
 
@@ -400,6 +467,15 @@ class NativeFVMSolver:
         assert dll is not None
         out = ctypes.c_double(0.0)
         rc = dll.cfd_solver_verify_ad_complex_step(ctypes.byref(out))
+        _raise_on_status(dll, int(rc))
+        return float(out.value)
+
+    @staticmethod
+    def verify_jfnk_jvp_complex_step() -> float:
+        dll = get_solver_dll(strict_native=True)
+        assert dll is not None
+        out = ctypes.c_double(0.0)
+        rc = dll.cfd_solver_verify_jfnk_jvp_complex_step(ctypes.byref(out))
         _raise_on_status(dll, int(rc))
         return float(out.value)
 

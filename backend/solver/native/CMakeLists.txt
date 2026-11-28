@@ -28,6 +28,8 @@ add_library(cfd_solver_native SHARED
     src/cfd_solver_native.cpp
     src/fvm_scalar_mms.cpp
     src/simple_piso_solver.cpp
+    src/coupled_solver.cpp
+    src/jfnk_solver.cpp
 )
 
 target_link_libraries(cfd_solver_native PRIVATE OpenMP::OpenMP_CXX)

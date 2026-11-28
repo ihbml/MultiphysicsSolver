@@ -30,13 +30,25 @@ enum SolverCouplingMode {
     SOLVER_MODE_PISO = 1,
     SOLVER_MODE_PIMPLE = 2,
     SOLVER_MODE_COUPLED_4X4 = 3,
-    SOLVER_MODE_COUPLED_5X5 = 4
+    SOLVER_MODE_COUPLED_5X5 = 4,
+    SOLVER_MODE_JFNK_COUPLED = 5
 };
 
 enum SolverLinearMode {
     LINEAR_AMG_IR_FGMRES = 0,
     LINEAR_AMG_BICGSTAB = 1,
-    LINEAR_AMG_PCG = 2
+    LINEAR_AMG_PCG = 2,
+    LINEAR_GCRO_DR = 3,
+    LINEAR_BLOCK_PCD_FGMRES = 4,
+    LINEAR_CPR_FGMRES = 5
+};
+
+enum SolverPreconditionerMode {
+    PRECOND_AUTO = 0,
+    PRECOND_BLOCK_JACOBI = 1,
+    PRECOND_PCD_SCHUR = 2,
+    PRECOND_CPR_2STAGE = 3,
+    PRECOND_SIMPLE_RIGHT = 4
 };
 
 enum SolverPatchBcType {
@@ -75,6 +87,16 @@ typedef struct {
     double kappa;
     double tol_rel;
     double linear_tol;
+    int32_t anderson_m;
+    int32_t gcro_dr_k;
+    int32_t preconditioner_mode;
+    int32_t enable_mrf;
+    double mrf_omega[3];
+    double mrf_origin[3];
+    double pseudo_cfl;
+    double beta_thermal;
+    double gravity[3];
+    double t_ref;
 } SolverConfigC;
 
 typedef struct {
@@ -106,11 +128,15 @@ typedef struct {
     double max_continuity_err;
     double elapsed_ms;
     double mass_imbalance;
+    int32_t linear_iters_total;
+    int32_t aa_steps_accepted;
+    double final_cfl;
 } SolverReportC;
 
 CFD_SOLVER_API const char* cfd_solver_abi_layout_json(void);
 CFD_SOLVER_API const char* cfd_solver_last_error(void);
 CFD_SOLVER_API int32_t cfd_solver_verify_ad_complex_step(double* max_err_out);
+CFD_SOLVER_API int32_t cfd_solver_verify_jfnk_jvp_complex_step(double* max_err_out);
 
 CFD_SOLVER_API int32_t cfd_solver_run_scalar_mms(
     int64_t n_cells,

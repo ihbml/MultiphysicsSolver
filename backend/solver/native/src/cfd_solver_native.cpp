@@ -9,17 +9,22 @@
 #include <stdexcept>
 #include <string>
 
-static_assert(sizeof(SolverConfigC) == 112, "SolverConfigC size mismatch");
+static_assert(sizeof(SolverConfigC) == 224, "SolverConfigC size mismatch");
 static_assert(offsetof(SolverConfigC, dt) == 32, "SolverConfigC.dt offset mismatch");
 static_assert(offsetof(SolverConfigC, linear_tol) == 104, "SolverConfigC.linear_tol offset mismatch");
+static_assert(offsetof(SolverConfigC, anderson_m) == 112, "SolverConfigC.anderson_m offset mismatch");
+static_assert(offsetof(SolverConfigC, mrf_omega) == 128, "SolverConfigC.mrf_omega offset mismatch");
+static_assert(offsetof(SolverConfigC, t_ref) == 216, "SolverConfigC.t_ref offset mismatch");
 
 static_assert(sizeof(SolverPatchBcC) == 112, "SolverPatchBcC size mismatch");
 static_assert(offsetof(SolverPatchBcC, u_val) == 24, "SolverPatchBcC.u_val offset mismatch");
 static_assert(offsetof(SolverPatchBcC, name) == 80, "SolverPatchBcC.name offset mismatch");
 
-static_assert(sizeof(SolverReportC) == 96, "SolverReportC size mismatch");
+static_assert(sizeof(SolverReportC) == 112, "SolverReportC size mismatch");
 static_assert(offsetof(SolverReportC, n_seg0_fast) == 16, "SolverReportC.n_seg0_fast offset mismatch");
 static_assert(offsetof(SolverReportC, mass_imbalance) == 88, "SolverReportC.mass_imbalance offset mismatch");
+static_assert(offsetof(SolverReportC, linear_iters_total) == 96, "SolverReportC.linear_iters_total offset mismatch");
+static_assert(offsetof(SolverReportC, final_cfl) == 104, "SolverReportC.final_cfl offset mismatch");
 
 namespace cfd_solver {
 
@@ -63,6 +68,50 @@ int32_t run_flow_impl(
     SolverReportC* report_out
 );
 
+int32_t run_coupled_flow_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* cell_kappa,
+    const int32_t* cell_region,
+    int32_t n_patches,
+    const SolverPatchBcC* patches_in,
+    const SolverConfigC& cfg,
+    double* u_io,
+    double* p_io,
+    double* t_io,
+    double* face_mass_out,
+    SolverReportC* report_out
+);
+
+int32_t run_jfnk_flow_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* cell_kappa,
+    const int32_t* cell_region,
+    int32_t n_patches,
+    const SolverPatchBcC* patches_in,
+    const SolverConfigC& cfg,
+    double* u_io,
+    double* p_io,
+    double* t_io,
+    double* face_mass_out,
+    SolverReportC* report_out
+);
+
+int32_t verify_jfnk_jvp_complex_step_impl(double* max_err_out);
+
 } // namespace cfd_solver
 
 namespace {
@@ -73,20 +122,24 @@ extern "C" {
 
 CFD_SOLVER_API const char* cfd_solver_abi_layout_json(void) {
     static const char* kLayoutJson =
-        "{\"solver_abi_version\":1,\"structs\":{"
-        "\"SolverConfigC\":{\"size\":112,\"offsets\":{"
+        "{\"solver_abi_version\":2,\"structs\":{"
+        "\"SolverConfigC\":{\"size\":224,\"offsets\":{"
         "\"coupling_mode\":0,\"max_iters\":4,\"piso_correctors\":8,\"nonorth_correctors\":12,"
         "\"enable_energy\":16,\"use_wls_grad\":20,\"linear_solver\":24,\"enable_nonorth_corr\":28,"
         "\"dt\":32,\"alpha_u\":40,\"alpha_p\":48,\"alpha_t\":56,\"rho\":64,\"mu\":72,"
-        "\"cp\":80,\"kappa\":88,\"tol_rel\":96,\"linear_tol\":104}},"
+        "\"cp\":80,\"kappa\":88,\"tol_rel\":96,\"linear_tol\":104,"
+        "\"anderson_m\":112,\"gcro_dr_k\":116,\"preconditioner_mode\":120,\"enable_mrf\":124,"
+        "\"mrf_omega\":128,\"mrf_origin\":152,\"pseudo_cfl\":176,\"beta_thermal\":184,"
+        "\"gravity\":192,\"t_ref\":216}},"
         "\"SolverPatchBcC\":{\"size\":112,\"offsets\":{"
         "\"start_face\":0,\"num_faces\":8,\"bc_type\":16,\"t_bc_type\":20,"
         "\"u_val\":24,\"p_val\":48,\"t_val\":56,\"q_val\":64,\"region_id\":72,\"patch_id\":76,\"name\":80}},"
-        "\"SolverReportC\":{\"size\":96,\"offsets\":{"
+        "\"SolverReportC\":{\"size\":112,\"offsets\":{"
         "\"status\":0,\"iterations\":4,\"converged\":8,\"pressure_solves\":12,"
         "\"n_seg0_fast\":16,\"n_seg1_corr\":24,\"n_seg2_halo_fast\":32,\"n_seg3_halo_corr\":40,"
         "\"residual_u\":48,\"residual_p\":56,\"residual_t\":64,\"max_continuity_err\":72,"
-        "\"elapsed_ms\":80,\"mass_imbalance\":88}}"
+        "\"elapsed_ms\":80,\"mass_imbalance\":88,"
+        "\"linear_iters_total\":96,\"aa_steps_accepted\":100,\"final_cfl\":104}}"
         "}}";
     return kLayoutJson;
 }
@@ -156,6 +209,26 @@ CFD_SOLVER_API int32_t cfd_solver_verify_ad_complex_step(double* max_err_out) {
         });
         *max_err_out = std::max(err1, err2);
         return CFD_SOLVER_OK;
+    } catch (const std::exception& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    } catch (...) {
+        g_last_solver_error = "unknown native exception";
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_verify_jfnk_jvp_complex_step(double* max_err_out) {
+    try {
+        g_last_solver_error.clear();
+        if (!max_err_out) {
+            g_last_solver_error = "INVALID_ARGUMENT: null max_err_out";
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        return cfd_solver::verify_jfnk_jvp_complex_step_impl(max_err_out);
+    } catch (const std::domain_error& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVARIANT_VIOLATED;
     } catch (const std::exception& ex) {
         g_last_solver_error = ex.what();
         return CFD_SOLVER_EXCEPTION_OR_OOM;
@@ -236,6 +309,20 @@ CFD_SOLVER_API int32_t cfd_solver_run_flow(
             !face_areas || !cfg || !u_io || !p_io) {
             g_last_solver_error = "INVALID_ARGUMENT: null pointer passed to cfd_solver_run_flow";
             return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        if (cfg->coupling_mode == SOLVER_MODE_COUPLED_4X4 || cfg->coupling_mode == SOLVER_MODE_COUPLED_5X5) {
+            return cfd_solver::run_coupled_flow_impl(
+                n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+                face_centres, face_areas, cell_kappa, cell_region,
+                n_patches, patches, *cfg, u_io, p_io, t_io, face_mass_out, report_out
+            );
+        }
+        if (cfg->coupling_mode == SOLVER_MODE_JFNK_COUPLED) {
+            return cfd_solver::run_jfnk_flow_impl(
+                n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+                face_centres, face_areas, cell_kappa, cell_region,
+                n_patches, patches, *cfg, u_io, p_io, t_io, face_mass_out, report_out
+            );
         }
         return cfd_solver::run_flow_impl(
             n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,

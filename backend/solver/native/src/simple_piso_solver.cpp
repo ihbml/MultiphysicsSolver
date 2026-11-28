@@ -1,6 +1,8 @@
 #include "cfd_solver_abi.h"
+#include "fvm_bc_common.hpp"
 #include "fvm_mesh_layout.hpp"
 #include "fvm_operators.hpp"
+#include "krylov_advanced.hpp"
 #include "linear_solvers.hpp"
 
 #include <algorithm>
@@ -11,47 +13,6 @@
 #include <vector>
 
 namespace cfd_solver {
-
-namespace {
-
-inline double harmonic_kappa(double kp, double kn, double beta) noexcept {
-    const double den = beta * kp + (1.0 - beta) * kn;
-    return (den > 1e-30) ? (kp * kn / den) : 0.0;
-}
-
-inline double directional_mobility(const Vec3& dv, const Vec3& sf) noexcept {
-    const double s_mag2 = std::max(norm2(sf), 1e-30);
-    return (dv.x * sf.x * sf.x + dv.y * sf.y * sf.y + dv.z * sf.z * sf.z) / s_mag2;
-}
-
-struct PatchMap {
-    std::vector<SolverPatchBcC> patches;
-    std::vector<int32_t> face_patch_orig;
-};
-
-inline PatchMap build_patch_map(int64_t n_faces, const int64_t* neighbour, int32_t n_patches, const SolverPatchBcC* patches_in) {
-    PatchMap pm;
-    pm.face_patch_orig.assign(static_cast<size_t>(n_faces), -1);
-    if (n_patches > 0 && patches_in) {
-        pm.patches.assign(patches_in, patches_in + n_patches);
-        for (int32_t pi = 0; pi < n_patches; ++pi) {
-            const int64_t s = pm.patches[static_cast<size_t>(pi)].start_face;
-            const int64_t k = pm.patches[static_cast<size_t>(pi)].num_faces;
-            if (s < 0 || k < 0 || s + k > n_faces) {
-                throw std::invalid_argument("SolverPatchBcC start_face/num_faces out of bounds");
-            }
-            for (int64_t f = s; f < s + k; ++f) {
-                if (neighbour[f] >= 0) {
-                    throw std::invalid_argument("SolverPatchBcC covers an internal face");
-                }
-                pm.face_patch_orig[static_cast<size_t>(f)] = pi;
-            }
-        }
-    }
-    return pm;
-}
-
-} // namespace
 
 int32_t run_flow_impl(
     int64_t n_cells,
@@ -75,9 +36,6 @@ int32_t run_flow_impl(
 ) {
     const auto t0 = std::chrono::steady_clock::now();
 
-    if (cfg.coupling_mode == SOLVER_MODE_COUPLED_4X4 || cfg.coupling_mode == SOLVER_MODE_COUPLED_5X5) {
-        throw std::invalid_argument("Coupled 4x4/5x5 solver mode is scheduled for Sprint 2.5B");
-    }
     if (cfg.coupling_mode < SOLVER_MODE_SIMPLE || cfg.coupling_mode > SOLVER_MODE_PIMPLE) {
         throw std::invalid_argument("Invalid coupling_mode");
     }
@@ -95,19 +53,10 @@ int32_t run_flow_impl(
     );
     const linear::SparsityMap sparsity = linear::build_cell_sparsity(mesh);
 
-    std::vector<int32_t> region(static_cast<size_t>(n_cells), 0);
-    std::vector<double> kappa_cell(static_cast<size_t>(n_cells), cfg.kappa);
+    std::vector<int32_t> region;
+    std::vector<double> kappa_cell;
     bool has_fluid_cells = false;
-    for (int64_t i = 0; i < n_cells; ++i) {
-        if (cell_region) region[static_cast<size_t>(i)] = (cell_region[i] == 0 ? 0 : 1);
-        if (region[static_cast<size_t>(i)] == 0) has_fluid_cells = true;
-        if (cell_kappa) {
-            if (!(cell_kappa[i] > 0.0) || !std::isfinite(cell_kappa[i])) {
-                throw std::invalid_argument("non-positive or non-finite cell_kappa");
-            }
-            kappa_cell[static_cast<size_t>(i)] = cell_kappa[i];
-        }
-    }
+    validate_region_and_kappa(n_cells, cell_region, cell_kappa, cfg.kappa, region, kappa_cell, has_fluid_cells);
 
     std::vector<double> ux(static_cast<size_t>(n_cells), 0.0);
     std::vector<double> uy(static_cast<size_t>(n_cells), 0.0);
@@ -122,24 +71,10 @@ int32_t run_flow_impl(
         if (cfg.enable_energy && t_io) temp[static_cast<size_t>(i)] = t_io[i];
     }
 
-    // Identify whether any OUTLET_PRESSURE boundary exists on fluid domain
-    bool has_fixed_pressure_bc = false;
-    int64_t anchor_cell = -1;
-    for (int64_t i = 0; i < n_cells; ++i) {
-        if (region[static_cast<size_t>(i)] == 0) {
-            anchor_cell = i;
-            break;
-        }
-    }
-    for (int64_t f = 0; f < n_faces; ++f) {
-        const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
-        if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE &&
-            region[static_cast<size_t>(mesh.faces.owner[static_cast<size_t>(f)])] == 0) {
-            has_fixed_pressure_bc = true;
-            break;
-        }
-    }
-    const bool need_anchor = has_fluid_cells && !has_fixed_pressure_bc && anchor_cell >= 0;
+    bool need_anchor = false;
+    const int64_t anchor_cell = find_pressure_anchor_state(
+        n_cells, n_faces, mesh, pm, region, has_fluid_cells, need_anchor
+    );
 
     std::vector<Vec3> d_u(static_cast<size_t>(n_cells));
     std::vector<Vec3> a_p_unrel(static_cast<size_t>(n_cells), Vec3{1.0, 1.0, 1.0});
@@ -240,8 +175,34 @@ int32_t run_flow_impl(
 
     int outer_done = 0;
     int total_p_solves = 0;
+    int total_linear_iters = 0;
     bool converged = false;
     double res_u = 0.0, res_p = 0.0, res_t = 0.0, max_cont_err = 0.0, mass_imb = 0.0;
+    const bool use_aa = is_simple && (cfg.anderson_m > 0);
+    linear::AndersonAccelerator aa(use_aa ? cfg.anderson_m : 0, 1.0);
+    auto pack_aa_state = [&](
+        const std::vector<double>& vx,
+        const std::vector<double>& vy,
+        const std::vector<double>& vz,
+        const std::vector<double>& vp,
+        const std::vector<double>& vfm,
+        const std::vector<double>& vt
+    ) -> std::vector<double> {
+        const size_t n4 = static_cast<size_t>(n_cells);
+        const size_t nf_sz = static_cast<size_t>(n_faces);
+        std::vector<double> out(4 * n4 + nf_sz + (cfg.enable_energy ? n4 : 0), 0.0);
+        for (size_t i = 0; i < n4; ++i) {
+            out[i] = vx[i];
+            out[n4 + i] = vy[i];
+            out[2 * n4 + i] = vz[i];
+            out[3 * n4 + i] = vp[i];
+        }
+        for (size_t f = 0; f < nf_sz; ++f) out[4 * n4 + f] = vfm[f];
+        if (cfg.enable_energy) {
+            for (size_t i = 0; i < n4; ++i) out[4 * n4 + nf_sz + i] = vt[i];
+        }
+        return out;
+    };
 
     std::vector<double> ux_old_t = ux, uy_old_t = uy, uz_old_t = uz, t_old_t = temp;
 
@@ -250,6 +211,7 @@ int32_t run_flow_impl(
         const std::vector<double> uy_prev = uy;
         const std::vector<double> uz_prev = uz;
         const std::vector<double> p_prev = p;
+        const std::vector<double> fm_prev = face_mass;
         const std::vector<double> t_prev = temp;
 
         if (is_piso) {
@@ -389,6 +351,7 @@ int32_t run_flow_impl(
                     throw std::runtime_error("momentum assembly failed in OpenMP region");
                 }
                 const auto srep = linear::solve_bicgstab(mat, rhs, nullptr, std::min(lin_tol, 1e-8), 400, vel_prev_ptrs[comp]);
+                total_linear_iters += srep.iterations;
                 vel_comps[comp] = srep.x;
             }
             ux = std::move(vel_comps[0]);
@@ -546,6 +509,7 @@ int32_t run_flow_impl(
                         }
                     }
                     const auto ps = linear::solve_pressure_system(pmat, prhs, cfg.linear_solver, std::min(lin_tol, 1e-10), 250);
+                    total_linear_iters += ps.iterations;
                     pc = ps.x;
                 }
                 ++total_p_solves;
@@ -697,7 +661,27 @@ int32_t run_flow_impl(
                 trhs[si] = rhs_i;
             }
             const auto ts = linear::solve_bicgstab(tmat, trhs, nullptr, std::min(lin_tol, 1e-10), 600, &temp);
+            total_linear_iters += ts.iterations;
             temp = ts.x;
+        }
+
+        if (use_aa) {
+            const auto x_in = pack_aa_state(ux_prev, uy_prev, uz_prev, p_prev, fm_prev, t_prev);
+            const auto g_out = pack_aa_state(ux, uy, uz, p, face_mass, temp);
+            const auto x_acc = aa.step(x_in, g_out);
+            const size_t n4 = static_cast<size_t>(n_cells);
+            const size_t nf_sz = static_cast<size_t>(n_faces);
+            for (size_t i = 0; i < n4; ++i) {
+                ux[i] = x_acc[i];
+                uy[i] = x_acc[n4 + i];
+                uz[i] = x_acc[2 * n4 + i];
+                p[i] = x_acc[3 * n4 + i];
+            }
+            for (size_t f = 0; f < nf_sz; ++f) face_mass[f] = x_acc[4 * n4 + f];
+            if (cfg.enable_energy) {
+                for (size_t i = 0; i < n4; ++i) temp[i] = x_acc[4 * n4 + nf_sz + i];
+            }
+            if (need_anchor) linear::project_volume_weighted_zero_mean(p, mesh.volume, region, 0);
         }
 
         // Assess outer residuals & continuity error
@@ -774,6 +758,9 @@ int32_t run_flow_impl(
         report_out->max_continuity_err = max_cont_err;
         report_out->elapsed_ms = ms;
         report_out->mass_imbalance = mass_imb;
+        report_out->linear_iters_total = total_linear_iters;
+        report_out->aa_steps_accepted = aa.accepted_steps;
+        report_out->final_cfl = 0.0;
     }
     return CFD_SOLVER_OK;
 }

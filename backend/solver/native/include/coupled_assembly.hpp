@@ -1,0 +1,528 @@
+#pragma once
+
+#include "block_matrix.hpp"
+#include "cfd_solver_abi.h"
+#include "fvm_bc_common.hpp"
+#include "fvm_mesh_layout.hpp"
+#include "fvm_operators.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <vector>
+
+namespace cfd_solver {
+
+template <int B>
+struct CoupledAssemblyResult {
+    linear::BSR<B> bsr;
+    std::vector<double> rhs_defect;
+    std::vector<double> a_diag_steady;
+    std::vector<double> d_mob;
+    std::vector<double> dtau_cell;
+    double steady_res_norm = 0.0;
+};
+
+template <int B>
+inline void assemble_coupled_defect_system(
+    const FvmMeshLayout& mesh,
+    const linear::SparsityMap& sparsity,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const std::vector<double>& kappa_cell,
+    const SolverConfigC& cfg,
+    const std::vector<double>& ux,
+    const std::vector<double>& uy,
+    const std::vector<double>& uz,
+    const std::vector<double>& p,
+    const std::vector<double>& temp,
+    const std::vector<double>& face_mass,
+    const std::vector<double>& d_mob_prev,
+    double cfl_pseudo,
+    int64_t anchor_cell,
+    bool need_anchor,
+    CoupledAssemblyResult<B>& out
+) {
+    const int64_t n_cells = mesh.n_cells;
+    const bool use_nonorth = (cfg.enable_nonorth_corr != 0);
+    const bool enable_mrf = (cfg.enable_mrf != 0);
+    const Vec3 omega{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]};
+    const Vec3 mrf_orig{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]};
+    const Vec3 grav{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
+
+    auto p_bc_eval = [&](int64_t f, double p_i, double& ov) -> ops::ScalarBcKind {
+        const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+        if (pi < 0) return ops::ScalarBcKind::internal;
+        const auto& bc = pm.patches[static_cast<size_t>(pi)];
+        if (bc.bc_type == BC_OUTLET_PRESSURE) {
+            ov = bc.p_val;
+            return ops::ScalarBcKind::dirichlet;
+        }
+        if (bc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+        if (bc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+        if (enable_mrf || cfg.beta_thermal != 0.0) {
+            // One-sided interior WLS preserves non-zero wall pressure gradient under centrifugal/buoyancy forces
+            return ops::ScalarBcKind::empty;
+        }
+        ov = p_i;
+        return ops::ScalarBcKind::neumann_zero;
+    };
+    auto u_bc_eval = [&](int comp) {
+        return [&, comp](int64_t f, double u_i, double& ov) -> ops::ScalarBcKind {
+            const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+            if (pi < 0) return ops::ScalarBcKind::internal;
+            const auto& bc = pm.patches[static_cast<size_t>(pi)];
+            if (bc.bc_type == BC_INLET_VELOCITY || bc.bc_type == BC_MOVING_WALL || bc.bc_type == BC_WALL_NOSLIP) {
+                double uw = (bc.bc_type == BC_WALL_NOSLIP) ? 0.0 : bc.u_val[comp];
+                if (enable_mrf && bc.bc_type == BC_MOVING_WALL) {
+                    const Vec3 u_rot = cross_vec(omega, mesh.fcenter(f) - mrf_orig);
+                    uw += (comp == 0) ? u_rot.x : (comp == 1 ? u_rot.y : u_rot.z);
+                }
+                ov = uw;
+                return ops::ScalarBcKind::dirichlet;
+            }
+            if (bc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+            if (bc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+            ov = u_i;
+            return ops::ScalarBcKind::neumann_zero;
+        };
+    };
+    auto t_bc_eval = [&](int64_t f, double t_i, double& ov) -> ops::ScalarBcKind {
+        const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+        if (pi < 0) return ops::ScalarBcKind::internal;
+        const auto& bc = pm.patches[static_cast<size_t>(pi)];
+        if (bc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+        if (bc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+        if (bc.t_bc_type == TBC_FIXED_VALUE) {
+            ov = bc.t_val;
+            return ops::ScalarBcKind::dirichlet;
+        }
+        ov = t_i;
+        return ops::ScalarBcKind::neumann_zero;
+    };
+
+    const std::vector<Vec3> gp = cfg.use_wls_grad
+        ? ops::compute_gradients_wls(mesh, p, p_bc_eval, region.data(), 0)
+        : ops::compute_gradients_gg(mesh, p, [&](int64_t f, double pv) {
+            double ov = pv;
+            p_bc_eval(f, pv, ov);
+            return ov;
+        }, region.data(), 0);
+    const std::vector<Vec3> gux = ops::compute_gradients_wls(mesh, ux, u_bc_eval(0), region.data(), 0);
+    const std::vector<Vec3> guy = ops::compute_gradients_wls(mesh, uy, u_bc_eval(1), region.data(), 0);
+    const std::vector<Vec3> guz = ops::compute_gradients_wls(mesh, uz, u_bc_eval(2), region.data(), 0);
+    std::vector<Vec3> gt;
+    if constexpr (B == 5) {
+        gt = ops::compute_gradients_wls(mesh, temp, t_bc_eval);
+    }
+
+    linear::BSR<B> bsr_steady = linear::BSR<B>::from_sparsity(sparsity);
+    std::vector<double> rhs_steady(static_cast<size_t>(n_cells) * B, 0.0);
+    out.a_diag_steady.assign(static_cast<size_t>(n_cells), 1.0);
+    out.d_mob.assign(static_cast<size_t>(n_cells), 0.0);
+    out.dtau_cell.assign(static_cast<size_t>(n_cells), 1e30);
+
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (n_cells > 1024)
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            const bool is_fluid = (region[si] == 0);
+            const double vol_i = std::max(mesh.volume[si], 1e-30);
+            auto& dblk = bsr_steady.val[static_cast<size_t>(bsr_steady.diag_pos[si])];
+            double b_loc[B]{};
+
+            if (!is_fluid) {
+                for (int c = 0; c < 4; ++c) dblk.m[c][c] = 1.0;
+            }
+            if (is_fluid && enable_mrf) {
+                const double ox = cfg.rho * vol_i * omega.x;
+                const double oy = cfg.rho * vol_i * omega.y;
+                const double oz = cfg.rho * vol_i * omega.z;
+                dblk.m[0][1] -= oz;
+                dblk.m[0][2] += oy;
+                dblk.m[1][0] += oz;
+                dblk.m[1][2] -= ox;
+                dblk.m[2][0] -= oy;
+                dblk.m[2][1] += ox;
+            }
+            if constexpr (B == 5) {
+                if (is_fluid && cfg.beta_thermal != 0.0) {
+                    const double coef = cfg.rho * cfg.beta_thermal * vol_i;
+                    dblk.m[0][4] += coef * grav.x;
+                    dblk.m[1][4] += coef * grav.y;
+                    dblk.m[2][4] += coef * grav.z;
+                    b_loc[0] += coef * grav.x * cfg.t_ref;
+                    b_loc[1] += coef * grav.y * cfg.t_ref;
+                    b_loc[2] += coef * grav.z * cfg.t_ref;
+                }
+            }
+
+            double sum_pos_diag = 0.0;
+            double sum_abs_m = 0.0;
+            double max_diff_cond = 0.0;
+
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const double sign = static_cast<double>(mesh.cell_faces.signs[sk]);
+                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                const int64_t other = (pn == i) ? nb : pn;
+                const Vec3 s_out = mesh.farea(f) * sign;
+                const double alpha_f = mesh.faces.alpha[sf];
+                const double s_arr[3]{s_out.x, s_out.y, s_out.z};
+
+                if (other >= 0) {
+                    const size_t so = static_cast<size_t>(other);
+                    auto& nblk = bsr_steady.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])];
+                    const bool other_fluid = (region[so] == 0);
+                    const double beta_pn = mesh.faces.beta[sf];
+                    const double w_other = (pn == i) ? beta_pn : (1.0 - beta_pn);
+                    const double w_self = 1.0 - w_other;
+
+                    if (is_fluid && other_fluid) {
+                        double mf = sign * face_mass[sf];
+                        if (enable_mrf) {
+                            const Vec3 u_frame = cross_vec(omega, mesh.fcenter(f) - mrf_orig);
+                            mf -= cfg.rho * dot(u_frame, s_out);
+                        }
+                        const double m_pos = std::max(mf, 0.0);
+                        const double m_neg = std::min(mf, 0.0);
+                        const double diff = cfg.mu * alpha_f;
+                        sum_pos_diag += m_pos + diff;
+                        sum_abs_m += std::abs(mf);
+                        max_diff_cond = std::max(max_diff_cond, diff);
+
+                        const double d_f = (1.0 - beta_pn) * d_mob_prev[static_cast<size_t>(pn)]
+                                         + beta_pn * d_mob_prev[static_cast<size_t>(nb)];
+                        const double rc_cond = cfg.rho * d_f * alpha_f;
+
+                        // Continuity row 3 & Rhie-Chow stabilization
+                        dblk.m[3][3] += rc_cond;
+                        nblk.m[3][3] -= rc_cond;
+                        const Vec3 d_vec = mesh.fdelta(f) * sign;
+                        const Vec3 gp_bar = gp[static_cast<size_t>(pn)] * (1.0 - beta_pn)
+                                          + gp[static_cast<size_t>(nb)] * beta_pn;
+                        b_loc[3] -= rc_cond * dot(gp_bar, d_vec);
+
+                        // Velocity-pressure coupling + momentum convection/diffusion
+                        const Vec3* gu_arr[3]{&gux[0], &guy[0], &guz[0]};
+                        const std::vector<double>* u_arr[3]{&ux, &uy, &uz};
+                        Vec3 skew_out{};
+                        Vec3 kcorr_out{};
+                        if (use_nonorth && mesh.is_corrected(f)) {
+                            const size_t cidx = static_cast<size_t>(mesh.correction_index(f));
+                            skew_out = Vec3{mesh.corr.skew_x[cidx], mesh.corr.skew_y[cidx], mesh.corr.skew_z[cidx]};
+                            kcorr_out = Vec3{mesh.corr.kx[cidx], mesh.corr.ky[cidx], mesh.corr.kz[cidx]} * sign;
+                        }
+                        for (int c = 0; c < 3; ++c) {
+                            dblk.m[c][c] += std::max(-mf, 0.0) + diff;
+                            nblk.m[c][c] += -std::max(-mf, 0.0) - diff;
+                            dblk.m[c][3] += w_self * s_arr[c];
+                            nblk.m[c][3] += w_other * s_arr[c];
+                            dblk.m[3][c] += cfg.rho * w_self * s_arr[c];
+                            nblk.m[3][c] += cfg.rho * w_other * s_arr[c];
+
+                            const double u_self = (*u_arr[c])[si];
+                            const double u_oth = (*u_arr[c])[so];
+                            const double u_upw = (mf >= 0.0) ? u_self : u_oth;
+                            double u_ho = w_self * u_self + w_other * u_oth;
+                            double nonorth_f = 0.0;
+                            if (use_nonorth && mesh.is_corrected(f)) {
+                                const Vec3 gf = gu_arr[c][static_cast<size_t>(pn)] * (1.0 - beta_pn)
+                                              + gu_arr[c][static_cast<size_t>(nb)] * beta_pn;
+                                u_ho += dot(gf, skew_out);
+                                nonorth_f = cfg.mu * dot(gf, kcorr_out);
+                                b_loc[3] -= cfg.rho * dot(gf, skew_out) * s_arr[c];
+                            }
+                            b_loc[c] -= mf * (u_ho - u_upw) - nonorth_f;
+                        }
+                        if (use_nonorth && mesh.is_corrected(f)) {
+                            b_loc[3] -= rc_cond * dot(gp_bar, kcorr_out) / std::max(alpha_f, 1e-30);
+                        }
+                    } else if (is_fluid && !other_fluid) {
+                        // Fluid-Solid CHT interface acts as isotropic stationary wall for momentum
+                        const double diff = cfg.mu * alpha_f;
+                        sum_pos_diag += diff;
+                        for (int c = 0; c < 3; ++c) {
+                            dblk.m[c][c] += diff;
+                            dblk.m[c][3] += s_arr[c];
+                        }
+                    }
+
+                    if constexpr (B == 5) {
+                        const double kf = harmonic_kappa(
+                            kappa_cell[static_cast<size_t>(pn)],
+                            kappa_cell[static_cast<size_t>(nb)],
+                            beta_pn
+                        );
+                        const double t_diff = kf * alpha_f;
+                        const double mf_cp = (is_fluid && other_fluid) ? (sign * face_mass[sf] * cfg.cp) : 0.0;
+                        const double inflow = std::max(-mf_cp, 0.0);
+                        dblk.m[4][4] += t_diff + inflow;
+                        nblk.m[4][4] += (-t_diff - inflow);
+                        if (use_nonorth && mesh.is_corrected(f)) {
+                            const size_t cidx = static_cast<size_t>(mesh.correction_index(f));
+                            const Vec3 gf = gt[static_cast<size_t>(pn)] * (1.0 - beta_pn)
+                                          + gt[static_cast<size_t>(nb)] * beta_pn;
+                            const Vec3 kcorr{mesh.corr.kx[cidx], mesh.corr.ky[cidx], mesh.corr.kz[cidx]};
+                            b_loc[4] += sign * kf * dot(gf, kcorr);
+                        }
+                    }
+                } else {
+                    const int32_t pi = mesh.faces.patch_idx[sf];
+                    const auto& bc = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)] : SolverPatchBcC{};
+                    if (pi >= 0 && bc.bc_type == BC_EMPTY) continue;
+
+                    if (is_fluid) {
+                        const double diff = cfg.mu * alpha_f;
+                        const bool body_force_p_extrap = (enable_mrf || cfg.beta_thermal != 0.0);
+                        const Vec3 dfb = mesh.fcenter(f) - mesh.cell(i);
+                        const double p_grad_extrap = body_force_p_extrap ? dot(gp[si], dfb) : 0.0;
+                        if (pi >= 0 && bc.bc_type == BC_INLET_VELOCITY) {
+                            Vec3 u_b{bc.u_val[0], bc.u_val[1], bc.u_val[2]};
+                            double mf = cfg.rho * dot(u_b, s_out);
+                            if (enable_mrf) {
+                                const Vec3 u_frame = cross_vec(omega, mesh.fcenter(f) - mrf_orig);
+                                mf -= cfg.rho * dot(u_frame, s_out);
+                            }
+                            const double ub_arr[3]{u_b.x, u_b.y, u_b.z};
+                            const double inflow = std::max(-mf, 0.0);
+                            sum_pos_diag += diff + std::max(mf, 0.0);
+                            for (int c = 0; c < 3; ++c) {
+                                dblk.m[c][c] += diff + inflow;
+                                dblk.m[c][3] += s_arr[c];
+                                b_loc[c] += (diff + inflow) * ub_arr[c] - p_grad_extrap * s_arr[c];
+                            }
+                            b_loc[3] -= cfg.rho * dot(u_b, s_out);
+                        } else if (pi < 0 || bc.bc_type == BC_WALL_NOSLIP || bc.bc_type == BC_MOVING_WALL) {
+                            Vec3 uw{0.0, 0.0, 0.0};
+                            if (pi >= 0 && bc.bc_type == BC_MOVING_WALL) {
+                                uw = Vec3{bc.u_val[0], bc.u_val[1], bc.u_val[2]};
+                                if (enable_mrf) {
+                                    uw += cross_vec(omega, mesh.fcenter(f) - mrf_orig);
+                                }
+                            }
+                            const double uw_arr[3]{uw.x, uw.y, uw.z};
+                            sum_pos_diag += diff;
+                            for (int c = 0; c < 3; ++c) {
+                                dblk.m[c][c] += diff;
+                                dblk.m[c][3] += s_arr[c];
+                                b_loc[c] += diff * uw_arr[c] - p_grad_extrap * s_arr[c];
+                            }
+                            b_loc[3] -= cfg.rho * dot(uw, s_out);
+                        } else if (bc.bc_type == BC_OUTLET_PRESSURE) {
+                            double mf = sign * face_mass[sf];
+                            if (enable_mrf) {
+                                const Vec3 u_frame = cross_vec(omega, mesh.fcenter(f) - mrf_orig);
+                                mf -= cfg.rho * dot(u_frame, s_out);
+                            }
+                            const double rc_cond = cfg.rho * d_mob_prev[si] * alpha_f;
+                            sum_pos_diag += std::max(mf, 0.0);
+                            for (int c = 0; c < 3; ++c) {
+                                dblk.m[c][c] += std::max(-mf, 0.0);
+                                b_loc[c] -= bc.p_val * s_arr[c];
+                                dblk.m[3][c] += cfg.rho * s_arr[c];
+                            }
+                            dblk.m[3][3] += rc_cond;
+                            b_loc[3] += rc_cond * (bc.p_val - dot(gp[si], dfb));
+                        } else if (bc.bc_type == BC_SYMMETRY) {
+                            ops::Vec3T<double> dim_d{}, dex_r{};
+                            ops::symmetry_vector_diffusion_split<double>(
+                                cfg.mu, ops::Vec3T<double>(s_out), ops::Vec3T<double>(dfb),
+                                ops::Vec3T<double>(Vec3{ux[si], uy[si], uz[si]}), dim_d, dex_r
+                            );
+                            dblk.m[0][0] += dim_d.x;
+                            dblk.m[1][1] += dim_d.y;
+                            dblk.m[2][2] += dim_d.z;
+                            b_loc[0] += dex_r.x;
+                            b_loc[1] += dex_r.y;
+                            b_loc[2] += dex_r.z;
+                            for (int c = 0; c < 3; ++c) {
+                                dblk.m[c][3] += s_arr[c];
+                                b_loc[c] -= p_grad_extrap * s_arr[c];
+                            }
+                            sum_pos_diag += (dim_d.x + dim_d.y + dim_d.z) / 3.0;
+                        }
+                    }
+
+                    if constexpr (B == 5) {
+                        const double t_diff = kappa_cell[si] * alpha_f;
+                        const double mf_cp = is_fluid ? (sign * face_mass[sf] * cfg.cp) : 0.0;
+                        if (pi >= 0 && bc.t_bc_type == TBC_FIXED_VALUE) {
+                            const double inflow = std::max(-mf_cp, 0.0);
+                            dblk.m[4][4] += t_diff + inflow;
+                            b_loc[4] += (t_diff + inflow) * bc.t_val;
+                        } else if (pi >= 0 && bc.t_bc_type == TBC_FIXED_FLUX) {
+                            b_loc[4] += bc.q_val * mesh.faces.area_mag[sf];
+                        } else if (pi >= 0 && bc.t_bc_type == TBC_ROBIN_CHT) {
+                            const double h_eff = 1.0 / (1.0 / std::max(bc.q_val, 1e-12)
+                                                        + 1.0 / std::max(t_diff / mesh.faces.area_mag[sf], 1e-12));
+                            const double g_rob = h_eff * mesh.faces.area_mag[sf];
+                            dblk.m[4][4] += g_rob;
+                            b_loc[4] += g_rob * bc.t_val;
+                        }
+                    }
+                }
+            }
+
+            if (is_fluid) {
+                const double a_p = std::max(sum_pos_diag, 1e-15);
+                out.a_diag_steady[si] = a_p;
+                out.d_mob[si] = vol_i / a_p;
+                double rate_scale = sum_pos_diag / std::max(cfg.rho * vol_i, 1e-30);
+                if constexpr (B == 5) {
+                    if (cfg.beta_thermal != 0.0) {
+                        const double h_i = std::cbrt(vol_i);
+                        const double dT_loc = std::max(std::abs(temp[si] - cfg.t_ref), 1.0);
+                        const double rate_buoy = std::sqrt(std::abs(cfg.beta_thermal) * norm(grav) * dT_loc / std::max(h_i, 1e-12));
+                        rate_scale = std::max(rate_scale, rate_buoy);
+                    }
+                }
+                rate_scale = std::max(rate_scale, 1e-12);
+                const double dtau_c = cfl_pseudo / rate_scale;
+                out.dtau_cell[si] = dtau_c;
+            }
+            if constexpr (B == 5) {
+                dblk.m[4][4] = std::max(dblk.m[4][4], 1e-20);
+            }
+            for (int d = 0; d < B; ++d) {
+                rhs_steady[si * B + d] = b_loc[d];
+            }
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) {
+        throw std::runtime_error("assemble_coupled_defect_system failed in OpenMP region");
+    }
+
+    // Evaluate steady defect r_steady = b_steady - A_steady * x_curr (independent of PTC dtau!)
+    std::vector<double> x_vec(static_cast<size_t>(n_cells) * B, 0.0);
+    for (int64_t i = 0; i < n_cells; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        x_vec[si * B + 0] = ux[si];
+        x_vec[si * B + 1] = uy[si];
+        x_vec[si * B + 2] = uz[si];
+        x_vec[si * B + 3] = p[si];
+        if constexpr (B == 5) x_vec[si * B + 4] = temp[si];
+    }
+    const std::vector<double> ax_steady = bsr_steady.multiply(x_vec);
+    out.rhs_defect.resize(x_vec.size());
+    for (size_t i = 0; i < x_vec.size(); ++i) {
+        out.rhs_defect[i] = rhs_steady[i] - ax_steady[i];
+    }
+    if (need_anchor && anchor_cell >= 0) {
+        out.rhs_defect[static_cast<size_t>(anchor_cell) * B + 3] = 0.0;
+    }
+    out.steady_res_norm = tree_norm(out.rhs_defect);
+
+    // Add pseudo-transient continuation diagonal to the LHS Jacobian matrix ONLY
+    // (fixed point r_defect == 0 remains strictly independent of cfl_pseudo!).
+    out.bsr = std::move(bsr_steady);
+    for (int64_t i = 0; i < n_cells; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        if (region[si] != 0) continue;
+        const double vol_i = std::max(mesh.volume[si], 1e-30);
+        auto& dblk = out.bsr.val[static_cast<size_t>(out.bsr.diag_pos[si])];
+        if (out.dtau_cell[si] < 1e20) {
+            const double ptc_u = cfg.rho * vol_i / std::max(out.dtau_cell[si], 1e-30);
+            dblk.m[0][0] += ptc_u;
+            dblk.m[1][1] += ptc_u;
+            dblk.m[2][2] += ptc_u;
+            if constexpr (B == 5) {
+                dblk.m[4][4] += cfg.rho * cfg.cp * vol_i / std::max(out.dtau_cell[si], 1e-30);
+            }
+        }
+    }
+    if (need_anchor && anchor_cell >= 0) {
+        const size_t sa = static_cast<size_t>(anchor_cell);
+        const int r0 = out.bsr.row[sa], r1 = out.bsr.row[sa + 1];
+        for (int k = r0; k < r1; ++k) {
+            for (int col_b = 0; col_b < B; ++col_b) {
+                out.bsr.val[static_cast<size_t>(k)].m[3][col_b] = 0.0;
+            }
+        }
+        out.bsr.val[static_cast<size_t>(out.bsr.diag_pos[sa])].m[3][3] = 1.0;
+    }
+}
+
+inline void update_coupled_face_mass(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const SolverConfigC& cfg,
+    const std::vector<double>& ux,
+    const std::vector<double>& uy,
+    const std::vector<double>& uz,
+    const std::vector<double>& p,
+    const std::vector<double>& d_mob,
+    std::vector<double>& face_mass
+) {
+    const int64_t n_faces = mesh.n_faces;
+    const bool enable_mrf = (cfg.enable_mrf != 0);
+    const Vec3 omega{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]};
+    const Vec3 mrf_orig{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]};
+    const bool body_force = (enable_mrf || cfg.beta_thermal != 0.0);
+    const std::vector<Vec3> gp = ops::compute_gradients_wls(mesh, p, [&](int64_t f, double p_i, double& ov) {
+        const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+        if (pi < 0) return ops::ScalarBcKind::internal;
+        const auto& bc = pm.patches[static_cast<size_t>(pi)];
+        if (bc.bc_type == BC_OUTLET_PRESSURE) {
+            ov = bc.p_val;
+            return ops::ScalarBcKind::dirichlet;
+        }
+        if (bc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+        if (bc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+        if (body_force) return ops::ScalarBcKind::empty;
+        ov = p_i;
+        return ops::ScalarBcKind::neumann_zero;
+    }, region.data(), 0);
+
+    for (int64_t f = 0; f < n_faces; ++f) {
+        const size_t sf = static_cast<size_t>(f);
+        const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+        const Vec3 s_f = mesh.farea(f);
+        if (nb >= 0) {
+            if (region[static_cast<size_t>(pn)] != 0 || region[static_cast<size_t>(nb)] != 0) {
+                face_mass[sf] = 0.0;
+                continue;
+            }
+            const double beta = mesh.faces.beta[sf];
+            const Vec3 up{ux[static_cast<size_t>(pn)], uy[static_cast<size_t>(pn)], uz[static_cast<size_t>(pn)]};
+            const Vec3 un{ux[static_cast<size_t>(nb)], uy[static_cast<size_t>(nb)], uz[static_cast<size_t>(nb)]};
+            const Vec3 u_bar = up * (1.0 - beta) + un * beta;
+            const Vec3 gp_bar = gp[static_cast<size_t>(pn)] * (1.0 - beta) + gp[static_cast<size_t>(nb)] * beta;
+            const double d_f = (1.0 - beta) * d_mob[static_cast<size_t>(pn)] + beta * d_mob[static_cast<size_t>(nb)];
+            const double dp_diss = d_f * mesh.faces.alpha[sf] * ((p[static_cast<size_t>(nb)] - p[static_cast<size_t>(pn)]) - dot(gp_bar, mesh.fdelta(f)));
+            face_mass[sf] = cfg.rho * (dot(u_bar, s_f) - dp_diss);
+        } else if (region[static_cast<size_t>(pn)] == 0) {
+            const int32_t pi = mesh.faces.patch_idx[sf];
+            const auto& bc = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)] : SolverPatchBcC{};
+            if (pi >= 0 && bc.bc_type == BC_INLET_VELOCITY) {
+                face_mass[sf] = cfg.rho * dot(Vec3{bc.u_val[0], bc.u_val[1], bc.u_val[2]}, s_f);
+            } else if (pi >= 0 && bc.bc_type == BC_MOVING_WALL) {
+                Vec3 uw{bc.u_val[0], bc.u_val[1], bc.u_val[2]};
+                if (enable_mrf) uw += cross_vec(omega, mesh.fcenter(f) - mrf_orig);
+                face_mass[sf] = cfg.rho * dot(uw, s_f);
+            } else if (pi >= 0 && bc.bc_type == BC_OUTLET_PRESSURE) {
+                const Vec3 up{ux[static_cast<size_t>(pn)], uy[static_cast<size_t>(pn)], uz[static_cast<size_t>(pn)]};
+                const Vec3 dfb = mesh.fcenter(f) - mesh.cell(pn);
+                const double dp_diss = d_mob[static_cast<size_t>(pn)] * mesh.faces.alpha[sf] * ((bc.p_val - p[static_cast<size_t>(pn)]) - dot(gp[static_cast<size_t>(pn)], dfb));
+                face_mass[sf] = cfg.rho * (dot(up, s_f) - dp_diss);
+            } else {
+                face_mass[sf] = 0.0;
+            }
+        } else {
+            face_mass[sf] = 0.0;
+        }
+    }
+}
+
+} // namespace cfd_solver
