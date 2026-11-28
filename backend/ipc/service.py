@@ -37,6 +37,15 @@ from backend.physics_modules.registry import ModuleRegistry
 from backend.core.case_generator import CaseGenerator
 from backend.core.materials import MaterialDatabase
 from backend.native_rust.foam_reader import FoamReader, list_time_dirs
+from backend.native_rust.mesh_handle import MeshHandle
+from backend.solver.native_driver import (
+    NativeFVMSolver,
+    NativeSolverConfig,
+    PatchBC,
+    SolverCouplingMode,
+    SolverPatchBcType,
+    SolverThermalBcType,
+)
 
 from .protocol import (
     ERR_CANCELLED,
@@ -734,9 +743,133 @@ class IPCService:
 
         run_id = f"run_{uuid.uuid4().hex[:8]}"
         solver = str(params.get("solver_name", "simpleFoam"))
+        solver_mode = str(params.get("solver_mode", "")).strip().lower()
         mpi_ranks = int(params.get("mpi_ranks", 16))
         execute_binary = bool(params.get("execute_binary", False))
         solver_cmd = params.get("solver_cmd")
+
+        if solver_mode == "native_cpp20":
+            mphys_path = params.get("mphys_path")
+            patch_specs = params.get("patch_bcs") or []
+            cfg_dict = params.get("solver_config") or {}
+            mesh_obj: Any = None
+            patch_bcs: List[PatchBC] = []
+
+            if mphys_path and Path(mphys_path).is_file():
+                with MeshHandle.open(mphys_path) as mh:
+                    if not patch_specs and mh.boundaries:
+                        for pid, (pname, bmeta) in enumerate(mh.boundaries.items()):
+                            if isinstance(bmeta, (tuple, list)):
+                                sf, nf = int(bmeta[0]), int(bmeta[1])
+                                ptype = "empty" if "empty" in str(pname).lower() else "wall"
+                            else:
+                                sf = int(bmeta.get("start_face", bmeta.get("startFace", 0)))
+                                nf = int(bmeta.get("n_faces", bmeta.get("nFaces", 0)))
+                                ptype = str(bmeta.get("type", "wall")).lower()
+                            bc_t = (
+                                SolverPatchBcType.EMPTY
+                                if ptype == "empty"
+                                else SolverPatchBcType.SYMMETRY
+                                if "symmetry" in ptype
+                                else SolverPatchBcType.WALL_NOSLIP
+                            )
+                            patch_bcs.append(
+                                PatchBC(
+                                    name=str(pname),
+                                    start_face=sf,
+                                    num_faces=nf,
+                                    bc_type=bc_t,
+                                    patch_id=pid,
+                                )
+                            )
+                    else:
+                        patch_bcs = list(patch_specs) if all(isinstance(p, PatchBC) for p in patch_specs) else [
+                            PatchBC(**p) for p in patch_specs
+                        ]
+                    cfg = NativeSolverConfig(**cfg_dict) if cfg_dict else NativeSolverConfig()
+                    res = NativeFVMSolver.solve_flow(mh, config=cfg, patch_bcs=patch_bcs)
+            else:
+                poly_dir = Path(case_dir) / "constant" / "polyMesh"
+                if not poly_dir.exists():
+                    raise FileNotFoundError(f"polyMesh not found in case_dir: {poly_dir}")
+                fm = FoamReader.load_mesh(poly_dir)
+                n_faces = int(fm.n_faces)
+                full_neighbour = np.full(n_faces, -1, dtype=np.int64)
+                n_int = int(fm.n_internal_faces)
+                if n_int > 0:
+                    full_neighbour[:n_int] = np.asarray(fm.neighbour[:n_int], dtype=np.int64)
+                boundaries_dict = {
+                    bp.name: {
+                        "type": bp.patch_type,
+                        "start_face": int(bp.start_face),
+                        "n_faces": int(bp.n_faces),
+                    }
+                    for bp in getattr(fm, "boundaries", [])
+                }
+                mesh_obj = UnstructuredMesh(
+                    points=np.asarray(fm.points, dtype=np.float64),
+                    owner=np.asarray(fm.owner, dtype=np.int64),
+                    neighbour=full_neighbour,
+                    face_areas=np.asarray(fm.face_areas, dtype=np.float64),
+                    face_centres=np.asarray(fm.face_centres, dtype=np.float64),
+                    cell_centres=np.asarray(fm.cell_centres, dtype=np.float64),
+                    cell_volumes=np.asarray(fm.cell_volumes, dtype=np.float64),
+                    delta_f=np.asarray(fm.delta_f, dtype=np.float64),
+                    k_f=np.asarray(fm.k_f, dtype=np.float64),
+                    face_offsets=np.asarray(fm.face_offsets, dtype=np.int64),
+                    face_nodes=np.asarray(fm.face_nodes, dtype=np.int64),
+                    boundaries=boundaries_dict,
+                )
+                if patch_specs:
+                    patch_bcs = list(patch_specs) if all(isinstance(p, PatchBC) for p in patch_specs) else [
+                        PatchBC(**p) for p in patch_specs
+                    ]
+                else:
+                    for pid, bp in enumerate(getattr(fm, "boundaries", [])):
+                        ptype = str(bp.patch_type).lower()
+                        bc_t = (
+                            SolverPatchBcType.EMPTY
+                            if ptype == "empty"
+                            else SolverPatchBcType.SYMMETRY
+                            if "symmetry" in ptype
+                            else SolverPatchBcType.WALL_NOSLIP
+                        )
+                        patch_bcs.append(
+                            PatchBC(
+                                name=str(bp.name),
+                                start_face=int(bp.start_face),
+                                num_faces=int(bp.n_faces),
+                                bc_type=bc_t,
+                                patch_id=pid,
+                            )
+                        )
+                cfg = NativeSolverConfig(**cfg_dict) if cfg_dict else NativeSolverConfig()
+                res = NativeFVMSolver.solve_flow(mesh_obj, config=cfg, patch_bcs=patch_bcs)
+
+            self._active_solvers[run_id] = {
+                "run_id": run_id,
+                "case_dir": str(case_dir),
+                "solver": solver,
+                "mpi_ranks": mpi_ranks,
+                "status": "completed",
+                "solver_mode": "native_cpp20",
+                "iterations": res.iterations,
+                "converged": res.converged,
+                "max_continuity_err": res.max_continuity_err,
+                "start_time": time.time(),
+            }
+            return {
+                "run_id": run_id,
+                "status": "completed",
+                "case_dir": str(case_dir),
+                "solver_mode": "native_cpp20",
+                "iterations": res.iterations,
+                "converged": res.converged,
+                "residual_u": res.residual_u,
+                "residual_p": res.residual_p,
+                "residual_t": res.residual_t,
+                "max_continuity_err": res.max_continuity_err,
+            }
 
         if not execute_binary:
             self._active_solvers[run_id] = {

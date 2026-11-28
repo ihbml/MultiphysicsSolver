@@ -19,6 +19,8 @@ import time
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NATIVE_SRC = REPO_ROOT / "backend" / "meshing" / "native"
 NATIVE_BUILD = NATIVE_SRC / "build"
+SOLVER_NATIVE_SRC = REPO_ROOT / "backend" / "solver" / "native"
+SOLVER_NATIVE_BUILD = SOLVER_NATIVE_SRC / "build"
 
 TIER_BUDGETS: dict[str, dict[str, float | int]] = {
     "L0": {"timeout_s": 60.0, "max_octree_nodes": 4_000_000, "ram_limit_gb": 2.0},
@@ -62,19 +64,23 @@ def _run(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.Comple
 def cmd_build() -> int:
     t0 = time.perf_counter()
     cmake_bin = _find_cmake()
-    NATIVE_BUILD.mkdir(parents=True, exist_ok=True)
-    if not (NATIVE_BUILD / "CMakeCache.txt").exists():
-        cfg = _run([cmake_bin, "-S", str(NATIVE_SRC), "-B", str(NATIVE_BUILD)])
-        if cfg.returncode != 0:
-            print(cfg.stdout)
-            print(cfg.stderr, file=sys.stderr)
-            return cfg.returncode
+    for src_dir, bld_dir in (
+        (NATIVE_SRC, NATIVE_BUILD),
+        (SOLVER_NATIVE_SRC, SOLVER_NATIVE_BUILD),
+    ):
+        bld_dir.mkdir(parents=True, exist_ok=True)
+        if not (bld_dir / "CMakeCache.txt").exists():
+            cfg = _run([cmake_bin, "-S", str(src_dir), "-B", str(bld_dir)])
+            if cfg.returncode != 0:
+                print(cfg.stdout)
+                print(cfg.stderr, file=sys.stderr)
+                return cfg.returncode
 
-    bld = _run([cmake_bin, "--build", str(NATIVE_BUILD), "--config", "Release"])
-    if bld.returncode != 0:
-        print(bld.stdout)
-        print(bld.stderr, file=sys.stderr)
-        return bld.returncode
+        bld = _run([cmake_bin, "--build", str(bld_dir), "--config", "Release"])
+        if bld.returncode != 0:
+            print(bld.stdout)
+            print(bld.stderr, file=sys.stderr)
+            return bld.returncode
 
     abi = _run([sys.executable, str(REPO_ROOT / "tools" / "abi_gen.py"), "--check"])
     if abi.returncode != 0:
@@ -83,7 +89,7 @@ def cmd_build() -> int:
         return abi.returncode
 
     dt = time.perf_counter() - t0
-    print(f"[BUILD OK] cfd_mesher_native Release built & ABI verified in {dt:.1f}s")
+    print(f"[BUILD OK] cfd_mesher_native & cfd_solver_native Release built & ABI verified in {dt:.1f}s")
     return 0
 
 
@@ -108,9 +114,10 @@ def cmd_verify(full: bool = False, skip_build: bool = False, include_slow: bool 
             "tests/test_sprint2_scale_and_hardening.py",
             "tests/test_sprint3_features_and_scale.py",
             "tests/test_option_a_hardening.py",
+            "tests/test_solver_sprint25a.py",
             "tests/e2e_mesher_suite",
         ]
-        marker_expr = "not scale_5m and not wsl_checkmesh and not fluent_ref"
+        marker_expr = "not scale_5m and not wsl_checkmesh and not wsl_openfoam and not fluent_ref"
     elif full:
         tier = "L1"
         targets = [
@@ -119,9 +126,10 @@ def cmd_verify(full: bool = False, skip_build: bool = False, include_slow: bool 
             "tests/test_sprint2_scale_and_hardening.py",
             "tests/test_sprint3_features_and_scale.py",
             "tests/test_option_a_hardening.py",
+            "tests/test_solver_sprint25a.py",
             "tests/e2e_mesher_suite",
         ]
-        marker_expr = "not slow and not scale_5m and not wsl_checkmesh and not fluent_ref"
+        marker_expr = "not slow and not scale_5m and not wsl_checkmesh and not wsl_openfoam and not fluent_ref"
     else:
         tier = "L0"
         targets = [
@@ -130,8 +138,9 @@ def cmd_verify(full: bool = False, skip_build: bool = False, include_slow: bool 
             "tests/test_sprint2_scale_and_hardening.py",
             "tests/test_sprint3_features_and_scale.py",
             "tests/test_option_a_hardening.py",
+            "tests/test_solver_sprint25a.py",
         ]
-        marker_expr = "not scale_5m and not wsl_checkmesh and not fluent_ref"
+        marker_expr = "not scale_5m and not wsl_checkmesh and not wsl_openfoam and not fluent_ref"
 
     budget = TIER_BUDGETS[tier]
     timeout_s = float(budget["timeout_s"])

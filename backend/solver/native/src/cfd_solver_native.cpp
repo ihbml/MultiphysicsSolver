@@ -1,0 +1,260 @@
+#include "cfd_solver_abi.h"
+#include "fvm_operators.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+#include <cstddef>
+#include <exception>
+#include <stdexcept>
+#include <string>
+
+static_assert(sizeof(SolverConfigC) == 112, "SolverConfigC size mismatch");
+static_assert(offsetof(SolverConfigC, dt) == 32, "SolverConfigC.dt offset mismatch");
+static_assert(offsetof(SolverConfigC, linear_tol) == 104, "SolverConfigC.linear_tol offset mismatch");
+
+static_assert(sizeof(SolverPatchBcC) == 112, "SolverPatchBcC size mismatch");
+static_assert(offsetof(SolverPatchBcC, u_val) == 24, "SolverPatchBcC.u_val offset mismatch");
+static_assert(offsetof(SolverPatchBcC, name) == 80, "SolverPatchBcC.name offset mismatch");
+
+static_assert(sizeof(SolverReportC) == 96, "SolverReportC size mismatch");
+static_assert(offsetof(SolverReportC, n_seg0_fast) == 16, "SolverReportC.n_seg0_fast offset mismatch");
+static_assert(offsetof(SolverReportC, mass_imbalance) == 88, "SolverReportC.mass_imbalance offset mismatch");
+
+namespace cfd_solver {
+
+int32_t run_scalar_mms_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    double gamma,
+    const double* u_const,
+    const double* source_cell,
+    const int32_t* bc_type_face,
+    const double* bc_val_face,
+    const SolverConfigC& cfg,
+    double* phi_out,
+    SolverReportC* report_out
+);
+
+int32_t run_flow_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* cell_kappa,
+    const int32_t* cell_region,
+    int32_t n_patches,
+    const SolverPatchBcC* patches_in,
+    const SolverConfigC& cfg,
+    double* u_io,
+    double* p_io,
+    double* t_io,
+    double* face_mass_out,
+    SolverReportC* report_out
+);
+
+} // namespace cfd_solver
+
+namespace {
+thread_local std::string g_last_solver_error;
+}
+
+extern "C" {
+
+CFD_SOLVER_API const char* cfd_solver_abi_layout_json(void) {
+    static const char* kLayoutJson =
+        "{\"solver_abi_version\":1,\"structs\":{"
+        "\"SolverConfigC\":{\"size\":112,\"offsets\":{"
+        "\"coupling_mode\":0,\"max_iters\":4,\"piso_correctors\":8,\"nonorth_correctors\":12,"
+        "\"enable_energy\":16,\"use_wls_grad\":20,\"linear_solver\":24,\"enable_nonorth_corr\":28,"
+        "\"dt\":32,\"alpha_u\":40,\"alpha_p\":48,\"alpha_t\":56,\"rho\":64,\"mu\":72,"
+        "\"cp\":80,\"kappa\":88,\"tol_rel\":96,\"linear_tol\":104}},"
+        "\"SolverPatchBcC\":{\"size\":112,\"offsets\":{"
+        "\"start_face\":0,\"num_faces\":8,\"bc_type\":16,\"t_bc_type\":20,"
+        "\"u_val\":24,\"p_val\":48,\"t_val\":56,\"q_val\":64,\"region_id\":72,\"patch_id\":76,\"name\":80}},"
+        "\"SolverReportC\":{\"size\":96,\"offsets\":{"
+        "\"status\":0,\"iterations\":4,\"converged\":8,\"pressure_solves\":12,"
+        "\"n_seg0_fast\":16,\"n_seg1_corr\":24,\"n_seg2_halo_fast\":32,\"n_seg3_halo_corr\":40,"
+        "\"residual_u\":48,\"residual_p\":56,\"residual_t\":64,\"max_continuity_err\":72,"
+        "\"elapsed_ms\":80,\"mass_imbalance\":88}}"
+        "}}";
+    return kLayoutJson;
+}
+
+CFD_SOLVER_API const char* cfd_solver_last_error(void) {
+    return g_last_solver_error.c_str();
+}
+
+CFD_SOLVER_API int32_t cfd_solver_verify_ad_complex_step(double* max_err_out) {
+    try {
+        g_last_solver_error.clear();
+        if (!max_err_out) {
+            g_last_solver_error = "INVALID_ARGUMENT: null max_err_out";
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        using DualD = cfd_solver::ops::Dual<double>;
+        using CplxD = std::complex<double>;
+        constexpr double h_cs = 1e-30;
+
+        // Compare Dual forward-AD vs Complex-Step (h_cs = 1e-30) on both core templated kernels
+        const DualD m_d(0.35, 1.0), gam_d(0.02, 0.0), pp_d(1.2, 0.4), pn_d(-0.7, -0.2);
+        const cfd_solver::ops::Vec3T<DualD> gf_d({0.5, 0.1}, {-0.3, 0.0}, {0.1, 0.0});
+        const cfd_solver::Vec3 skew{0.01, -0.02, 0.005};
+        const cfd_solver::Vec3 kcorr{0.003, 0.004, -0.002};
+        const DualD f_dual = cfd_solver::ops::convection_diffusion_face_flux<DualD>(
+            m_d, gam_d, 1.8, 0.47, pp_d, pn_d, gf_d, skew, kcorr, true
+        );
+
+        const CplxD m_c(0.35, h_cs), gam_c(0.02, 0.0), pp_c(1.2, 0.4 * h_cs), pn_c(-0.7, -0.2 * h_cs);
+        const cfd_solver::ops::Vec3T<CplxD> gf_c({0.5, 0.1 * h_cs}, {-0.3, 0.0}, {0.1, 0.0});
+        const CplxD f_cs = cfd_solver::ops::convection_diffusion_face_flux<CplxD>(
+            m_c, gam_c, 1.8, 0.47, pp_c, pn_c, gf_c, skew, kcorr, true
+        );
+        const double err1 = std::abs(f_dual.dot - f_cs.imag() / h_cs);
+
+        // Test consistent_rhie_chow_face_velocity sensitivity wrt d_bar_f and dp_pn
+        const cfd_solver::ops::Vec3T<DualD> ubar_d({1.1, 0.3}, {0.2, 0.0}, {-0.1, 0.0});
+        const cfd_solver::ops::Vec3T<DualD> sf_d({0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}); // replaced below
+        (void)sf_d;
+        const cfd_solver::Vec3 sf_raw{0.02, 0.005, 0.001};
+        const cfd_solver::Vec3 df_raw{0.01, 0.002, 0.0};
+        const auto rc_dual = cfd_solver::ops::consistent_rhie_chow_face_velocity<DualD>(
+            ubar_d, cfd_solver::ops::Vec3T<DualD>(cfd_solver::Vec3{1.0, 0.2, -0.1}),
+            cfd_solver::ops::Vec3T<DualD>(cfd_solver::Vec3{1.05, 0.2, -0.1}),
+            cfd_solver::ops::Vec3T<DualD>(cfd_solver::Vec3{0.9, 0.1, 0.0}),
+            cfd_solver::ops::Vec3T<DualD>(cfd_solver::Vec3{0.92, 0.1, 0.0}),
+            DualD(0.05, 1.0), 0.18,
+            cfd_solver::ops::Vec3T<DualD>(sf_raw), cfd_solver::ops::Vec3T<DualD>(df_raw),
+            DualD(12.5, -2.0), cfd_solver::ops::Vec3T<DualD>(cfd_solver::Vec3{950.0, 120.0, -30.0}),
+            0.7, DualD(1.225, 0.0), 1e-4, 0.01, DualD(4.2, 0.5), true
+        );
+        const cfd_solver::ops::Vec3T<CplxD> ubar_c({1.1, 0.3 * h_cs}, {0.2, 0.0}, {-0.1, 0.0});
+        const auto rc_cs = cfd_solver::ops::consistent_rhie_chow_face_velocity<CplxD>(
+            ubar_c, cfd_solver::ops::Vec3T<CplxD>(cfd_solver::Vec3{1.0, 0.2, -0.1}),
+            cfd_solver::ops::Vec3T<CplxD>(cfd_solver::Vec3{1.05, 0.2, -0.1}),
+            cfd_solver::ops::Vec3T<CplxD>(cfd_solver::Vec3{0.9, 0.1, 0.0}),
+            cfd_solver::ops::Vec3T<CplxD>(cfd_solver::Vec3{0.92, 0.1, 0.0}),
+            CplxD(0.05, h_cs), 0.18,
+            cfd_solver::ops::Vec3T<CplxD>(sf_raw), cfd_solver::ops::Vec3T<CplxD>(df_raw),
+            CplxD(12.5, -2.0 * h_cs), cfd_solver::ops::Vec3T<CplxD>(cfd_solver::Vec3{950.0, 120.0, -30.0}),
+            0.7, CplxD(1.225, 0.0), 1e-4, 0.01, CplxD(4.2, 0.5 * h_cs), true
+        );
+        const double err2 = std::max({
+            std::abs(rc_dual.x.dot - rc_cs.x.imag() / h_cs),
+            std::abs(rc_dual.y.dot - rc_cs.y.imag() / h_cs),
+            std::abs(rc_dual.z.dot - rc_cs.z.imag() / h_cs),
+        });
+        *max_err_out = std::max(err1, err2);
+        return CFD_SOLVER_OK;
+    } catch (const std::exception& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    } catch (...) {
+        g_last_solver_error = "unknown native exception";
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_run_scalar_mms(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    double gamma,
+    const double* u_const,
+    const double* source_cell,
+    const int32_t* bc_type_face,
+    const double* bc_val_face,
+    const SolverConfigC* cfg,
+    double* phi_out,
+    SolverReportC* report_out
+) {
+    try {
+        g_last_solver_error.clear();
+        if (!owner || !neighbour || !cell_centres || !cell_volumes || !face_centres ||
+            !face_areas || !source_cell || !bc_type_face || !bc_val_face || !cfg || !phi_out) {
+            g_last_solver_error = "INVALID_ARGUMENT: null pointer passed to cfd_solver_run_scalar_mms";
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        return cfd_solver::run_scalar_mms_impl(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+            face_centres, face_areas, gamma, u_const, source_cell,
+            bc_type_face, bc_val_face, *cfg, phi_out, report_out
+        );
+    } catch (const std::domain_error& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVARIANT_VIOLATED;
+    } catch (const std::invalid_argument& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVALID_ARGUMENT;
+    } catch (const std::exception& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    } catch (...) {
+        g_last_solver_error = "unknown native exception";
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_run_flow(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* cell_kappa,
+    const int32_t* cell_region,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const SolverConfigC* cfg,
+    double* u_io,
+    double* p_io,
+    double* t_io,
+    double* face_mass_out,
+    SolverReportC* report_out
+) {
+    try {
+        g_last_solver_error.clear();
+        if (!owner || !neighbour || !cell_centres || !cell_volumes || !face_centres ||
+            !face_areas || !cfg || !u_io || !p_io) {
+            g_last_solver_error = "INVALID_ARGUMENT: null pointer passed to cfd_solver_run_flow";
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        return cfd_solver::run_flow_impl(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+            face_centres, face_areas, cell_kappa, cell_region,
+            n_patches, patches, *cfg, u_io, p_io, t_io, face_mass_out, report_out
+        );
+    } catch (const std::domain_error& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVARIANT_VIOLATED;
+    } catch (const std::invalid_argument& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVALID_ARGUMENT;
+    } catch (const std::exception& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    } catch (...) {
+        g_last_solver_error = "unknown native exception";
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+} // extern "C"

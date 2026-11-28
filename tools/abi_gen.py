@@ -92,6 +92,75 @@ def verify_abi_against_schema(require_dll: bool = True) -> Dict[str, Any]:
     return {"abi_version": expected_version, "native_checked": True, "layout": native_layout}
 
 
+def verify_solver_abi_against_schema(require_dll: bool = True) -> Dict[str, Any]:
+    """Validate `[solver_struct.*]` in `abi/cfd_abi.toml` against Python ctypes and `cfd_solver_native`."""
+    from backend.solver.native_driver import (
+        SolverConfigC,
+        SolverPatchBcC,
+        SolverReportC,
+        get_solver_dll,
+    )
+
+    schema = load_abi_schema()
+    expected_version = int(schema["solver_abi_version"])
+    py_structs = {
+        "SolverConfigC": SolverConfigC,
+        "SolverPatchBcC": SolverPatchBcC,
+        "SolverReportC": SolverReportC,
+    }
+
+    for sname, sdef in schema["solver_struct"].items():
+        cls = py_structs[sname]
+        actual_sz = ctypes.sizeof(cls)
+        if actual_sz != int(sdef["size"]):
+            raise RuntimeError(
+                f"Python ctypes sizeof({sname}) = {actual_sz} != schema {sdef['size']}"
+            )
+        for fname, _ftype, expected_off in sdef["fields"]:
+            actual_off = getattr(cls, fname).offset
+            if actual_off != int(expected_off):
+                raise RuntimeError(
+                    f"Python ctypes {sname}.{fname} offset = {actual_off} != schema {expected_off}"
+                )
+
+    dll = get_solver_dll(strict_native=require_dll)
+    if dll is None:
+        return {"solver_abi_version": expected_version, "native_checked": False}
+
+    if not hasattr(dll, "cfd_solver_abi_layout_json"):
+        raise RuntimeError(
+            "Loaded solver native library lacks cfd_solver_abi_layout_json() (stale binary). "
+            "Rebuild via: .\\.venv\\Scripts\\python.exe tools/dev.py build"
+        )
+
+    dll.cfd_solver_abi_layout_json.restype = ctypes.c_char_p
+    dll.cfd_solver_abi_layout_json.argtypes = []
+    raw_json = dll.cfd_solver_abi_layout_json()
+    if not raw_json:
+        raise RuntimeError("cfd_solver_abi_layout_json() returned NULL.")
+    native_layout = json.loads(raw_json.decode("utf-8"))
+
+    if int(native_layout["solver_abi_version"]) != expected_version:
+        raise RuntimeError(
+            f"Native solver DLL solver_abi_version={native_layout['solver_abi_version']} != schema {expected_version}"
+        )
+
+    for sname, sdef in schema["solver_struct"].items():
+        n_struct = native_layout["structs"][sname]
+        if int(n_struct["size"]) != int(sdef["size"]):
+            raise RuntimeError(
+                f"Native sizeof({sname})={n_struct['size']} != schema {sdef['size']}"
+            )
+        for fname, _ftype, expected_off in sdef["fields"]:
+            n_off = int(n_struct["offsets"][fname])
+            if n_off != int(expected_off):
+                raise RuntimeError(
+                    f"Native offsetof({sname}, {fname})={n_off} != schema {expected_off}"
+                )
+
+    return {"solver_abi_version": expected_version, "native_checked": True, "layout": native_layout}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify C-ABI struct sizes and offsets.")
     parser.add_argument("--check", action="store_true", help="Verify Python + Native DLL against abi/cfd_abi.toml")
@@ -99,8 +168,10 @@ def main() -> int:
     args = parser.parse_args()
 
     res = verify_abi_against_schema(require_dll=not args.no_dll)
+    sres = verify_solver_abi_against_schema(require_dll=not args.no_dll)
     print(
-        f"[ABI OK] version={res['abi_version']} native_checked={res['native_checked']}"
+        f"[ABI OK] version={res['abi_version']} solver_abi_version={sres['solver_abi_version']} "
+        f"native_checked={res['native_checked'] and sres['native_checked']}"
     )
     return 0
 

@@ -1,5 +1,6 @@
 # Single-Source C-ABI Schema (Blueprint §3.1)
 abi_version = 2
+solver_abi_version = 1
 
 [struct.MeshingConfigC]
 size = 120
@@ -39,3 +40,61 @@ EXCEPTION_OR_OOM = -2
 NODE_BUDGET_EXCEEDED = -12
 INVARIANT_VIOLATED = -20
 ABI_MISMATCH = -30
+
+[solver_struct.SolverConfigC]
+size = 112
+fields = [
+  ["coupling_mode", "i32", 0],
+  ["max_iters", "i32", 4],
+  ["piso_correctors", "i32", 8],
+  ["nonorth_correctors", "i32", 12],
+  ["enable_energy", "i32", 16],
+  ["use_wls_grad", "i32", 20],
+  ["linear_solver", "i32", 24],
+  ["enable_nonorth_corr", "i32", 28],
+  ["dt", "f64", 32],
+  ["alpha_u", "f64", 40],
+  ["alpha_p", "f64", 48],
+  ["alpha_t", "f64", 56],
+  ["rho", "f64", 64],
+  ["mu", "f64", 72],
+  ["cp", "f64", 80],
+  ["kappa", "f64", 88],
+  ["tol_rel", "f64", 96],
+  ["linear_tol", "f64", 104],
+]
+
+[solver_struct.SolverPatchBcC]
+size = 112
+fields = [
+  ["start_face", "i64", 0],
+  ["num_faces", "i64", 8],
+  ["bc_type", "i32", 16],
+  ["t_bc_type", "i32", 20],
+  ["u_val", "f64[3]", 24],
+  ["p_val", "f64", 48],
+  ["t_val", "f64", 56],
+  ["q_val", "f64", 64],
+  ["region_id", "i32", 72],
+  ["patch_id", "i32", 76],
+  ["name", "char[32]", 80],
+]
+
+[solver_struct.SolverReportC]
+size = 96
+fields = [
+  ["status", "i32", 0],
+  ["iterations", "i32", 4],
+  ["converged", "i32", 8],
+  ["pressure_solves", "i32", 12],
+  ["n_seg0_fast", "i64", 16],
+  ["n_seg1_corr", "i64", 24],
+  ["n_seg2_halo_fast", "i64", 32],
+  ["n_seg3_halo_corr", "i64", 40],
+  ["residual_u", "f64", 48],
+  ["residual_p", "f64", 56],
+  ["residual_t", "f64", 64],
+  ["max_continuity_err", "f64", 72],
+  ["elapsed_ms", "f64", 80],
+  ["mass_imbalance", "f64", 88],
+]
