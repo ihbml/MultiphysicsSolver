@@ -178,6 +178,56 @@ CFD_SOLVER_API int32_t cfd_solver_run_flow(
     SolverReportC* report_out
 );
 
+CFD_SOLVER_API int32_t cfd_solver_compute_insitu(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* u_cell,
+    double rho,
+    double mu,
+    double* q_out,
+    double* lambda2_out,
+    double* wss_out,
+    double* yplus_out
+);
+
+CFD_SOLVER_API int32_t cfd_solver_trace_streamlines(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* u_cell,
+    int32_t n_seeds,
+    const double* seed_xyz,
+    const int64_t* seed_cells,
+    double dt_step,
+    int32_t max_steps,
+    double* points_out,
+    int32_t* counts_out
+);
+
+CFD_SOLVER_API const char* cfd_solver_cuda_info_json(void);
+
+CFD_SOLVER_API int32_t cfd_solver_cuda_verify_parity(
+    int32_t n_cells,
+    double* max_err_out,
+    double* cpu_ms_out,
+    double* gpu_ms_out
+);
+
 #ifdef __cplusplus
 }
 #endif

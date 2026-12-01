@@ -11,6 +11,7 @@ resources/reference_spickzettel/CFD_Multiphysics/
 resources/reference_spickzettel/LinearSolvers_HPC/
 resources/reference_spickzettel/Optimization_AD/
 resources/reference_spickzettel/Thermo_Chemistry_Physics/
+resources/reference_spickzettel/LMArena/
 
 # 2. Große gespeicherte Webseiten & PDF-Literatur (literature_survey_2026.md bleibt versioniert)
 resources/papers/ProgrammingLanguage/

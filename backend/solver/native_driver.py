@@ -132,6 +132,7 @@ class SolverReportC(ctypes.Structure):
 
 
 _SOLVER_DLL: Optional[ctypes.CDLL] = None
+_DLL_DIR_HANDLES: List[Any] = []
 
 
 def _find_solver_library() -> Optional[Path]:
@@ -236,6 +237,81 @@ def _bind_signatures(dll: ctypes.CDLL) -> None:
         ctypes.POINTER(SolverReportC),
     ]
 
+    dll.cfd_solver_compute_insitu.restype = ctypes.c_int32
+    dll.cfd_solver_compute_insitu.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_int32,
+        ctypes.POINTER(SolverPatchBcC),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_double,
+        ctypes.c_double,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+
+    dll.cfd_solver_trace_streamlines.restype = ctypes.c_int32
+    dll.cfd_solver_trace_streamlines.argtypes = [
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_int32,
+        ctypes.POINTER(SolverPatchBcC),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_double,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+
+    dll.cfd_solver_cuda_info_json.restype = ctypes.c_char_p
+    dll.cfd_solver_cuda_info_json.argtypes = []
+
+    dll.cfd_solver_cuda_verify_parity.restype = ctypes.c_int32
+    dll.cfd_solver_cuda_verify_parity.argtypes = [
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+
+
+def _register_windows_runtime_dirs(lib_path: Path) -> None:
+    if not sys.platform.startswith("win") or not hasattr(os, "add_dll_directory"):
+        return
+    cands: List[Path] = [lib_path.parent]
+    cuda_env = os.environ.get("CUDA_PATH")
+    if cuda_env:
+        cands.append(Path(cuda_env) / "bin")
+    win_cuda = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+    if win_cuda.is_dir():
+        for sub in sorted(win_cuda.glob("v12.*"), reverse=True):
+            cands.append(sub / "bin")
+        for sub in sorted(win_cuda.glob("v13.*"), reverse=True):
+            cands.append(sub / "bin")
+    for d in cands:
+        if d.is_dir():
+            try:
+                _DLL_DIR_HANDLES.append(os.add_dll_directory(str(d)))
+            except OSError:
+                pass
+
 
 def get_solver_dll(strict_native: bool = True) -> Optional[ctypes.CDLL]:
     global _SOLVER_DLL
@@ -249,6 +325,7 @@ def get_solver_dll(strict_native: bool = True) -> Optional[ctypes.CDLL]:
                 ".\\.venv\\Scripts\\python.exe tools/dev.py build"
             )
         return None
+    _register_windows_runtime_dirs(lib_path)
     dll = ctypes.CDLL(str(lib_path))
     _verify_solver_abi(dll)
     _bind_signatures(dll)

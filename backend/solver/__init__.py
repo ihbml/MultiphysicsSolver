@@ -1,5 +1,21 @@
 """Native C++20/OpenMP 4-Quadrant FVM Solver Package."""
 
+from backend.solver.hardware_autotuner import (
+    GpuDeviceProfile,
+    HardwareProfile,
+    apply_recommended_env,
+    classify_gpu_policy,
+    load_hardware_profile,
+    probe_hardware,
+    save_hardware_profile,
+)
+from backend.solver.insitu_postproc import (
+    InSituFields,
+    compute_insitu_fields,
+    get_cuda_info,
+    trace_streamlines,
+    verify_cuda_parity,
+)
 from backend.solver.native_driver import (
     NativeFVMSolver,
     NativeSolverConfig,
@@ -17,6 +33,9 @@ from backend.solver.native_driver import (
 )
 
 __all__ = [
+    "GpuDeviceProfile",
+    "HardwareProfile",
+    "InSituFields",
     "NativeFVMSolver",
     "NativeSolverConfig",
     "PatchBC",
@@ -29,5 +48,14 @@ __all__ = [
     "SolverReportC",
     "SolverResult",
     "SolverThermalBcType",
+    "apply_recommended_env",
+    "classify_gpu_policy",
+    "compute_insitu_fields",
+    "get_cuda_info",
     "get_solver_dll",
+    "load_hardware_profile",
+    "probe_hardware",
+    "save_hardware_profile",
+    "trace_streamlines",
+    "verify_cuda_parity",
 ]

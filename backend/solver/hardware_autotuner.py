@@ -1,0 +1,311 @@
+"""Cross-Platform Hardware Auto-Tuner & `hardware_profile.json` Generator."""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import asdict, dataclass, field
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from backend.solver.insitu_postproc import get_cuda_info
+
+
+@dataclass
+class GpuDeviceProfile:
+    name: str
+    compute_capability: str
+    vram_mib: int
+    driver_version: str = ""
+    cuda_compiled: bool = False
+    fp64_throttled: bool = False
+    has_native_fp64_atomic: bool = True
+    max_cells_vram: int = 0
+    recommended_backend: str = "cpu_openmp"
+
+
+@dataclass
+class HardwareProfile:
+    platform_system: str
+    architecture: str
+    logical_cpus: int
+    physical_cores: int
+    p_cores: int
+    e_cores: int
+    hybrid_cpu: bool
+    total_ram_gib: float
+    available_ram_gib: float
+    recommended_omp_threads: int
+    max_cells_ram: int
+    recommended_backend: str
+    nvcc_available: bool
+    cuda_compiled: bool
+    gpus: List[GpuDeviceProfile] = field(default_factory=list)
+    probe_ms: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "HardwareProfile":
+        gpus = [GpuDeviceProfile(**g) for g in data.get("gpus", [])]
+        payload = {k: v for k, v in data.items() if k != "gpus"}
+        return cls(**payload, gpus=gpus)
+
+
+def classify_gpu_policy(
+    compute_cap: str,
+    vram_mib: int,
+    cuda_compiled: bool,
+    *,
+    name: str = "GPU",
+    driver_version: str = "",
+) -> GpuDeviceProfile:
+    """Apply architecture-specific precision/atomic rules (e.g. Pascal sm_61 vs Ampere sm_80)."""
+    major, minor = 0, 0
+    parts = str(compute_cap).strip().split(".")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        major, minor = int(parts[0]), int(parts[1])
+
+    # Consumer/workstation Pascal (sm_61), Turing (sm_75), Ampere/Ada desktop (sm_86/89) throttle FP64.
+    fp64_throttled = (
+        (major == 6 and minor >= 1)
+        or (major == 7 and minor == 5)
+        or (major >= 8 and minor >= 6)
+    )
+    # Hardware atomicAdd(double*) exists starting at GP100 (sm_60) and Volta+ (sm_70+); absent on sm_61.
+    has_native_fp64_atomic = (major > 6) or (major == 6 and minor == 0)
+    # Conservative 650 bytes/cell budget at 80% VRAM utilization for 4-quadrant FVM + Krylov workspace.
+    max_cells_vram = int((max(0, int(vram_mib)) * 1024 * 1024 * 0.80) // 650)
+
+    if not cuda_compiled:
+        rec = "cpu_openmp"
+    elif fp64_throttled:
+        rec = "cuda_fp32_amg"
+    else:
+        rec = "cuda_fp64"
+
+    return GpuDeviceProfile(
+        name=name,
+        compute_capability=f"{major}.{minor}",
+        vram_mib=int(vram_mib),
+        driver_version=driver_version,
+        cuda_compiled=bool(cuda_compiled),
+        fp64_throttled=fp64_throttled,
+        has_native_fp64_atomic=has_native_fp64_atomic,
+        max_cells_vram=max_cells_vram,
+        recommended_backend=rec,
+    )
+
+
+def _probe_cpu_topology_windows() -> Tuple[int, int, int, int, bool]:
+    logical = max(1, os.cpu_count() or 1)
+    try:
+        kernel32 = ctypes.windll.kernel32
+        buf_len = ctypes.c_uint32(0)
+        kernel32.GetLogicalProcessorInformationEx(0, None, ctypes.byref(buf_len))
+        if buf_len.value == 0:
+            raise OSError("GetLogicalProcessorInformationEx returned size 0")
+        raw = (ctypes.c_ubyte * buf_len.value)()
+        ok = kernel32.GetLogicalProcessorInformationEx(0, raw, ctypes.byref(buf_len))
+        if not ok:
+            raise OSError("GetLogicalProcessorInformationEx failed")
+        buf = bytes(raw[: buf_len.value])
+        offset = 0
+        eff_classes: List[int] = []
+        while offset + 8 <= len(buf):
+            rel = int.from_bytes(buf[offset : offset + 4], "little")
+            size = int.from_bytes(buf[offset + 4 : offset + 8], "little")
+            if size < 12 or offset + size > len(buf):
+                break
+            if rel == 0 and offset + 10 <= len(buf):
+                eff_classes.append(buf[offset + 9])
+            offset += size
+        if eff_classes:
+            phys = len(eff_classes)
+            unique = set(eff_classes)
+            if len(unique) > 1:
+                mx = max(unique)
+                p_cores = sum(1 for e in eff_classes if e == mx)
+                e_cores = phys - p_cores
+                return logical, phys, p_cores, e_cores, True
+            return logical, phys, phys, 0, False
+    except Exception:
+        pass
+    phys_est = max(1, logical // 2) if logical >= 4 else logical
+    return logical, phys_est, phys_est, 0, False
+
+
+def _probe_cpu_topology_posix() -> Tuple[int, int, int, int, bool]:
+    logical = max(1, os.cpu_count() or 1)
+    p_path = Path("/sys/devices/cpu_core/cpus")
+    e_path = Path("/sys/devices/cpu_atom/cpus")
+    if p_path.is_file() and e_path.is_file():
+        def _count_list(txt: str) -> int:
+            cnt = 0
+            for part in txt.strip().split(","):
+                if not part:
+                    continue
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    cnt += int(b) - int(a) + 1
+                else:
+                    cnt += 1
+            return cnt
+
+        p_cnt = _count_list(p_path.read_text(encoding="utf-8"))
+        e_cnt = _count_list(e_path.read_text(encoding="utf-8"))
+        phys = max(1, (p_cnt + e_cnt) // 2 if p_cnt > 0 else logical)
+        return logical, phys, max(1, p_cnt), e_cnt, e_cnt > 0
+    return logical, logical, logical, 0, False
+
+
+def _probe_ram_gib() -> Tuple[float, float]:
+    if platform.system() == "Windows":
+        try:
+            class _MemStat(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            ms = _MemStat()
+            ms.dwLength = ctypes.sizeof(_MemStat)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                gi = float(1024 ** 3)
+                return round(ms.ullTotalPhys / gi, 2), round(ms.ullAvailPhys / gi, 2)
+        except Exception:
+            pass
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        vals: Dict[str, int] = {}
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                vals[parts[0].rstrip(":")] = int(parts[1])
+        tot = vals.get("MemTotal", 0) / (1024.0 ** 2)
+        avail = vals.get("MemAvailable", vals.get("MemFree", 0)) / (1024.0 ** 2)
+        if tot > 0:
+            return round(tot, 2), round(avail, 2)
+    return 16.0, 8.0
+
+
+def _probe_nvidia_smi() -> List[Tuple[str, str, int, str]]:
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return []
+    try:
+        res = subprocess.run(
+            [
+                smi,
+                "--query-gpu=name,compute_cap,memory.total,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            capture_output=True,
+            timeout=3.0,
+        )
+        if res.returncode != 0:
+            return []
+        rows: List[Tuple[str, str, int, str]] = []
+        for line in res.stdout.strip().splitlines():
+            cols = [c.strip() for c in line.split(",")]
+            if len(cols) >= 4:
+                vram = int(float(cols[2])) if cols[2].replace(".", "", 1).isdigit() else 0
+                rows.append((cols[0], cols[1], vram, cols[3]))
+        return rows
+    except Exception:
+        return []
+
+
+def probe_hardware() -> HardwareProfile:
+    """Probe CPU topology, RAM, and GPU/CUDA capabilities into a structured HardwareProfile."""
+    t0 = time.perf_counter()
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        logical, phys, p_cores, e_cores, hybrid = _probe_cpu_topology_windows()
+    else:
+        logical, phys, p_cores, e_cores, hybrid = _probe_cpu_topology_posix()
+
+    tot_ram, avail_ram = _probe_ram_gib()
+    rec_threads = max(1, min(logical, p_cores if hybrid else phys))
+    max_cells_ram = int((max(1.0, avail_ram) * (1024 ** 3) * 0.70) // 1200)
+
+    nvcc_avail = shutil.which("nvcc") is not None
+    cuda_info = get_cuda_info()
+    cuda_compiled = bool(cuda_info.get("compiled", False))
+
+    gpus: List[GpuDeviceProfile] = []
+    smi_rows = _probe_nvidia_smi()
+    if cuda_info.get("available") and cuda_info.get("devices"):
+        for idx, dev in enumerate(cuda_info["devices"]):
+            drv = smi_rows[idx][3] if idx < len(smi_rows) else ""
+            vram_mib = int(dev.get("vram_bytes", 0)) // (1024 * 1024)
+            gpus.append(
+                classify_gpu_policy(
+                    dev.get("compute_capability", "0.0"),
+                    vram_mib,
+                    cuda_compiled,
+                    name=dev.get("name", "CUDA GPU"),
+                    driver_version=drv,
+                )
+            )
+    else:
+        for name, cc, vram_mib, drv in smi_rows:
+            gpus.append(
+                classify_gpu_policy(
+                    cc, vram_mib, cuda_compiled, name=name, driver_version=drv
+                )
+            )
+
+    rec_backend = gpus[0].recommended_backend if (gpus and cuda_compiled) else "cpu_openmp"
+    dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return HardwareProfile(
+        platform_system=sys_name,
+        architecture=platform.machine() or "unknown",
+        logical_cpus=logical,
+        physical_cores=phys,
+        p_cores=p_cores,
+        e_cores=e_cores,
+        hybrid_cpu=hybrid,
+        total_ram_gib=tot_ram,
+        available_ram_gib=avail_ram,
+        recommended_omp_threads=rec_threads,
+        max_cells_ram=max_cells_ram,
+        recommended_backend=rec_backend,
+        nvcc_available=nvcc_avail,
+        cuda_compiled=cuda_compiled,
+        gpus=gpus,
+        probe_ms=dt_ms,
+    )
+
+
+def save_hardware_profile(path: Path | str, profile: Optional[HardwareProfile] = None) -> HardwareProfile:
+    prof = profile or probe_hardware()
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(prof.to_dict(), indent=2), encoding="utf-8")
+    return prof
+
+
+def load_hardware_profile(path: Path | str) -> HardwareProfile:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return HardwareProfile.from_dict(data)
+
+
+def apply_recommended_env(profile: HardwareProfile) -> None:
+    os.environ.setdefault("OMP_NUM_THREADS", str(profile.recommended_omp_threads))
+    os.environ.setdefault("OMP_PROC_BIND", "close")
+    os.environ.setdefault("OMP_PLACES", "cores")

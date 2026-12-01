@@ -1,38 +1,85 @@
 cmake_minimum_required(VERSION 3.20)
 project(cfd_solver_native LANGUAGES CXX)
 
+option(CFD_ENABLE_CUDA "Enable optional CUDA 4-quadrant FVM backend" OFF)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
     add_compile_options(
-        /std:c++20
-        /O2
-        /Oi
-        /Ot
-        /fp:precise
-        /openmp
-        /W4
-        /MP
+        $<$<COMPILE_LANGUAGE:CXX>:/std:c++20>
+        $<$<COMPILE_LANGUAGE:CXX>:/O2>
+        $<$<COMPILE_LANGUAGE:CXX>:/Oi>
+        $<$<COMPILE_LANGUAGE:CXX>:/Ot>
+        $<$<COMPILE_LANGUAGE:CXX>:/fp:precise>
+        $<$<COMPILE_LANGUAGE:CXX>:/openmp>
+        $<$<COMPILE_LANGUAGE:CXX>:/W4>
+        $<$<COMPILE_LANGUAGE:CXX>:/MP>
     )
     add_definitions(-D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -DCFD_SOLVER_EXPORTS)
 else()
-    add_compile_options(-O3 -fno-fast-math -ffp-contract=off -fopenmp -Wall -Wextra)
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:-O3>
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math>
+        $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>
+        $<$<COMPILE_LANGUAGE:CXX>:-fopenmp>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+    )
     add_definitions(-DCFD_SOLVER_EXPORTS)
 endif()
 
 find_package(OpenMP REQUIRED)
 
-add_library(cfd_solver_native SHARED
+set(SOLVER_SOURCES
     src/cfd_solver_native.cpp
     src/fvm_scalar_mms.cpp
     src/simple_piso_solver.cpp
     src/coupled_solver.cpp
     src/jfnk_solver.cpp
+    src/insitu_postproc.cpp
 )
 
+if(CFD_ENABLE_CUDA)
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+        if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+            set(CMAKE_CUDA_ARCHITECTURES "61;80")
+        else()
+            set(CMAKE_CUDA_ARCHITECTURES "75;80;89;90")
+        endif()
+    endif()
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    list(APPEND SOLVER_SOURCES cuda/fvm_cuda_kernels.cu)
+endif()
+
+add_library(cfd_solver_native SHARED ${SOLVER_SOURCES})
+
 target_link_libraries(cfd_solver_native PRIVATE OpenMP::OpenMP_CXX)
+
+if(CFD_ENABLE_CUDA)
+    target_compile_definitions(cfd_solver_native PRIVATE CFD_ENABLE_CUDA=1)
+    if(TARGET CUDA::cudart_static)
+        target_link_libraries(cfd_solver_native PRIVATE CUDA::cudart_static)
+    else()
+        target_link_libraries(cfd_solver_native PRIVATE CUDA::cudart)
+    endif()
+    if(MSVC)
+        target_compile_options(cfd_solver_native PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-allow-unsupported-compiler>
+            $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/openmp>
+        )
+        if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+            target_compile_options(cfd_solver_native PRIVATE
+                $<$<COMPILE_LANGUAGE:CUDA>:-Wno-deprecated-gpu-targets>
+            )
+        endif()
+    endif()
+endif()
 
 target_include_directories(cfd_solver_native PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

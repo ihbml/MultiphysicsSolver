@@ -1,5 +1,7 @@
 #include "cfd_solver_abi.h"
 #include "fvm_operators.hpp"
+#include "insitu_postproc.hpp"
+#include "solver_backend.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -335,6 +337,126 @@ CFD_SOLVER_API int32_t cfd_solver_run_flow(
     } catch (const std::invalid_argument& ex) {
         g_last_solver_error = ex.what();
         return CFD_SOLVER_INVALID_ARGUMENT;
+    } catch (const std::exception& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    } catch (...) {
+        g_last_solver_error = "unknown native exception";
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_compute_insitu(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* u_cell,
+    double rho,
+    double mu,
+    double* q_out,
+    double* lambda2_out,
+    double* wss_out,
+    double* yplus_out
+) {
+    try {
+        g_last_solver_error.clear();
+        return cfd_solver::compute_insitu_fields_impl(
+            n_cells, n_faces, owner, neighbour,
+            cell_centres, cell_volumes, face_centres, face_areas,
+            n_patches, patches, u_cell, rho, mu,
+            q_out, lambda2_out, wss_out, yplus_out
+        );
+    } catch (const std::domain_error& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVARIANT_VIOLATED;
+    } catch (const std::invalid_argument& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVALID_ARGUMENT;
+    } catch (const std::exception& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    } catch (...) {
+        g_last_solver_error = "unknown native exception";
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_trace_streamlines(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* u_cell,
+    int32_t n_seeds,
+    const double* seed_xyz,
+    const int64_t* seed_cells,
+    double dt_step,
+    int32_t max_steps,
+    double* points_out,
+    int32_t* counts_out
+) {
+    try {
+        g_last_solver_error.clear();
+        return cfd_solver::trace_streamlines_impl(
+            n_cells, n_faces, owner, neighbour,
+            cell_centres, cell_volumes, face_centres, face_areas,
+            n_patches, patches, u_cell, n_seeds, seed_xyz, seed_cells,
+            dt_step, max_steps, points_out, counts_out
+        );
+    } catch (const std::domain_error& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVARIANT_VIOLATED;
+    } catch (const std::invalid_argument& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_INVALID_ARGUMENT;
+    } catch (const std::exception& ex) {
+        g_last_solver_error = ex.what();
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    } catch (...) {
+        g_last_solver_error = "unknown native exception";
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API const char* cfd_solver_cuda_info_json(void) {
+#ifdef CFD_ENABLE_CUDA
+    return cfd_solver::cuda_info_json_impl();
+#else
+    return "{\"compiled\":false,\"available\":false,\"device_count\":0,\"devices\":[]}";
+#endif
+}
+
+CFD_SOLVER_API int32_t cfd_solver_cuda_verify_parity(
+    int32_t n_cells,
+    double* max_err_out,
+    double* cpu_ms_out,
+    double* gpu_ms_out
+) {
+    try {
+        g_last_solver_error.clear();
+#ifdef CFD_ENABLE_CUDA
+        return cfd_solver::cuda_verify_parity_impl(n_cells, max_err_out, cpu_ms_out, gpu_ms_out);
+#else
+        (void)n_cells;
+        (void)max_err_out;
+        (void)cpu_ms_out;
+        (void)gpu_ms_out;
+        g_last_solver_error = "CUDA backend not compiled into cfd_solver_native";
+        return CFD_SOLVER_INVALID_ARGUMENT;
+#endif
     } catch (const std::exception& ex) {
         g_last_solver_error = ex.what();
         return CFD_SOLVER_EXCEPTION_OR_OOM;
