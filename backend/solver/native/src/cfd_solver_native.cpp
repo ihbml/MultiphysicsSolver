@@ -32,9 +32,11 @@ static_assert(offsetof(SolverReportC, final_cfl) == 104, "SolverReportC.final_cf
 static_assert(sizeof(SolverThermoConfigC) == 96, "SolverThermoConfigC size mismatch");
 static_assert(offsetof(SolverThermoConfigC, p_ref) == 16, "SolverThermoConfigC.p_ref offset mismatch");
 static_assert(offsetof(SolverThermoConfigC, prandtl) == 88, "SolverThermoConfigC.prandtl offset mismatch");
-static_assert(sizeof(SolverTurbulenceConfigC) == 72, "SolverTurbulenceConfigC size mismatch");
+static_assert(sizeof(SolverTurbulenceConfigC) == 184, "SolverTurbulenceConfigC size mismatch");
 static_assert(offsetof(SolverTurbulenceConfigC, pr_t) == 24, "SolverTurbulenceConfigC.pr_t offset mismatch");
 static_assert(offsetof(SolverTurbulenceConfigC, turb_alpha) == 64, "SolverTurbulenceConfigC.turb_alpha offset mismatch");
+static_assert(offsetof(SolverTurbulenceConfigC, geko_c_sep) == 128, "SolverTurbulenceConfigC.geko_c_sep offset mismatch");
+static_assert(offsetof(SolverTurbulenceConfigC, qcr_c_cr1) == 176, "SolverTurbulenceConfigC.qcr_c_cr1 offset mismatch");
 static_assert(sizeof(SolverContinuumConfigC) == 128, "SolverContinuumConfigC size mismatch");
 static_assert(offsetof(SolverContinuumConfigC, darcy_inv_k) == 80, "SolverContinuumConfigC.darcy_inv_k offset mismatch");
 static_assert(offsetof(SolverContinuumConfigC, forchheimer_c2) == 104, "SolverContinuumConfigC.forchheimer_c2 offset mismatch");
@@ -192,10 +194,15 @@ CFD_SOLVER_API const char* cfd_solver_abi_layout_json(void) {
         "\"eos_mode\":0,\"transport_mode\":4,\"enable_viscous_heating\":8,\"enable_pressure_work\":12,"
         "\"p_ref\":16,\"r_specific\":24,\"gamma\":32,\"p_inf\":40,\"t_crit\":48,\"p_crit\":56,"
         "\"omega_ac\":64,\"suth_c1\":72,\"suth_s\":80,\"prandtl\":88}},"
-        "\"SolverTurbulenceConfigC\":{\"size\":72,\"offsets\":{"
+        "\"SolverTurbulenceConfigC\":{\"size\":184,\"offsets\":{"
         "\"model\":0,\"wall_law\":4,\"enable_curvature_corr\":8,\"enable_gamma_transition\":12,"
-        "\"enable_compressibility_corr\":16,\"pad0\":20,\"pr_t\":24,\"c_sgs\":32,"
-        "\"k_inlet\":40,\"omega_inlet\":48,\"nu_t_inlet\":56,\"turb_alpha\":64}},"
+        "\"enable_compressibility_corr\":16,\"enable_low_re_corr\":20,\"pr_t\":24,\"c_sgs\":32,"
+        "\"k_inlet\":40,\"omega_inlet\":48,\"nu_t_inlet\":56,\"turb_alpha\":64,"
+        "\"enable_kato_launder\":72,\"enable_qcr_corner\":76,\"enable_prod_limiter\":80,"
+        "\"enable_wall_dist_free\":84,\"sbes_les_submodel\":88,\"pad1\":92,"
+        "\"prod_clip_factor\":96,\"sc_t\":104,\"a1_sst\":112,\"beta_star\":120,"
+        "\"geko_c_sep\":128,\"geko_c_nw\":136,\"geko_c_mix\":144,\"geko_c_jet\":152,"
+        "\"geko_c_bf_tur\":160,\"geko_c_bf_lam\":168,\"qcr_c_cr1\":176}},"
         "\"SolverContinuumConfigC\":{\"size\":128,\"offsets\":{"
         "\"rheology_mode\":0,\"enable_porous\":4,\"porous_region_id\":8,\"pad0\":12,"
         "\"mu_0\":16,\"mu_inf\":24,\"k_cons\":32,\"n_index\":40,\"lambda_cy\":48,\"a_cy\":56,"

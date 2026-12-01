@@ -167,7 +167,9 @@ inline void solve_transport_scalar(
     const SolverConfigC& cfg,
     const SolverExecConfigC* exec_cfg,
     double floor_val,
-    int& lin_iters_acc
+    int& lin_iters_acc,
+    bool fix_wall_cell = false,
+    const std::vector<uint8_t>* is_wall_cell = nullptr
 ) {
     const int64_t n_cells = mesh.n_cells;
     const size_t nc = static_cast<size_t>(n_cells);
@@ -183,6 +185,11 @@ inline void solve_transport_scalar(
             if (region[si] != 0) {
                 mat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
                 rhs[si] = floor_val;
+                continue;
+            }
+            if (fix_wall_cell && is_wall_cell && (*is_wall_cell)[si] != 0) {
+                mat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
+                rhs[si] = std::max(bc_wall_val[si], floor_val);
                 continue;
             }
             const double v_i = std::max(mesh.volume[si], 1e-30);
@@ -259,7 +266,10 @@ inline void evaluate_wall_law_cells(
     std::vector<double>& wall_omega_val,
     std::vector<double>& wall_mu_t,
     std::vector<double>& wall_h_eff,
-    std::vector<uint8_t>& is_wall_cell
+    std::vector<uint8_t>& is_wall_cell,
+    std::vector<double>* wall_eps_val = nullptr,
+    const std::vector<double>* k_cell = nullptr,
+    double c_mu_wall = 0.09
 ) {
     for (int64_t f = 0; f < mesh.n_faces; ++f) {
         const size_t sf = static_cast<size_t>(f);
@@ -281,10 +291,12 @@ inline void evaluate_wall_law_cells(
         const double pr_loc = cp_cell[sp] * mu_lam[sp] / std::max(kappa_base[sp], 1e-12);
         const auto ws = turb::eval_all_yplus_wall(
             rho_cell[sp], mu_lam[sp], cp_cell[sp], pr_loc,
-            pr_t > 0.0 ? pr_t : 0.85, norm(dut), yp, temp[sp], pbc.t_val
+            pr_t > 0.0 ? pr_t : 0.85, norm(dut), yp, temp[sp], pbc.t_val,
+            k_cell ? (*k_cell)[sp] : 0.0, c_mu_wall
         );
         is_wall_cell[sp] = 1;
         wall_omega_val[sp] = ws.omega_wall;
+        if (wall_eps_val) (*wall_eps_val)[sp] = ws.eps_wall;
         wall_mu_t[sp] = ws.mu_t_wall;
         wall_h_eff[sp] = (ws.t_plus > 0.0) ? (rho_cell[sp] * cp_cell[sp] * ws.utau / ws.t_plus) : 0.0;
     }

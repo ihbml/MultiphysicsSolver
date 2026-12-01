@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+from enum import IntEnum
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -44,6 +45,32 @@ class SolverThermoConfigC(ctypes.Structure):
     ]
 
 
+class SolverTurbulenceModel(IntEnum):
+    LAMINAR = 0
+    K_OMEGA_SST = 1
+    SA_NOFT2 = 2
+    REALIZABLE_KE = 3
+    WALE_LES = 4
+    VREMAN_LES = 5
+    SST_IDDES = 6
+    SA_IDDES = 7
+    STANDARD_KE = 8
+    RNG_KE = 9
+    STANDARD_K_OMEGA = 10
+    BSL_K_OMEGA = 11
+    GEKO = 12
+    WJ_BSL_EARSM = 13
+    SST_SAS = 14
+    SST_SBES = 15
+    SST_DDES = 16
+    SMAGORINSKY_LES = 17
+    DYNAMIC_SMAGORINSKY_LES = 18
+    TRANSITION_KKL_OMEGA = 19
+    TRANSITION_SST_4EQN = 20
+    RSM_SSG = 21
+    RSM_LRR = 22
+
+
 class SolverTurbulenceConfigC(ctypes.Structure):
     _fields_ = [
         ("model", ctypes.c_int32),
@@ -51,13 +78,30 @@ class SolverTurbulenceConfigC(ctypes.Structure):
         ("enable_curvature_corr", ctypes.c_int32),
         ("enable_gamma_transition", ctypes.c_int32),
         ("enable_compressibility_corr", ctypes.c_int32),
-        ("pad0", ctypes.c_int32),
+        ("enable_low_re_corr", ctypes.c_int32),
         ("pr_t", ctypes.c_double),
         ("c_sgs", ctypes.c_double),
         ("k_inlet", ctypes.c_double),
         ("omega_inlet", ctypes.c_double),
         ("nu_t_inlet", ctypes.c_double),
         ("turb_alpha", ctypes.c_double),
+        ("enable_kato_launder", ctypes.c_int32),
+        ("enable_qcr_corner", ctypes.c_int32),
+        ("enable_prod_limiter", ctypes.c_int32),
+        ("enable_wall_dist_free", ctypes.c_int32),
+        ("sbes_les_submodel", ctypes.c_int32),
+        ("pad1", ctypes.c_int32),
+        ("prod_clip_factor", ctypes.c_double),
+        ("sc_t", ctypes.c_double),
+        ("a1_sst", ctypes.c_double),
+        ("beta_star", ctypes.c_double),
+        ("geko_c_sep", ctypes.c_double),
+        ("geko_c_nw", ctypes.c_double),
+        ("geko_c_mix", ctypes.c_double),
+        ("geko_c_jet", ctypes.c_double),
+        ("geko_c_bf_tur", ctypes.c_double),
+        ("geko_c_bf_lam", ctypes.c_double),
+        ("qcr_c_cr1", ctypes.c_double),
     ]
 
 
@@ -162,12 +206,29 @@ class TurbulenceConfig:
     enable_curvature_corr: bool = False
     enable_gamma_transition: bool = False
     enable_compressibility_corr: bool = False
+    enable_low_re_corr: bool = False
     pr_t: float = 0.85
     c_sgs: float = 0.325
     k_inlet: float = 1e-3
     omega_inlet: float = 1.0
     nu_t_inlet: float = 1e-5
     turb_alpha: float = 0.7
+    enable_kato_launder: bool = False
+    enable_qcr_corner: bool = False
+    enable_prod_limiter: bool = True
+    enable_wall_dist_free: bool = False
+    sbes_les_submodel: int = 0
+    prod_clip_factor: float = 10.0
+    sc_t: float = 0.7
+    a1_sst: float = 0.31
+    beta_star: float = 0.09
+    geko_c_sep: float = 1.75
+    geko_c_nw: float = 0.5
+    geko_c_mix: float = -999.0
+    geko_c_jet: float = 0.9
+    geko_c_bf_tur: float = 2.0
+    geko_c_bf_lam: float = 25.0
+    qcr_c_cr1: float = 0.3
 
     def to_c(self) -> SolverTurbulenceConfigC:
         return SolverTurbulenceConfigC(
@@ -176,13 +237,30 @@ class TurbulenceConfig:
             enable_curvature_corr=1 if self.enable_curvature_corr else 0,
             enable_gamma_transition=1 if self.enable_gamma_transition else 0,
             enable_compressibility_corr=1 if self.enable_compressibility_corr else 0,
-            pad0=0,
+            enable_low_re_corr=1 if self.enable_low_re_corr else 0,
             pr_t=float(self.pr_t),
             c_sgs=float(self.c_sgs),
             k_inlet=float(self.k_inlet),
             omega_inlet=float(self.omega_inlet),
             nu_t_inlet=float(self.nu_t_inlet),
             turb_alpha=float(self.turb_alpha),
+            enable_kato_launder=1 if self.enable_kato_launder else 0,
+            enable_qcr_corner=1 if self.enable_qcr_corner else 0,
+            enable_prod_limiter=1 if self.enable_prod_limiter else -1,
+            enable_wall_dist_free=1 if self.enable_wall_dist_free else 0,
+            sbes_les_submodel=int(self.sbes_les_submodel),
+            pad1=0,
+            prod_clip_factor=float(self.prod_clip_factor),
+            sc_t=float(self.sc_t),
+            a1_sst=float(self.a1_sst),
+            beta_star=float(self.beta_star),
+            geko_c_sep=float(self.geko_c_sep),
+            geko_c_nw=float(self.geko_c_nw),
+            geko_c_mix=float(self.geko_c_mix),
+            geko_c_jet=float(self.geko_c_jet),
+            geko_c_bf_tur=float(self.geko_c_bf_tur),
+            geko_c_bf_lam=float(self.geko_c_bf_lam),
+            qcr_c_cr1=float(self.qcr_c_cr1),
         )
 
 
@@ -370,8 +448,12 @@ class ExtendedFVMSolver:
         t = np.full(nc, cfg.t_ref, dtype=np.float64) if t_init is None else np.ascontiguousarray(t_init, dtype=np.float64).copy()
         turb = np.zeros((nc, 2), dtype=np.float64) if turb_init is None else np.ascontiguousarray(turb_init, dtype=np.float64).copy()
         if turb_init is None and turb_cfg is not None:
-            turb[:, 0] = turb_cfg.k_inlet if turb_cfg.model != 2 else turb_cfg.nu_t_inlet
-            turb[:, 1] = turb_cfg.omega_inlet
+            m_int = int(turb_cfg.model)
+            turb[:, 0] = turb_cfg.nu_t_inlet if m_int in (2, 6) else turb_cfg.k_inlet
+            if m_int in (3, 8, 9, 21, 22):
+                turb[:, 1] = max(0.09 * turb_cfg.k_inlet * turb_cfg.omega_inlet, 1e-4)
+            else:
+                turb[:, 1] = turb_cfg.omega_inlet
         rho = np.full(nc, cfg.rho, dtype=np.float64)
         face_mass = np.zeros(nf, dtype=np.float64)
 

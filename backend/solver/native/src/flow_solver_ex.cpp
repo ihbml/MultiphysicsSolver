@@ -10,6 +10,8 @@
 #include "thermo_eos.hpp"
 #include "turbulence_les_des.hpp"
 #include "turbulence_rans.hpp"
+#include "turbulence_step.hpp"
+#include "turbulence_transition_rsm.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -108,8 +110,10 @@ int32_t run_flow_ex_impl(
     const double w_init = (tcfg.omega_inlet > 0.0) ? tcfg.omega_inlet : 1.0;
     const double nu_init = (tcfg.nu_t_inlet > 0.0) ? tcfg.nu_t_inlet : 1e-5;
     std::vector<double> turb1(nc, (tcfg.model == TURB_SA_NOFT2 || tcfg.model == TURB_SA_IDDES) ? nu_init : k_init);
-    std::vector<double> turb2(nc, w_init);
-    std::vector<double> gamma_int(nc, 1.0);
+    std::vector<double> turb2(nc, turb::is_k_epsilon_or_rsm(tcfg.model) ? std::max(0.09 * k_init * w_init, 1e-4) : w_init);
+    turb::TurbulenceExtraState turb_extra;
+    turb_extra.init(nc, tcfg, k_init);
+    turb::TurbulenceStepBuffers tbuf;
 
     for (size_t i = 0; i < nc; ++i) {
         if (region[i] == 0) {
@@ -250,78 +254,12 @@ int32_t run_flow_ex_impl(
         const auto guz = compute_u_grad(uz, 2);
         const auto gp = compute_p_grad(p);
 
-        // 1. Evaluate cell-local non-Newtonian rheology + turbulence eddy viscosity & All-y+ wall state
-        std::vector<double> wall_omega_val(nc, w_init), wall_mu_t(nc, 0.0), wall_h_eff(nc, 0.0);
-        std::vector<uint8_t> is_wall_cell(nc, 0);
-        if (tcfg.wall_law == WALL_LAW_SPALDING_ALL_YPLUS && tcfg.model != TURB_LAMINAR) {
-            evaluate_wall_law_cells(
-                mesh, pm, region, ux, uy, uz, temp, rho_cell, mu_lam, cp_cell, kappa_base,
-                tcfg.pr_t, wall_omega_val, wall_mu_t, wall_h_eff, is_wall_cell
-            );
-        }
-
-        std::vector<double> tb1_diag(nc, 0.0), tb1_rhs(nc, 0.0), tb2_diag(nc, 0.0), tb2_rhs(nc, 0.0);
-        std::vector<double> tb1_diff(nc, cfg.mu), tb2_diff(nc, cfg.mu);
-        auto nzero_bc = [&](int64_t, double v, double& ov) -> ops::ScalarBcKind {
-            ov = v;
-            return ops::ScalarBcKind::neumann_zero;
-        };
-        std::vector<Vec3> gk, gw;
-        if (tcfg.model == TURB_K_OMEGA_SST || tcfg.model == TURB_SST_IDDES ||
-            tcfg.model == TURB_SA_NOFT2 || tcfg.model == TURB_SA_IDDES) {
-            gk = ops::compute_gradients_wls(mesh, turb1, nzero_bc, region.data(), 0);
-            gw = ops::compute_gradients_wls(mesh, turb2, nzero_bc, region.data(), 0);
-        }
-
-        for (size_t i = 0; i < nc; ++i) {
-            if (region[i] != 0) continue;
-            const double gd = continuum::shear_rate_from_grad(gux[i], guy[i], guz[i]);
-            const double mu_rh = continuum::eval_rheology_viscosity(ccfg, mu_lam[i], gd);
-            mu_lam[i] = mu_rh;
-
-            const double wx = guz[i].y - guy[i].z;
-            const double wy = gux[i].z - guz[i].x;
-            const double wz = guy[i].x - gux[i].y;
-            const double om_mag = std::sqrt(wx * wx + wy * wy + wz * wz);
-            const double h_cell = std::cbrt(std::max(mesh.volume[i], 1e-30));
-
-            if (tcfg.model == TURB_LAMINAR) {
-                mu_t[i] = 0.0;
-            } else if (tcfg.model == TURB_WALE_LES) {
-                mu_t[i] = turb::eval_wale_mu_sgs(rho_cell[i], gux[i], guy[i], guz[i], h_cell, tcfg.c_sgs > 0.0 ? tcfg.c_sgs : 0.325);
-            } else if (tcfg.model == TURB_VREMAN_LES) {
-                mu_t[i] = turb::eval_vreman_mu_sgs(rho_cell[i], gux[i], guy[i], guz[i], h_cell, tcfg.c_sgs > 0.0 ? tcfg.c_sgs : 0.07);
-            } else if (tcfg.model == TURB_SA_NOFT2 || tcfg.model == TURB_SA_IDDES) {
-                const auto rs = (tcfg.model == TURB_SA_IDDES)
-                    ? turb::eval_sa_iddes(tcfg, rho_cell[i], mu_rh, turb1[i], wall_dist[i], h_cell, gd, om_mag, gk[i], mesh.volume[i])
-                    : turb::eval_sa_noft2(tcfg, rho_cell[i], mu_rh, turb1[i], wall_dist[i], gd, om_mag, gk[i], mesh.volume[i]);
-                mu_t[i] = rs.mu_t;
-                tb1_rhs[i] = rs.rhs_1;
-                tb1_diag[i] = rs.diag_1;
-                tb1_diff[i] = mu_rh + rho_cell[i] * turb1[i] * rs.sigma_1;
-            } else if (tcfg.model == TURB_REALIZABLE_KE) {
-                const auto rs = turb::eval_realizable_ke(tcfg, rho_cell[i], mu_rh, turb1[i], turb2[i], gd, om_mag, c_snd[i], mesh.volume[i]);
-                mu_t[i] = rs.mu_t;
-                tb1_rhs[i] = rs.rhs_1; tb1_diag[i] = rs.diag_1;
-                tb2_rhs[i] = rs.rhs_2; tb2_diag[i] = rs.diag_2;
-                tb1_diff[i] = mu_rh + rs.mu_t / rs.sigma_1;
-                tb2_diff[i] = mu_rh + rs.mu_t / rs.sigma_2;
-            } else {
-                const auto rs = (tcfg.model == TURB_SST_IDDES)
-                    ? turb::eval_sst_iddes(tcfg, rho_cell[i], mu_rh, turb1[i], turb2[i], wall_dist[i], h_cell, gd, om_mag, gk[i], gw[i], c_snd[i], mesh.volume[i])
-                    : turb::eval_k_omega_sst(tcfg, rho_cell[i], mu_rh, turb1[i], turb2[i], gamma_int[i], wall_dist[i], gd, om_mag, gk[i], gw[i], c_snd[i], mesh.volume[i]);
-                mu_t[i] = rs.mu_t;
-                gamma_int[i] = rs.gamma_int;
-                tb1_rhs[i] = rs.rhs_1; tb1_diag[i] = rs.diag_1;
-                tb2_rhs[i] = rs.rhs_2; tb2_diag[i] = rs.diag_2;
-                tb1_diff[i] = mu_rh + rs.sigma_1 * rs.mu_t;
-                tb2_diff[i] = mu_rh + rs.sigma_2 * rs.mu_t;
-            }
-            if (is_wall_cell[i]) mu_t[i] = wall_mu_t[i];
-            mu_eff[i] = mu_rh + mu_t[i];
-            const double pr_t = (tcfg.pr_t > 0.0) ? tcfg.pr_t : 0.85;
-            kap_eff[i] = kap_lam[i] + cp_cell[i] * mu_t[i] / pr_t;
-        }
+        // 1. Evaluate cell-local non-Newtonian rheology + all 23 turbulence models & QCR/EARSM/RSM stress
+        turb::evaluate_turbulence_step(
+            mesh, pm, region, tcfg, ccfg, ux, uy, uz, temp, rho_cell, mu_lam, cp_cell,
+            kap_lam, kappa_base, c_snd, wall_dist, gux, guy, guz,
+            turb1, turb2, turb_extra, mu_t, mu_eff, kap_eff, w_init, tbuf
+        );
 
         // 2. Segregated Momentum Equations (including viscous transpose + divergence + porous rank-1 Jacobian)
         std::vector<std::vector<double>> vel_comps(3);
@@ -381,6 +319,10 @@ int32_t run_flow_ex_impl(
                         const double jac_cc = por.jac[comp][comp];
                         diag_unrel += jac_cc * v_i;
                         b_i += (jac_cc * (*vel_prev_ptrs[comp])[si] - sink_c) * v_i;
+                    }
+                    if (!tbuf.aniso_mom_rhs.empty()) {
+                        const Vec3& ar = tbuf.aniso_mom_rhs[si];
+                        b_i += (comp == 0) ? ar.x : (comp == 1 ? ar.y : ar.z);
                     }
 
                     int64_t r0 = 0, r1 = 0;
@@ -607,18 +549,12 @@ int32_t run_flow_ex_impl(
             }
         }
 
-        // 4. Solve Turbulence Transport Equations (for RANS & IDDES models)
-        if (tcfg.model == TURB_K_OMEGA_SST || tcfg.model == TURB_SST_IDDES) {
-            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb1_diff, tb1_diag, tb1_rhs, wall_omega_val, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters);
-            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb2_diff, tb2_diag, tb2_rhs, wall_omega_val, (tcfg.wall_law == WALL_LAW_SPALDING_ALL_YPLUS), w_init, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-6, total_lin_iters);
-        } else if (tcfg.model == TURB_SA_NOFT2 || tcfg.model == TURB_SA_IDDES) {
-            std::vector<double> zero_w(nc, 0.0);
-            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb1_diff, tb1_diag, tb1_rhs, zero_w, true, nu_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 0.0, total_lin_iters);
-        } else if (tcfg.model == TURB_REALIZABLE_KE) {
-            std::vector<double> zero_w(nc, 0.0);
-            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb1_diff, tb1_diag, tb1_rhs, zero_w, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters);
-            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb2_diff, tb2_diag, tb2_rhs, zero_w, false, w_init, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-8, total_lin_iters);
-        }
+        // 4. Solve Turbulence Transport Equations (1-, 2-, 3-, 4-, or 7-Equation Models)
+        turb::solve_turbulence_equations_step(
+            mesh, sparsity, pm, region, face_mass, tbuf, tcfg,
+            k_init, w_init, nu_init, alpha_tb, dt_safe, has_transient, rho_cell,
+            tb1_old_n, tb2_old_n, turb1, turb2, turb_extra, cfg, exec_cfg, total_lin_iters
+        );
 
         // 5. Optional Energy Equation (including Dp/Dt + tau : grad(u) + Jayatilleke thermal wall law)
         if (cfg.enable_energy != 0 && t_io) {
@@ -626,7 +562,7 @@ int32_t run_flow_ex_impl(
             solve_energy_equation(
                 mesh, sparsity, pm, region, ux, uy, uz, p, p_old_n, t_old_n,
                 face_mass, rho_cell, cp_cell, kap_eff, mu_eff, gux, guy, guz, gp_t,
-                is_wall_cell, wall_h_eff, has_transient, dt_safe, alpha_t,
+                tbuf.is_wall_cell, tbuf.wall_h_eff, has_transient, dt_safe, alpha_t,
                 cfg, exec_cfg, thermo_cfg, temp, total_lin_iters
             );
         }
@@ -677,6 +613,7 @@ int32_t run_flow_ex_impl(
         if (has_transient) {
             ux_old_n = ux; uy_old_n = uy; uz_old_n = uz; p_old_n = p; t_old_n = temp;
             tb1_old_n = turb1; tb2_old_n = turb2;
+            turb_extra.advance_old_time(tcfg);
             u_face_old_n = u_face_prev; u_bar_old_n = u_bar_prev;
         }
     }

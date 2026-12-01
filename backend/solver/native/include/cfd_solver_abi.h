@@ -241,6 +241,21 @@ enum CfdTurbulenceModel : int32_t {
     TURB_VREMAN_LES = 5,
     TURB_SST_IDDES = 6,
     TURB_SA_IDDES = 7,
+    TURB_STANDARD_KE = 8,
+    TURB_RNG_KE = 9,
+    TURB_STANDARD_K_OMEGA = 10,
+    TURB_BSL_K_OMEGA = 11,
+    TURB_GEKO = 12,
+    TURB_WJ_BSL_EARSM = 13,
+    TURB_SST_SAS = 14,
+    TURB_SST_SBES = 15,
+    TURB_SST_DDES = 16,
+    TURB_SMAGORINSKY_LES = 17,
+    TURB_DYNAMIC_SMAGORINSKY_LES = 18,
+    TURB_TRANSITION_KKL_OMEGA = 19,
+    TURB_TRANSITION_SST_4EQN = 20,
+    TURB_RSM_SSG = 21,
+    TURB_RSM_LRR = 22,
 };
 
 enum CfdWallLawMode : int32_t {
@@ -298,13 +313,30 @@ typedef struct SolverTurbulenceConfigC {
     int32_t enable_curvature_corr;
     int32_t enable_gamma_transition;
     int32_t enable_compressibility_corr;
-    int32_t pad0;
+    int32_t enable_low_re_corr;
     double pr_t;
     double c_sgs;
     double k_inlet;
     double omega_inlet;
     double nu_t_inlet;
     double turb_alpha;
+    int32_t enable_kato_launder;
+    int32_t enable_qcr_corner;
+    int32_t enable_prod_limiter;
+    int32_t enable_wall_dist_free;
+    int32_t sbes_les_submodel;
+    int32_t pad1;
+    double prod_clip_factor;
+    double sc_t;
+    double a1_sst;
+    double beta_star;
+    double geko_c_sep;
+    double geko_c_nw;
+    double geko_c_mix;
+    double geko_c_jet;
+    double geko_c_bf_tur;
+    double geko_c_bf_lam;
+    double qcr_c_cr1;
 } SolverTurbulenceConfigC;
 
 typedef struct SolverContinuumConfigC {

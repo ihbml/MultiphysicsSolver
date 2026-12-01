@@ -15,7 +15,7 @@
 namespace cfd_solver {
 namespace {
 
-constexpr int kFgmresM = 16;
+constexpr int kFgmresM = 32;
 constexpr int kBlockSize = 256;
 
 template <typename T>
@@ -576,7 +576,7 @@ int32_t verify_gpu_precond_parity_impl(
     std::vector<double> x_gpu(nc, 0.0);
     const int32_t st = solve_scalar_linear_gpu_impl(
         mesh, diag.data(), a_on.data(), a_no.data(), rhs.data(), x_gpu.data(),
-        precond_mode, backend_mode, false, 1e-11, 1000, iters_out, nullptr, gpu_ms_out);
+        precond_mode, backend_mode, false, 1e-11, 4000, iters_out, nullptr, gpu_ms_out);
     if (st != CFD_SOLVER_OK) return st;
 
     double max_err = 0.0;

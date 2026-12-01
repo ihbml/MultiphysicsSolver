@@ -132,20 +132,37 @@ fields = [
 ]
 
 [solver_struct.SolverTurbulenceConfigC]
-size = 72
+size = 184
 fields = [
   ["model", "i32", 0],
   ["wall_law", "i32", 4],
   ["enable_curvature_corr", "i32", 8],
   ["enable_gamma_transition", "i32", 12],
   ["enable_compressibility_corr", "i32", 16],
-  ["pad0", "i32", 20],
+  ["enable_low_re_corr", "i32", 20],
   ["pr_t", "f64", 24],
   ["c_sgs", "f64", 32],
   ["k_inlet", "f64", 40],
   ["omega_inlet", "f64", 48],
   ["nu_t_inlet", "f64", 56],
   ["turb_alpha", "f64", 64],
+  ["enable_kato_launder", "i32", 72],
+  ["enable_qcr_corner", "i32", 76],
+  ["enable_prod_limiter", "i32", 80],
+  ["enable_wall_dist_free", "i32", 84],
+  ["sbes_les_submodel", "i32", 88],
+  ["pad1", "i32", 92],
+  ["prod_clip_factor", "f64", 96],
+  ["sc_t", "f64", 104],
+  ["a1_sst", "f64", 112],
+  ["beta_star", "f64", 120],
+  ["geko_c_sep", "f64", 128],
+  ["geko_c_nw", "f64", 136],
+  ["geko_c_mix", "f64", 144],
+  ["geko_c_jet", "f64", 152],
+  ["geko_c_bf_tur", "f64", 160],
+  ["geko_c_bf_lam", "f64", 168],
+  ["qcr_c_cr1", "f64", 176],
 ]
 
 [solver_struct.SolverContinuumConfigC]

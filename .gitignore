@@ -16,6 +16,7 @@ resources/reference_spickzettel/LMArena/
 # 2. Große gespeicherte Webseiten & PDF-Literatur (literature_survey_2026.md bleibt versioniert)
 resources/papers/ProgrammingLanguage/
 resources/papers/*.pdf
+resources/AnsysDocumentation/
 
 # 3. Python Virtual Environments & Test-Caches
 .venv/

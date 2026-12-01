@@ -44,6 +44,7 @@ from backend.solver.solver_ex import (
     SolverHarmonicConfigC,
     SolverThermoConfigC,
     SolverTurbulenceConfigC,
+    SolverTurbulenceModel,
     ThermoConfig,
     TurbulenceConfig,
 )
@@ -75,6 +76,7 @@ __all__ = [
     "SolverThermalBcType",
     "SolverThermoConfigC",
     "SolverTurbulenceConfigC",
+    "SolverTurbulenceModel",
     "ThermoConfig",
     "TurbulenceConfig",
     "apply_recommended_env",
