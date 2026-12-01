@@ -69,7 +69,8 @@ inline WlsCellPrecomp::Mat3 invert_3x3_reg(const double a_in[3][3]) noexcept {
 inline WlsCellPrecomp build_wls_precomp(
     const FvmMeshLayout& mesh,
     const PatchMap& pm,
-    const std::vector<int32_t>& region
+    const std::vector<int32_t>& region,
+    bool body_force_active = false
 ) {
     WlsCellPrecomp out;
     const size_t nc = static_cast<size_t>(mesh.n_cells);
@@ -112,12 +113,15 @@ inline WlsCellPrecomp build_wls_precomp(
                 const Vec3 df = mesh.fcenter(f) - xi;
                 const Vec3 dm = s * (2.0 * dot(df, s) / s2);
 
-                const Vec3 dp = (bc == BC_OUTLET_PRESSURE) ? df : dm;
-                if (norm2(dp) > 1e-30) {
-                    const double wp = 1.0 / norm2(dp);
-                    const double da[3]{dp.x, dp.y, dp.z};
-                    for (int r = 0; r < 3; ++r)
-                        for (int c = 0; c < 3; ++c) ap[r][c] += wp * da[r] * da[c];
+                const bool include_p = (bc == BC_OUTLET_PRESSURE) || !body_force_active;
+                if (include_p) {
+                    const Vec3 dp = (bc == BC_OUTLET_PRESSURE) ? df : dm;
+                    if (norm2(dp) > 1e-30) {
+                        const double wp = 1.0 / norm2(dp);
+                        const double da[3]{dp.x, dp.y, dp.z};
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c < 3; ++c) ap[r][c] += wp * da[r] * da[c];
+                    }
                 }
                 const Vec3 du = (bc == BC_OUTLET_PRESSURE || bc == BC_SYMMETRY) ? dm : df;
                 if (norm2(du) > 1e-30) {
@@ -238,6 +242,8 @@ inline void evaluate_coupled_residual_t(
         pv[si] = x_state[si * 4 + 3];
     }
 
+    const bool body_force_active = enable_mrf || (cfg.beta_thermal != 0.0);
+
     auto p_bc = [&](int64_t f, const Scalar& p_i, Scalar& ov) -> ops::ScalarBcKind {
         const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
         if (pi < 0) return ops::ScalarBcKind::internal;
@@ -248,6 +254,7 @@ inline void evaluate_coupled_residual_t(
         }
         if (bc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
         if (bc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+        if (body_force_active) return ops::ScalarBcKind::empty;
         ov = p_i;
         return ops::ScalarBcKind::neumann_zero;
     };

@@ -40,6 +40,9 @@ set(SOLVER_SOURCES
     src/coupled_solver.cpp
     src/jfnk_solver.cpp
     src/insitu_postproc.cpp
+    src/flow_solver_ex.cpp
+    src/compressible_solver.cpp
+    src/harmonic_balance.cpp
 )
 
 if(CFD_ENABLE_CUDA)
@@ -54,7 +57,7 @@ if(CFD_ENABLE_CUDA)
     endif()
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    list(APPEND SOLVER_SOURCES cuda/fvm_cuda_kernels.cu)
+    list(APPEND SOLVER_SOURCES cuda/fvm_cuda_kernels.cu cuda/fvm_gpu_precond.cu)
 endif()
 
 add_library(cfd_solver_native SHARED ${SOLVER_SOURCES})

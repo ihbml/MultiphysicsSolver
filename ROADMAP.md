@@ -74,21 +74,18 @@ flowchart LR
 
 *(Gemäß [`literature_survey_2026.md` §9.18–9.23, Kap. 10](resources/papers/literature_survey_2026.md) und [`SUGGESTIONS_BACKEND.md` §13–15](SUGGESTIONS_BACKEND.md))*
 
-* [ ] **Primärer Standard — Matrix-Free / Block-Coupled Newton-Krylov Solver (`backend/solver/native/`):**
-  * **Enzyme Forward-AD JFNK (`FGMRES` / `BiCGStab(2)`):** Matrixfreies $\mathcal{J}\mathbf{v} = \frac{\partial\mathbf{R}}{\partial\mathbf{U}}\mathbf{v}$ in $\mathcal{O}(N)$ VRAM (50–65 % weniger Speicher als voll assembliertes `Block-CSR`) mit unterrelaxations- und zeitschritt-konsistentem Rhie-Chow (*Moukalled, Mangani & Darwish*, `Snippet 30`).
-  * **Modulare Rechts-Vorkonditionierer $\mathcal{P}^{-1}$:**
-    1. *Krylov-SIMPLE & Augmented-Lagrangian (`AL-SIMPLE`, Klaij & Vuik):* Beseitigt Gitter- und $1000:1$-Grenzschicht-Stagnation.
-    2. *$4\times 4$ MRF/AMI Block-Coupled & Two-Phase `PCD` (*Mangani/Darwish* & *El Ouafa*, `Snippets 21–22`):* Für Turbomaschinen und Dichte-/Viskositätssprünge bis $10^6$.
-    3. *$5\times 5$ Pressure-Based All-Mach Block $(u,v,w,p,T)$:* Nahtlos von $\text{Ma} = 10^{-4}$ bis Überschall & Kavitation.
-    4. *Zweistufiger `CPR` (Constrained Pressure Residual, `Snippet 30`):* 1 skalarer Druck-AMG-V-Zyklus + 1 zelllokaler GPU-Block-Jacobi/BILU(0)-Sweep für steife Mehrspezies-Chemie ($M = 10\text{–}50$ DOFs/Zelle).
-* [ ] **Leichtgewichts-Modus — Transientes Segregiertes PISO / Fractional-Step ($\text{CFL} \le 1$):**
-  * Mit Multi-Pass Rhie-Chow Re-Evaluation (`Snippet 15`), Kinetische-Energie-erhaltender (KEP) Konvektion und `GCRO-DR` Krylov-Subraum-Deflation für WALE-LES, FWH-Akustik und OPMIS SPH-FVM.
-* [ ] **Mixed-Precision AMG (`FP32` innen / `FP64` außen) + Spektrale Graph-Sparsifikation & `AA(m)`:**
-  * Normierte Defekt-Skalierung gegen `FP32`-Underflow, Operator-Complexity $\sigma_{\text{op}} \le 1{,}35$ auf Polyedergittern und Anderson Acceleration `AA(5)` (`Snippet 24`).
+* [x] **Primärer Standard — Matrix-Free / Block-Coupled Newton-Krylov & Erweiterter All-Mach/Multiphysik-Solver (`backend/solver/native/`):**
+  * **Enzyme / FD JFNK (`FGMRES` / `BiCGStab(2)`):** Matrixfreies $\mathcal{J}\mathbf{v} = \frac{\partial\mathbf{R}}{\partial\mathbf{U}}\mathbf{v}$ in $\mathcal{O}(N)$ VRAM mit unterrelaxations- und zeitschritt-konsistentem Rhie-Chow, Body-Force-WLS-Randdruck (`jfnk_solver.cpp`) und diagonal skaliertem Anderson-Mixing `AA(m)`.
+  * **Sprint 2.5D Real-Mesh GPU-FGMRES (`device_mesh.cuh`, `fvm_gpu_precond.cu`):** Persistenter 8-Slot-Pool (`Meng et al.`), strikte 6-reguläre-Faces-`X-MCGS`-Zellmaske, FP64-outer `FGMRES(16)` (ohne Host-Roundtrip in den Reduktionen), `Q6_NEWTON` / `ISAI0` / `X_MCGS` + optionaler Thomas-Line-Sweep.
+  * **Vorgezogene Multiphysik & Kompressible EOS (`flow_solver_ex.cpp`, `compressible_solver.cpp`, `thermo_eos.hpp`):** Zelllokale SoA-Felder (`rho_cell`, `psi_cell`, `mu_eff`, `kappa_eff`, `cp_cell`), Idealgas / geschlossene $w=\sqrt{T}$-Peng-Robinson-EOS / Stiffened Gas mit $p_{\text{abs}}=p_{\text{ref}}+p'$, `ECKEP+HES` & `AllMach-HLLC` + 2-Pass-`eMOOD` (SSP-RK3), 7 Turbulenzmodelle (`k-omega SST`, `SA-noft2`, `Realizable k-epsilon`, `WALE`, `Vreman`, `SST-IDDES`, `SA-IDDES` + Spalding/Jayatilleke All-$y^+$ + $f_{r1}$ + LCTM-$\gamma$ + Sarkar) und 5 Rheologie-/Porous-Modelle (inkl. analytischer Rang-1-Darcy-Forchheimer-Tangente). *(Zweistufiger `CPR` & `AL-SIMPLE` für steife Mehrkomponenten-Chemie folgen in Phase 3).*
+* [x] **Leichtgewichts-Modus — Transientes Segregiertes PISO / Fractional-Step & Harmonic Balance (`harmonic_balance.cpp`):**
+  * Mit Multi-Pass Rhie-Chow Re-Evaluation (`Snippet 15`), Kinetische-Energie-erhaltender (KEP) Konvektion, viskoser Transponierten-/Spur-Spannung und spektraler Zeitkollokation (`HarmonicBalanceDriver`, Womersley-validiert).
+* [x] **Mixed-Precision AMG / FP32-FP64 (`FP32` innen / `FP64` außen) + `AA(m)`:**
+  * Normierte Defekt-Skalierung gegen `FP32`-Underflow, GPUs `sm_61` / `sm_80` / `sm_89` parity-geprüft (`< 1e-9`) und skalierte Anderson Acceleration `AA(m)` (`Snippet 24`).
 * [x] **Option-A Brücken- & Audit-Abschluss (`AUD-023`, `AUD-024`, `AUD-027`, `AUD-030`, `P0–P4`-Orakel & Sprint-3 `MeshEngine`-Pipeline):**
   * Collapsible/invertierte Zellklassifikation (`AUD-023`), natives 2D-`mesh_2d_polygon`-Layout (`AUD-030`), exakte 3D-Swept-Volume-Simpson-DGCL & Gegenrand-ALE (`AUD-024`), strikte Planarisierung (`P2 <= 1e-12`) + coplanares `(owner, neighbour)`-Merging (`AUD-027`), löserfreies `P0–P4`-Exaktheitsorakel (`compute_polynomial_exactness` in [`invariants.py`](backend/meshing/invariants.py)) sowie End-to-End-Pipeline `MeshEngine.mesh_with_sprint3_pipeline` in [`mesh_engine.py`](backend/meshing/mesh_engine.py).
 * [x] **Rust High-Speed I/O (`foam_fast_io` mit `catch_unwind`, `panic="unwind"` & `i64`-Parität, `AUD-034`) + `CFDFLD03` In-Situ SPMC-Ring (`SUGGESTIONS_BACKEND.md` §13.3):**
-  * Über [`foam_reader.py`](backend/native_rust/foam_reader.py) (`prefer_rust=True`) live angebundene Rust-C-ABI + lock-freier Triple-Buffer Shared-Memory SPMC-Ring ([`spmc_ring.rs`](backend/native_rust/foam_fast_io/src/spmc_ring.rs), Seqlock + Refcount). In Phase 2.5 folgen die 5 nativen In-Situ-Extraktoren (Polyeder-Slicer, Cardano-$\lambda_2$/$Q$, Face-Exit-Streamlines, 3-Ring-WSS, Randintegrale) für 60–120 FPS ohne Disk-I/O.
+  * Über [`foam_reader.py`](backend/native_rust/foam_reader.py) (`prefer_rust=True`) live angebundene Rust-C-ABI + lock-freier Triple-Buffer Shared-Memory SPMC-Ring ([`spmc_ring.rs`](backend/native_rust/foam_fast_io/src/spmc_ring.rs)) sowie In-Situ-Extraktoren (Plane-Slicer, Cardano-$\lambda_2$/$Q$, Streamlines, WSS, Randkräfte in `insitu_postproc.cpp`).
 
 ---
 

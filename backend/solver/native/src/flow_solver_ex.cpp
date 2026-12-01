@@ -1,0 +1,731 @@
+#include "cfd_solver_abi.h"
+#include "continuum_models.hpp"
+#include "flow_ex_helpers.hpp"
+#include "fvm_bc_common.hpp"
+#include "fvm_mesh_layout.hpp"
+#include "fvm_operators.hpp"
+#include "gpu_linear_solver.hpp"
+#include "krylov_advanced.hpp"
+#include "linear_solvers.hpp"
+#include "thermo_eos.hpp"
+#include "turbulence_les_des.hpp"
+#include "turbulence_rans.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+
+namespace cfd_solver {
+
+int32_t run_flow_ex_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* cell_kappa,
+    const int32_t* cell_region,
+    const double* wall_dist_in,
+    int32_t n_patches,
+    const SolverPatchBcC* patches_in,
+    const SolverConfigC& cfg,
+    const SolverExecConfigC* exec_cfg,
+    const SolverThermoConfigC* thermo_cfg,
+    const SolverTurbulenceConfigC* turb_cfg,
+    const SolverContinuumConfigC* cont_cfg,
+    double* u_io,
+    double* p_io,
+    double* t_io,
+    double* turb_io,
+    double* rho_io,
+    double* face_mass_out,
+    SolverReportC* report_out
+) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!(cfg.rho > 0.0) || !(cfg.mu > 0.0) || !u_io || !p_io || !report_out) {
+        throw std::invalid_argument("invalid argument in run_flow_ex_impl");
+    }
+
+    const PatchMap pm = build_patch_map(n_faces, neighbour, n_patches, patches_in);
+    const FvmMeshLayout mesh = build_fvm_mesh_layout(
+        n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+        face_centres, face_areas, pm.face_patch_orig.data()
+    );
+    const linear::SparsityMap sparsity = linear::build_cell_sparsity(mesh);
+
+    std::vector<int32_t> region;
+    std::vector<double> kappa_base;
+    bool has_fluid_cells = false;
+    validate_region_and_kappa(n_cells, cell_region, cell_kappa, cfg.kappa, region, kappa_base, has_fluid_cells);
+
+    bool need_anchor = false;
+    const int64_t anchor_cell = find_pressure_anchor_state(
+        n_cells, n_faces, mesh, pm, region, has_fluid_cells, need_anchor
+    );
+    const std::vector<double> wall_dist = compute_wall_distance(mesh, pm, wall_dist_in);
+
+    thermo::EosParams eos{};
+    eos.rho_const = cfg.rho;
+    eos.mu_const = cfg.mu;
+    eos.cp_const = cfg.cp;
+    eos.kappa_const = cfg.kappa;
+    eos.t_ref = (cfg.t_ref > 0.0) ? cfg.t_ref : 300.0;
+    if (thermo_cfg) {
+        eos.eos = static_cast<thermo::EosKind>(thermo_cfg->eos_mode);
+        eos.transport = static_cast<thermo::TransportKind>(thermo_cfg->transport_mode);
+        eos.p_ref = thermo_cfg->p_ref;
+        eos.r_specific = (thermo_cfg->r_specific > 0.0) ? thermo_cfg->r_specific : 287.058;
+        eos.gamma = (thermo_cfg->gamma > 1.0) ? thermo_cfg->gamma : 1.4;
+        eos.p_inf = thermo_cfg->p_inf;
+        eos.t_crit = (thermo_cfg->t_crit > 0.0) ? thermo_cfg->t_crit : 304.13;
+        eos.p_crit = (thermo_cfg->p_crit > 0.0) ? thermo_cfg->p_crit : 7.3773e6;
+        eos.omega_ac = thermo_cfg->omega_ac;
+        eos.suth_c1 = (thermo_cfg->suth_c1 > 0.0) ? thermo_cfg->suth_c1 : 1.458e-6;
+        eos.suth_s = (thermo_cfg->suth_s > 0.0) ? thermo_cfg->suth_s : 110.4;
+        eos.prandtl = (thermo_cfg->prandtl > 0.0) ? thermo_cfg->prandtl : 0.71;
+    }
+
+    const SolverTurbulenceConfigC tcfg = turb_cfg ? *turb_cfg : SolverTurbulenceConfigC{};
+    const SolverContinuumConfigC ccfg = cont_cfg ? *cont_cfg : SolverContinuumConfigC{};
+    const bool enable_visc_trans = exec_cfg ? (exec_cfg->enable_visc_transpose != 0) : true;
+    const bool implicit_wls = exec_cfg ? (exec_cfg->enable_implicit_wls != 0) : false;
+
+    const size_t nc = static_cast<size_t>(n_cells);
+    const size_t nf = static_cast<size_t>(n_faces);
+
+    std::vector<double> ux(nc, 0.0), uy(nc, 0.0), uz(nc, 0.0), p(nc, 0.0);
+    std::vector<double> temp(nc, eos.t_ref);
+    std::vector<double> rho_cell(nc, cfg.rho), psi_cell(nc, 0.0), cp_cell(nc, cfg.cp);
+    std::vector<double> mu_lam(nc, cfg.mu), mu_t(nc, 0.0), mu_eff(nc, cfg.mu), kap_lam(nc, cfg.kappa), kap_eff(nc, cfg.kappa), c_snd(nc, 1e6);
+
+    const double k_init = (tcfg.k_inlet > 0.0) ? tcfg.k_inlet : 1e-3;
+    const double w_init = (tcfg.omega_inlet > 0.0) ? tcfg.omega_inlet : 1.0;
+    const double nu_init = (tcfg.nu_t_inlet > 0.0) ? tcfg.nu_t_inlet : 1e-5;
+    std::vector<double> turb1(nc, (tcfg.model == TURB_SA_NOFT2 || tcfg.model == TURB_SA_IDDES) ? nu_init : k_init);
+    std::vector<double> turb2(nc, w_init);
+    std::vector<double> gamma_int(nc, 1.0);
+
+    for (size_t i = 0; i < nc; ++i) {
+        if (region[i] == 0) {
+            ux[i] = u_io[3 * i + 0];
+            uy[i] = u_io[3 * i + 1];
+            uz[i] = u_io[3 * i + 2];
+            p[i] = p_io[i];
+            if (turb_io) {
+                turb1[i] = std::max(turb_io[2 * i + 0], 1e-12);
+                turb2[i] = std::max(turb_io[2 * i + 1], 1e-8);
+            }
+        }
+        if (t_io) temp[i] = t_io[i];
+        kap_lam[i] = kappa_base[i];
+        if (region[i] != 0) kap_eff[i] = kappa_base[i];
+    }
+
+    auto refresh_thermo_cells = [&]() {
+        for (size_t i = 0; i < nc; ++i) {
+            if (region[i] != 0) continue;
+            const thermo::ThermoState st = thermo::eval_from_pT(eos, p[i], temp[i]);
+            rho_cell[i] = st.rho;
+            psi_cell[i] = st.psi;
+            cp_cell[i] = st.cp;
+            mu_lam[i] = st.mu;
+            if (eos.transport != thermo::TransportKind::Constant) kap_lam[i] = st.kappa;
+            c_snd[i] = std::sqrt(std::max(st.c2, 1.0));
+        }
+    };
+    refresh_thermo_cells();
+
+    std::vector<Vec3> d_u(nc), a_p_unrel(nc, Vec3{1.0, 1.0, 1.0});
+    std::vector<double> face_mass(nf, 0.0);
+    std::vector<Vec3> u_face_prev(nf), u_bar_prev(nf), u_face_old_n(nf), u_bar_old_n(nf);
+
+    for (int64_t f = 0; f < n_faces; ++f) {
+        const size_t sf = static_cast<size_t>(f);
+        const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+        Vec3 uf{};
+        double rf = rho_cell[static_cast<size_t>(pn)];
+        if (nb >= 0) {
+            if (region[pn] == 0 && region[nb] == 0) {
+                const double beta = mesh.faces.beta[sf];
+                uf = Vec3{ux[pn], uy[pn], uz[pn]} * (1.0 - beta) + Vec3{ux[nb], uy[nb], uz[nb]} * beta;
+                rf = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
+            }
+        } else if (region[pn] == 0) {
+            const int32_t pi = mesh.faces.patch_idx[sf];
+            const auto bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
+            if (bt == BC_INLET_VELOCITY || bt == BC_MOVING_WALL) {
+                const auto& uv = pm.patches[static_cast<size_t>(pi)].u_val;
+                uf = {uv[0], uv[1], uv[2]};
+            } else if (bt == BC_OUTLET_PRESSURE) {
+                uf = {ux[pn], uy[pn], uz[pn]};
+            }
+        }
+        face_mass[sf] = rf * dot(uf, mesh.farea(f));
+    }
+
+    const int max_iters = std::max(1, cfg.max_iters);
+    const bool has_transient = (cfg.dt > 0.0) && (cfg.coupling_mode == SOLVER_MODE_PISO || cfg.coupling_mode == SOLVER_MODE_PIMPLE);
+    const double dt_safe = (cfg.dt > 0.0) ? cfg.dt : 1e30;
+    const double pseudo_dt = has_transient ? dt_safe : 1e30;
+    const int n_piso = (cfg.coupling_mode == SOLVER_MODE_SIMPLE) ? 1 : std::max(1, cfg.piso_correctors);
+    const double alpha_u = std::clamp(cfg.alpha_u > 0.0 ? cfg.alpha_u : 0.7, 0.05, 1.0);
+    const double alpha_p = std::clamp(cfg.alpha_p > 0.0 ? cfg.alpha_p : 0.3, 0.05, 1.0);
+    const double alpha_t = std::clamp(cfg.alpha_t > 0.0 ? cfg.alpha_t : 0.9, 0.05, 1.0);
+    const double alpha_tb = std::clamp(tcfg.turb_alpha > 0.0 ? tcfg.turb_alpha : 0.7, 0.05, 1.0);
+    const double tol_rel = (cfg.tol_rel > 0.0) ? cfg.tol_rel : 1e-6;
+    const double lin_tol = (cfg.linear_tol > 0.0) ? cfg.linear_tol : 1e-10;
+    const bool enable_mrf = (cfg.enable_mrf != 0);
+    const Vec3 mrf_omega{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]};
+    const Vec3 mrf_orig{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]};
+    const double g_vec[3]{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
+
+    linear::AndersonAccelerator anderson(cfg.anderson_m > 0 ? cfg.anderson_m : 0, 1.0);
+
+    int outer_done = 0, pressure_solves = 0, total_lin_iters = 0;
+    bool converged = false;
+    double res_u = 0.0, res_p = 0.0, res_t = 0.0, max_cont_err = 0.0, mass_imb = 0.0;
+
+    std::vector<double> ux_old_n = ux, uy_old_n = uy, uz_old_n = uz, p_old_n = p, t_old_n = temp;
+    std::vector<double> tb1_old_n = turb1, tb2_old_n = turb2;
+
+    for (int outer = 0; outer < max_iters; ++outer) {
+        const std::vector<double> ux_prev = ux, uy_prev = uy, uz_prev = uz, p_prev = p, t_prev = temp;
+        refresh_thermo_cells();
+
+        auto compute_u_grad = [&](const std::vector<double>& fld, int comp) {
+            auto bc = [&](int64_t f, double v_i, double& ov) -> ops::ScalarBcKind {
+                const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+                if (pi < 0) return ops::ScalarBcKind::internal;
+                const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+                if (pbc.bc_type == BC_WALL_NOSLIP || pbc.bc_type == BC_INLET_VELOCITY || pbc.bc_type == BC_MOVING_WALL) {
+                    ov = (pbc.bc_type == BC_WALL_NOSLIP) ? 0.0 : pbc.u_val[comp];
+                    return ops::ScalarBcKind::dirichlet;
+                }
+                if (pbc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+                if (pbc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+                ov = v_i;
+                return ops::ScalarBcKind::neumann_zero;
+            };
+            auto gg_bc = [&](int64_t f, double v_i) -> double {
+                double ov = v_i;
+                (void)bc(f, v_i, ov);
+                return ov;
+            };
+            return (cfg.use_wls_grad != 0)
+                ? ops::compute_gradients_wls(mesh, fld, bc, region.data(), 0)
+                : ops::compute_gradients_gg(mesh, fld, gg_bc, region.data(), 0);
+        };
+        auto compute_p_grad = [&](const std::vector<double>& pf) {
+            auto bc = [&](int64_t f, double v_i, double& ov) -> ops::ScalarBcKind {
+                const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+                if (pi < 0) return ops::ScalarBcKind::internal;
+                const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+                if (pbc.bc_type == BC_OUTLET_PRESSURE) {
+                    ov = pbc.p_val;
+                    return ops::ScalarBcKind::dirichlet;
+                }
+                if (pbc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+                if (pbc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+                ov = v_i;
+                return ops::ScalarBcKind::neumann_zero;
+            };
+            auto gg_bc = [&](int64_t f, double v_i) -> double {
+                double ov = v_i;
+                (void)bc(f, v_i, ov);
+                return ov;
+            };
+            return (cfg.use_wls_grad != 0)
+                ? ops::compute_gradients_wls(mesh, pf, bc, region.data(), 0)
+                : ops::compute_gradients_gg(mesh, pf, gg_bc, region.data(), 0);
+        };
+
+        const auto gux = compute_u_grad(ux, 0);
+        const auto guy = compute_u_grad(uy, 1);
+        const auto guz = compute_u_grad(uz, 2);
+        const auto gp = compute_p_grad(p);
+
+        // 1. Evaluate cell-local non-Newtonian rheology + turbulence eddy viscosity & All-y+ wall state
+        std::vector<double> wall_omega_val(nc, w_init), wall_mu_t(nc, 0.0), wall_h_eff(nc, 0.0);
+        std::vector<uint8_t> is_wall_cell(nc, 0);
+        if (tcfg.wall_law == WALL_LAW_SPALDING_ALL_YPLUS && tcfg.model != TURB_LAMINAR) {
+            evaluate_wall_law_cells(
+                mesh, pm, region, ux, uy, uz, temp, rho_cell, mu_lam, cp_cell, kappa_base,
+                tcfg.pr_t, wall_omega_val, wall_mu_t, wall_h_eff, is_wall_cell
+            );
+        }
+
+        std::vector<double> tb1_diag(nc, 0.0), tb1_rhs(nc, 0.0), tb2_diag(nc, 0.0), tb2_rhs(nc, 0.0);
+        std::vector<double> tb1_diff(nc, cfg.mu), tb2_diff(nc, cfg.mu);
+        auto nzero_bc = [&](int64_t, double v, double& ov) -> ops::ScalarBcKind {
+            ov = v;
+            return ops::ScalarBcKind::neumann_zero;
+        };
+        std::vector<Vec3> gk, gw;
+        if (tcfg.model == TURB_K_OMEGA_SST || tcfg.model == TURB_SST_IDDES ||
+            tcfg.model == TURB_SA_NOFT2 || tcfg.model == TURB_SA_IDDES) {
+            gk = ops::compute_gradients_wls(mesh, turb1, nzero_bc, region.data(), 0);
+            gw = ops::compute_gradients_wls(mesh, turb2, nzero_bc, region.data(), 0);
+        }
+
+        for (size_t i = 0; i < nc; ++i) {
+            if (region[i] != 0) continue;
+            const double gd = continuum::shear_rate_from_grad(gux[i], guy[i], guz[i]);
+            const double mu_rh = continuum::eval_rheology_viscosity(ccfg, mu_lam[i], gd);
+            mu_lam[i] = mu_rh;
+
+            const double wx = guz[i].y - guy[i].z;
+            const double wy = gux[i].z - guz[i].x;
+            const double wz = guy[i].x - gux[i].y;
+            const double om_mag = std::sqrt(wx * wx + wy * wy + wz * wz);
+            const double h_cell = std::cbrt(std::max(mesh.volume[i], 1e-30));
+
+            if (tcfg.model == TURB_LAMINAR) {
+                mu_t[i] = 0.0;
+            } else if (tcfg.model == TURB_WALE_LES) {
+                mu_t[i] = turb::eval_wale_mu_sgs(rho_cell[i], gux[i], guy[i], guz[i], h_cell, tcfg.c_sgs > 0.0 ? tcfg.c_sgs : 0.325);
+            } else if (tcfg.model == TURB_VREMAN_LES) {
+                mu_t[i] = turb::eval_vreman_mu_sgs(rho_cell[i], gux[i], guy[i], guz[i], h_cell, tcfg.c_sgs > 0.0 ? tcfg.c_sgs : 0.07);
+            } else if (tcfg.model == TURB_SA_NOFT2 || tcfg.model == TURB_SA_IDDES) {
+                const auto rs = (tcfg.model == TURB_SA_IDDES)
+                    ? turb::eval_sa_iddes(tcfg, rho_cell[i], mu_rh, turb1[i], wall_dist[i], h_cell, gd, om_mag, gk[i], mesh.volume[i])
+                    : turb::eval_sa_noft2(tcfg, rho_cell[i], mu_rh, turb1[i], wall_dist[i], gd, om_mag, gk[i], mesh.volume[i]);
+                mu_t[i] = rs.mu_t;
+                tb1_rhs[i] = rs.rhs_1;
+                tb1_diag[i] = rs.diag_1;
+                tb1_diff[i] = mu_rh + rho_cell[i] * turb1[i] * rs.sigma_1;
+            } else if (tcfg.model == TURB_REALIZABLE_KE) {
+                const auto rs = turb::eval_realizable_ke(tcfg, rho_cell[i], mu_rh, turb1[i], turb2[i], gd, om_mag, c_snd[i], mesh.volume[i]);
+                mu_t[i] = rs.mu_t;
+                tb1_rhs[i] = rs.rhs_1; tb1_diag[i] = rs.diag_1;
+                tb2_rhs[i] = rs.rhs_2; tb2_diag[i] = rs.diag_2;
+                tb1_diff[i] = mu_rh + rs.mu_t / rs.sigma_1;
+                tb2_diff[i] = mu_rh + rs.mu_t / rs.sigma_2;
+            } else {
+                const auto rs = (tcfg.model == TURB_SST_IDDES)
+                    ? turb::eval_sst_iddes(tcfg, rho_cell[i], mu_rh, turb1[i], turb2[i], wall_dist[i], h_cell, gd, om_mag, gk[i], gw[i], c_snd[i], mesh.volume[i])
+                    : turb::eval_k_omega_sst(tcfg, rho_cell[i], mu_rh, turb1[i], turb2[i], gamma_int[i], wall_dist[i], gd, om_mag, gk[i], gw[i], c_snd[i], mesh.volume[i]);
+                mu_t[i] = rs.mu_t;
+                gamma_int[i] = rs.gamma_int;
+                tb1_rhs[i] = rs.rhs_1; tb1_diag[i] = rs.diag_1;
+                tb2_rhs[i] = rs.rhs_2; tb2_diag[i] = rs.diag_2;
+                tb1_diff[i] = mu_rh + rs.sigma_1 * rs.mu_t;
+                tb2_diff[i] = mu_rh + rs.sigma_2 * rs.mu_t;
+            }
+            if (is_wall_cell[i]) mu_t[i] = wall_mu_t[i];
+            mu_eff[i] = mu_rh + mu_t[i];
+            const double pr_t = (tcfg.pr_t > 0.0) ? tcfg.pr_t : 0.85;
+            kap_eff[i] = kap_lam[i] + cp_cell[i] * mu_t[i] / pr_t;
+        }
+
+        // 2. Segregated Momentum Equations (including viscous transpose + divergence + porous rank-1 Jacobian)
+        std::vector<std::vector<double>> vel_comps(3);
+        const std::vector<double>* vel_prev_ptrs[3]{&ux_prev, &uy_prev, &uz_prev};
+        const std::vector<double>* vel_old_ptrs[3]{&ux_old_n, &uy_old_n, &uz_old_n};
+
+        for (int comp = 0; comp < 3; ++comp) {
+            linear::CSR<double> mat = sparsity.create_zero_matrix();
+            std::vector<double> rhs(nc, 0.0);
+
+            std::atomic<bool> failed{false};
+            #pragma omp parallel for schedule(static) if (n_cells > 1024)
+            for (int64_t i = 0; i < n_cells; ++i) {
+                if (failed.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    if (region[si] != 0) {
+                        mat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
+                        continue;
+                    }
+                    const double v_i = std::max(mesh.volume[si], 1e-30);
+                    double div_m_i = 0.0;
+                    {
+                        int64_t r0d = 0, r1d = 0;
+                        mesh.cell_faces.row_bounds(i, r0d, r1d);
+                        for (int64_t kd = r0d; kd < r1d; ++kd) {
+                            const size_t skd = static_cast<size_t>(kd);
+                            div_m_i += static_cast<double>(mesh.cell_faces.signs[skd]) * face_mass[static_cast<size_t>(mesh.cell_faces.faces[skd])];
+                        }
+                    }
+                    double diag_unrel = (has_transient ? (rho_cell[si] * v_i / dt_safe) : 0.0) + std::max(-div_m_i, 0.0);
+                    double b_i = has_transient ? ((rho_cell[si] * v_i / dt_safe) * (*vel_old_ptrs[comp])[si]) : 0.0;
+                    const double gp_c = (comp == 0) ? gp[si].x : (comp == 1 ? gp[si].y : gp[si].z);
+                    b_i -= gp_c * v_i;
+
+                    if (cfg.beta_thermal != 0.0) {
+                        b_i -= rho_cell[si] * cfg.beta_thermal * (temp[si] - cfg.t_ref) * g_vec[comp] * v_i;
+                    } else if (eos.eos != thermo::EosKind::Incompressible) {
+                        b_i += rho_cell[si] * g_vec[comp] * v_i;
+                    }
+
+                    if (enable_mrf) {
+                        const double uo = uy_prev[si], wo = uz_prev[si], u0 = ux_prev[si];
+                        const Vec3 u_rel{u0, uo, wo};
+                        const Vec3 cor = cross_vec(mrf_omega, u_rel);
+                        const Vec3 cen = cross_vec(mrf_omega, cross_vec(mrf_omega, mesh.cell(i) - mrf_orig));
+                        const double cor_c = (comp == 0) ? cor.x : (comp == 1 ? cor.y : cor.z);
+                        const double cen_c = (comp == 0) ? cen.x : (comp == 1 ? cen.y : cen.z);
+                        b_i -= rho_cell[si] * (2.0 * cor_c + cen_c) * v_i;
+                    }
+
+                    // Anisotropic Darcy-Forchheimer Porous Zone with Exact Analytical Rank-1 Frechet Jacobian
+                    if (ccfg.enable_porous != 0 && (!cell_region || cell_region[i] == ccfg.porous_region_id)) {
+                        const Vec3 u_i{ux_prev[si], uy_prev[si], uz_prev[si]};
+                        const auto por = continuum::eval_darcy_forchheimer(ccfg, u_i, mu_eff[si], rho_cell[si]);
+                        const double sink_c = (comp == 0) ? por.sink.x : (comp == 1 ? por.sink.y : por.sink.z);
+                        const double jac_cc = por.jac[comp][comp];
+                        diag_unrel += jac_cc * v_i;
+                        b_i += (jac_cc * (*vel_prev_ptrs[comp])[si] - sink_c) * v_i;
+                    }
+
+                    int64_t r0 = 0, r1 = 0;
+                    mesh.cell_faces.row_bounds(i, r0, r1);
+                    for (int64_t k = r0; k < r1; ++k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        const int64_t f = mesh.cell_faces.faces[sk];
+                        const size_t sf = static_cast<size_t>(f);
+                        const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                        const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                        const int64_t other = (pn == i) ? nb : pn;
+                        const Vec3 s_f = mesh.farea(f);
+                        const double af_eff = effective_alpha(mesh, f, implicit_wls);
+
+                        if (other >= 0) {
+                            const size_t so = static_cast<size_t>(other);
+                            const double beta = mesh.faces.beta[sf];
+                            const double mu_f = (region[so] == 0) ? (mu_eff[pn] * (1.0 - beta) + mu_eff[nb] * beta) : mu_eff[si];
+                            const double diff = mu_f * af_eff;
+                            const double mf = sgn * face_mass[sf];
+                            diag_unrel += diff + std::max(mf, 0.0);
+                            mat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(diff + std::max(-mf, 0.0));
+
+                            // Non-orthogonal + Skewness correction (and implicit_wls balanced defect)
+                            const auto& g_vec_f = (comp == 0) ? gux : (comp == 1 ? guy : guz);
+                            const Vec3 gf = g_vec_f[pn] * (1.0 - beta) + g_vec_f[nb] * beta;
+                            b_i += sgn * mu_f * dot(gf, face_k_corr(mesh, f));
+                            if (implicit_wls && af_eff > mesh.faces.alpha[sf]) {
+                                const double du_edge = (*vel_prev_ptrs[comp])[other] - (*vel_prev_ptrs[comp])[si];
+                                b_i += mu_f * (af_eff - mesh.faces.alpha[sf]) * du_edge;
+                            }
+
+                            // CRITICAL: Viscous Transpose + Divergence Trace Deferred Flux mu_eff * [(grad u)^T - 2/3 (div u) I] . S_f
+                            if (enable_visc_trans) {
+                                const Vec3 gx_f = gux[pn] * (1.0 - beta) + gux[nb] * beta;
+                                const Vec3 gy_f = guy[pn] * (1.0 - beta) + guy[nb] * beta;
+                                const Vec3 gz_f = guz[pn] * (1.0 - beta) + guz[nb] * beta;
+                                const double div_f = gx_f.x + gy_f.y + gz_f.z;
+                                const double ft = (comp == 0)
+                                    ? (gx_f.x * s_f.x + gy_f.x * s_f.y + gz_f.x * s_f.z - (2.0 / 3.0) * div_f * s_f.x)
+                                    : (comp == 1)
+                                        ? (gx_f.y * s_f.x + gy_f.y * s_f.y + gz_f.y * s_f.z - (2.0 / 3.0) * div_f * s_f.y)
+                                        : (gx_f.z * s_f.x + gy_f.z * s_f.y + gz_f.z * s_f.z - (2.0 / 3.0) * div_f * s_f.z);
+                                b_i += sgn * mu_f * ft;
+                            }
+                        } else {
+                            const int32_t pi = mesh.faces.patch_idx[sf];
+                            const auto bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
+                            const double mf = sgn * face_mass[sf];
+                            const double diff = mu_eff[si] * mesh.faces.alpha[sf];
+                            if (bt == BC_INLET_VELOCITY) {
+                                const double ubc = pm.patches[static_cast<size_t>(pi)].u_val[comp];
+                                diag_unrel += diff;
+                                b_i += (diff - mf) * ubc;
+                            } else if (bt == BC_WALL_NOSLIP || bt == BC_MOVING_WALL) {
+                                const double ubc = (bt == BC_WALL_NOSLIP) ? 0.0 : pm.patches[static_cast<size_t>(pi)].u_val[comp];
+                                diag_unrel += diff;
+                                b_i += diff * ubc;
+                            } else if (bt == BC_OUTLET_PRESSURE) {
+                                diag_unrel += std::max(mf, 0.0);
+                            } else if (bt == BC_SYMMETRY) {
+                                const double smag2 = std::max(norm2(s_f), 1e-30);
+                                const double n_c = (comp == 0) ? s_f.x : (comp == 1 ? s_f.y : s_f.z);
+                                const double coeff = mu_eff[si] * mesh.faces.alpha[sf] * (n_c * n_c / smag2);
+                                diag_unrel += coeff;
+                            }
+                        }
+                    }
+
+                    const double diag_tot = std::max(diag_unrel, 1e-30);
+                    const double diag_rel = diag_tot / alpha_u;
+                    b_i += (diag_rel - diag_tot) * (*vel_prev_ptrs[comp])[si];
+                    mat.val[static_cast<size_t>(sparsity.diag_pos[si])] = diag_rel;
+                    rhs[si] = b_i;
+                    if (comp == 0) { a_p_unrel[si].x = diag_tot; d_u[si].x = v_i / diag_rel; }
+                    else if (comp == 1) { a_p_unrel[si].y = diag_tot; d_u[si].y = v_i / diag_rel; }
+                    else { a_p_unrel[si].z = diag_tot; d_u[si].z = v_i / diag_rel; }
+                } catch (...) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed.load()) throw std::runtime_error("OpenMP failure in momentum assembly");
+
+            const auto srep = dispatch_linear_solve(mesh, sparsity, mat, rhs, vel_prev_ptrs[comp], false, cfg, exec_cfg, std::min(lin_tol, 1e-8), 400);
+            total_lin_iters += srep.iterations;
+            vel_comps[comp] = srep.x;
+        }
+        ux = std::move(vel_comps[0]);
+        uy = std::move(vel_comps[1]);
+        uz = std::move(vel_comps[2]);
+
+        // 3. PISO/SIMPLE All-Mach MPV Pressure-Correction Loop (Casulli-Zanolli psi term when psi > 0)
+        for (int pass = 0; pass < n_piso; ++pass) {
+            const auto gp_now = compute_p_grad(p);
+            std::vector<Vec3> u_bar_curr(nf);
+
+            for (int64_t f = 0; f < n_faces; ++f) {
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                const Vec3 s_f = mesh.farea(f);
+                if (nb >= 0) {
+                    if (region[pn] != 0 || region[nb] != 0) { face_mass[sf] = 0.0; continue; }
+                    const double beta = mesh.faces.beta[sf];
+                    const Vec3 up{ux[pn], uy[pn], uz[pn]}, un{ux[nb], uy[nb], uz[nb]};
+                    const Vec3 u_bar = up * (1.0 - beta) + un * beta;
+                    const Vec3 gp_bar = gp_now[pn] * (1.0 - beta) + gp_now[nb] * beta;
+                    const Vec3 d_bar_v = d_u[pn] * (1.0 - beta) + d_u[nb] * beta;
+                    const Vec3 ap_bar_v = a_p_unrel[pn] * (1.0 - beta) + a_p_unrel[nb] * beta;
+                    const double rho_f = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
+                    const double v_f = (1.0 - beta) * mesh.volume[pn] + beta * mesh.volume[nb];
+                    const auto uf_t = ops::consistent_rhie_chow_face_velocity<double>(
+                        ops::Vec3T<double>(u_bar), ops::Vec3T<double>(u_face_prev[sf]),
+                        ops::Vec3T<double>(u_bar_prev[sf]), ops::Vec3T<double>(u_face_old_n[sf]),
+                        ops::Vec3T<double>(u_bar_old_n[sf]),
+                        directional_mobility(d_bar_v, s_f), mesh.faces.alpha[sf],
+                        ops::Vec3T<double>(s_f), ops::Vec3T<double>(mesh.fdelta(f)),
+                        p[nb] - p[pn], ops::Vec3T<double>(gp_bar), alpha_u, rho_f, v_f, dt_safe,
+                        directional_mobility(ap_bar_v, s_f), has_transient
+                    );
+                    u_bar_curr[sf] = u_bar;
+                    face_mass[sf] = rho_f * dot(Vec3{uf_t.x, uf_t.y, uf_t.z}, s_f);
+                } else if (region[pn] == 0) {
+                    const int32_t pi = mesh.faces.patch_idx[sf];
+                    const auto bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
+                    if (bt == BC_INLET_VELOCITY) {
+                        const auto& uv = pm.patches[static_cast<size_t>(pi)].u_val;
+                        const Vec3 uin{uv[0], uv[1], uv[2]};
+                        u_bar_curr[sf] = uin;
+                        face_mass[sf] = rho_cell[pn] * dot(uin, s_f);
+                    } else if (bt == BC_OUTLET_PRESSURE) {
+                        const double pb = pm.patches[static_cast<size_t>(pi)].p_val;
+                        const Vec3 up{ux[pn], uy[pn], uz[pn]};
+                        const double d_dir = directional_mobility(d_u[pn], s_f);
+                        const double dp_diss = d_dir * (mesh.faces.alpha[sf] * (pb - p[pn]) - dot(gp_now[pn], s_f));
+                        u_bar_curr[sf] = up;
+                        face_mass[sf] = rho_cell[pn] * (dot(up, s_f) - dp_diss);
+                    } else {
+                        face_mass[sf] = 0.0;
+                    }
+                }
+            }
+
+            linear::CSR<double> pmat = sparsity.create_zero_matrix();
+            std::vector<double> prhs(nc, 0.0);
+            for (int64_t i = 0; i < n_cells; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                if (region[si] != 0 || (need_anchor && i == anchor_cell)) {
+                    pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
+                    continue;
+                }
+                double pdiag = (psi_cell[si] > 0.0) ? (mesh.volume[si] * psi_cell[si] / std::min(pseudo_dt, 1.0)) : 0.0;
+                double div_m = 0.0;
+                int64_t r0 = 0, r1 = 0;
+                mesh.cell_faces.row_bounds(i, r0, r1);
+                for (int64_t k = r0; k < r1; ++k) {
+                    const size_t sk = static_cast<size_t>(k);
+                    const int64_t f = mesh.cell_faces.faces[sk];
+                    const size_t sf = static_cast<size_t>(f);
+                    const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                    const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                    const int64_t other = (pn == i) ? nb : pn;
+                    const Vec3 s_f = mesh.farea(f);
+                    div_m += sgn * face_mass[sf];
+                    if (other >= 0 && region[other] == 0) {
+                        const double beta = mesh.faces.beta[sf];
+                        const Vec3 d_bar_v = d_u[pn] * (1.0 - beta) + d_u[nb] * beta;
+                        const double rho_f = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
+                        const double coeff = rho_f * directional_mobility(d_bar_v, s_f) * mesh.faces.alpha[sf];
+                        pdiag += coeff;
+                        pmat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -coeff;
+                    } else if (other < 0) {
+                        const int32_t pi = mesh.faces.patch_idx[sf];
+                        if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
+                            pdiag += rho_cell[si] * directional_mobility(d_u[si], s_f) * mesh.faces.alpha[sf];
+                        }
+                    }
+                }
+                pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = std::max(pdiag, 1e-30);
+                double time_drho = 0.0;
+                if (has_transient && psi_cell[si] > 0.0) {
+                    time_drho = mesh.volume[si] * psi_cell[si] * (p[si] - p_old_n[si]) / dt_safe;
+                }
+                prhs[si] = -(div_m + time_drho);
+            }
+
+            const auto prep = dispatch_linear_solve(mesh, sparsity, pmat, prhs, nullptr, true, cfg, exec_cfg, std::min(lin_tol, 1e-10), 250);
+            ++pressure_solves;
+            total_lin_iters += prep.iterations;
+            std::vector<double> pcorr = prep.x;
+            if (need_anchor) linear::project_volume_weighted_zero_mean(pcorr, mesh.volume, region, 0);
+            const auto gpc = compute_p_grad(pcorr);
+
+            for (size_t i = 0; i < nc; ++i) {
+                if (region[i] != 0) continue;
+                p[i] += alpha_p * pcorr[i];
+                ux[i] -= d_u[i].x * gpc[i].x;
+                uy[i] -= d_u[i].y * gpc[i].y;
+                uz[i] -= d_u[i].z * gpc[i].z;
+            }
+            for (int64_t f = 0; f < n_faces; ++f) {
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                const Vec3 s_f = mesh.farea(f);
+                if (nb >= 0 && region[pn] == 0 && region[nb] == 0) {
+                    const double beta = mesh.faces.beta[sf];
+                    const Vec3 d_bar_v = d_u[pn] * (1.0 - beta) + d_u[nb] * beta;
+                    const double rho_f = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
+                    const double coeff = rho_f * directional_mobility(d_bar_v, s_f) * mesh.faces.alpha[sf];
+                    face_mass[sf] -= coeff * (pcorr[nb] - pcorr[pn]);
+                } else if (nb < 0 && region[pn] == 0) {
+                    const int32_t pi = mesh.faces.patch_idx[sf];
+                    if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
+                        const double coeff = rho_cell[pn] * directional_mobility(d_u[pn], s_f) * mesh.faces.alpha[sf];
+                        face_mass[sf] += coeff * pcorr[pn];
+                    }
+                }
+                if (pass == n_piso - 1) {
+                    const double rho_f = (nb >= 0) ? 0.5 * (rho_cell[pn] + rho_cell[nb]) : rho_cell[pn];
+                    const double s2 = std::max(norm2(s_f), 1e-30);
+                    const double u_n_corr = face_mass[sf] / std::max(rho_f, 1e-30);
+                    u_face_prev[sf] = u_bar_curr[sf] + (s_f * ((u_n_corr - dot(u_bar_curr[sf], s_f)) / s2));
+                    u_bar_prev[sf] = u_bar_curr[sf];
+                }
+            }
+        }
+
+        // 4. Solve Turbulence Transport Equations (for RANS & IDDES models)
+        if (tcfg.model == TURB_K_OMEGA_SST || tcfg.model == TURB_SST_IDDES) {
+            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb1_diff, tb1_diag, tb1_rhs, wall_omega_val, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters);
+            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb2_diff, tb2_diag, tb2_rhs, wall_omega_val, (tcfg.wall_law == WALL_LAW_SPALDING_ALL_YPLUS), w_init, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-6, total_lin_iters);
+        } else if (tcfg.model == TURB_SA_NOFT2 || tcfg.model == TURB_SA_IDDES) {
+            std::vector<double> zero_w(nc, 0.0);
+            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb1_diff, tb1_diag, tb1_rhs, zero_w, true, nu_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 0.0, total_lin_iters);
+        } else if (tcfg.model == TURB_REALIZABLE_KE) {
+            std::vector<double> zero_w(nc, 0.0);
+            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb1_diff, tb1_diag, tb1_rhs, zero_w, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters);
+            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, tb2_diff, tb2_diag, tb2_rhs, zero_w, false, w_init, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-8, total_lin_iters);
+        }
+
+        // 5. Optional Energy Equation (including Dp/Dt + tau : grad(u) + Jayatilleke thermal wall law)
+        if (cfg.enable_energy != 0 && t_io) {
+            const auto gp_t = compute_p_grad(p);
+            solve_energy_equation(
+                mesh, sparsity, pm, region, ux, uy, uz, p, p_old_n, t_old_n,
+                face_mass, rho_cell, cp_cell, kap_eff, mu_eff, gux, guy, guz, gp_t,
+                is_wall_cell, wall_h_eff, has_transient, dt_safe, alpha_t,
+                cfg, exec_cfg, thermo_cfg, temp, total_lin_iters
+            );
+        }
+
+        // 6. Optional Anderson Acceleration with Diagonal Variable Scaling
+        if (cfg.anderson_m > 0) {
+            std::vector<double> xk(nc * 4), gk_v(nc * 4), inv_sc(nc * 4, 1.0);
+            double umax = 1.0, pmax = 1.0;
+            for (size_t i = 0; i < nc; ++i) {
+                umax = std::max(umax, std::hypot(ux[i], std::hypot(uy[i], uz[i])));
+                pmax = std::max(pmax, std::abs(p[i]));
+            }
+            const double inv_u = 1.0 / umax;
+            const double inv_p = 1.0 / std::max(pmax, cfg.rho * umax * umax);
+            for (size_t i = 0; i < nc; ++i) {
+                xk[i * 4 + 0] = ux_prev[i]; gk_v[i * 4 + 0] = ux[i]; inv_sc[i * 4 + 0] = inv_u;
+                xk[i * 4 + 1] = uy_prev[i]; gk_v[i * 4 + 1] = uy[i]; inv_sc[i * 4 + 1] = inv_u;
+                xk[i * 4 + 2] = uz_prev[i]; gk_v[i * 4 + 2] = uz[i]; inv_sc[i * 4 + 2] = inv_u;
+                xk[i * 4 + 3] = p_prev[i];  gk_v[i * 4 + 3] = p[i];  inv_sc[i * 4 + 3] = inv_p;
+            }
+            const auto xm = anderson.step_scaled(xk, gk_v, inv_sc.data());
+            for (size_t i = 0; i < nc; ++i) {
+                if (region[i] == 0) {
+                    ux[i] = xm[i * 4 + 0]; uy[i] = xm[i * 4 + 1]; uz[i] = xm[i * 4 + 2]; p[i] = xm[i * 4 + 3];
+                }
+            }
+        }
+
+        double du2 = 0.0, u2 = 0.0, dp2 = 0.0, p2 = 0.0, dt2 = 0.0, t2 = 0.0;
+        for (size_t i = 0; i < nc; ++i) {
+            if (region[i] != 0) continue;
+            du2 += (ux[i] - ux_prev[i]) * (ux[i] - ux_prev[i]) + (uy[i] - uy_prev[i]) * (uy[i] - uy_prev[i]) + (uz[i] - uz_prev[i]) * (uz[i] - uz_prev[i]);
+            u2 += ux[i] * ux[i] + uy[i] * uy[i] + uz[i] * uz[i];
+            dp2 += (p[i] - p_prev[i]) * (p[i] - p_prev[i]);
+            p2 += p[i] * p[i];
+            dt2 += (temp[i] - t_prev[i]) * (temp[i] - t_prev[i]);
+            t2 += temp[i] * temp[i];
+        }
+        res_u = std::sqrt(du2 / std::max(u2, 1e-20));
+        res_p = std::sqrt(dp2 / std::max(p2, 1e-20));
+        res_t = cfg.enable_energy ? std::sqrt(dt2 / std::max(t2, 1e-20)) : 0.0;
+        outer_done = outer + 1;
+
+        if (outer >= 2 && res_u < tol_rel && res_p < tol_rel && (!cfg.enable_energy || res_t < tol_rel)) {
+            converged = true;
+            break;
+        }
+        if (has_transient) {
+            ux_old_n = ux; uy_old_n = uy; uz_old_n = uz; p_old_n = p; t_old_n = temp;
+            tb1_old_n = turb1; tb2_old_n = turb2;
+            u_face_old_n = u_face_prev; u_bar_old_n = u_bar_prev;
+        }
+    }
+
+    max_cont_err = 0.0;
+    mass_imb = 0.0;
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (region[static_cast<size_t>(i)] != 0) continue;
+        double div_m = 0.0;
+        int64_t r0 = 0, r1 = 0;
+        mesh.cell_faces.row_bounds(i, r0, r1);
+        for (int64_t k = r0; k < r1; ++k) {
+            const size_t sk = static_cast<size_t>(k);
+            div_m += static_cast<double>(mesh.cell_faces.signs[sk]) * face_mass[static_cast<size_t>(mesh.cell_faces.faces[sk])];
+        }
+        max_cont_err = std::max(max_cont_err, std::abs(div_m));
+        mass_imb += div_m;
+    }
+
+    for (size_t i = 0; i < nc; ++i) {
+        u_io[3 * i + 0] = ux[i]; u_io[3 * i + 1] = uy[i]; u_io[3 * i + 2] = uz[i];
+        p_io[i] = p[i];
+        if (t_io) t_io[i] = temp[i];
+        if (turb_io) { turb_io[2 * i + 0] = turb1[i]; turb_io[2 * i + 1] = turb2[i]; }
+        if (rho_io) rho_io[i] = rho_cell[i];
+    }
+    if (face_mass_out) {
+        for (int64_t f = 0; f < n_faces; ++f) {
+            face_mass_out[mesh.faces.orig_face_id[static_cast<size_t>(f)]] = face_mass[static_cast<size_t>(f)];
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    *report_out = SolverReportC{};
+    report_out->status = CFD_SOLVER_OK;
+    report_out->iterations = outer_done;
+    report_out->converged = converged ? 1 : 0;
+    report_out->pressure_solves = pressure_solves;
+    report_out->n_seg0_fast = mesh.n_seg0();
+    report_out->n_seg1_corr = mesh.n_seg1();
+    report_out->residual_u = res_u;
+    report_out->residual_p = res_p;
+    report_out->residual_t = res_t;
+    report_out->max_continuity_err = max_cont_err;
+    report_out->mass_imbalance = std::abs(mass_imb);
+    report_out->linear_iters_total = total_lin_iters;
+    report_out->aa_steps_accepted = anderson.accepted_steps;
+    report_out->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return CFD_SOLVER_OK;
+}
+
+} // namespace cfd_solver

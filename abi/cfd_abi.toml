@@ -111,3 +111,97 @@ fields = [
   ["aa_steps_accepted", "i32", 100],
   ["final_cfl", "f64", 104],
 ]
+
+[solver_struct.SolverThermoConfigC]
+size = 96
+fields = [
+  ["eos_mode", "i32", 0],
+  ["transport_mode", "i32", 4],
+  ["enable_viscous_heating", "i32", 8],
+  ["enable_pressure_work", "i32", 12],
+  ["p_ref", "f64", 16],
+  ["r_specific", "f64", 24],
+  ["gamma", "f64", 32],
+  ["p_inf", "f64", 40],
+  ["t_crit", "f64", 48],
+  ["p_crit", "f64", 56],
+  ["omega_ac", "f64", 64],
+  ["suth_c1", "f64", 72],
+  ["suth_s", "f64", 80],
+  ["prandtl", "f64", 88],
+]
+
+[solver_struct.SolverTurbulenceConfigC]
+size = 72
+fields = [
+  ["model", "i32", 0],
+  ["wall_law", "i32", 4],
+  ["enable_curvature_corr", "i32", 8],
+  ["enable_gamma_transition", "i32", 12],
+  ["enable_compressibility_corr", "i32", 16],
+  ["pad0", "i32", 20],
+  ["pr_t", "f64", 24],
+  ["c_sgs", "f64", 32],
+  ["k_inlet", "f64", 40],
+  ["omega_inlet", "f64", 48],
+  ["nu_t_inlet", "f64", 56],
+  ["turb_alpha", "f64", 64],
+]
+
+[solver_struct.SolverContinuumConfigC]
+size = 128
+fields = [
+  ["rheology_mode", "i32", 0],
+  ["enable_porous", "i32", 4],
+  ["porous_region_id", "i32", 8],
+  ["pad0", "i32", 12],
+  ["mu_0", "f64", 16],
+  ["mu_inf", "f64", 24],
+  ["k_cons", "f64", 32],
+  ["n_index", "f64", 40],
+  ["lambda_cy", "f64", 48],
+  ["a_cy", "f64", 56],
+  ["tau_y", "f64", 64],
+  ["m_papanastasiou", "f64", 72],
+  ["darcy_inv_k", "f64[3]", 80],
+  ["forchheimer_c2", "f64[3]", 104],
+]
+
+[solver_struct.SolverExecConfigC]
+size = 40
+fields = [
+  ["backend_mode", "i32", 0],
+  ["gpu_precond_mode", "i32", 4],
+  ["enable_implicit_wls", "i32", 8],
+  ["enable_thomas_lines", "i32", 12],
+  ["enable_visc_transpose", "i32", 16],
+  ["compress_flux_mode", "i32", 20],
+  ["enable_emood", "i32", 24],
+  ["pad0", "i32", 28],
+  ["emood_beta", "f64", 32],
+]
+
+[solver_struct.SolverHarmonicConfigC]
+size = 72
+fields = [
+  ["n_harmonics", "i32", 0],
+  ["max_hb_iters", "i32", 4],
+  ["forcing_patch_id", "i32", 8],
+  ["pad0", "i32", 12],
+  ["omega_rad_s", "f64", 16],
+  ["pseudo_cfl_hb", "f64", 24],
+  ["tol_hb", "f64", 32],
+  ["forcing_amp_u", "f64[3]", 40],
+  ["forcing_amp_p", "f64", 64],
+]
+
+[solver_struct.SolverForcesReportC]
+size = 96
+fields = [
+  ["fp", "f64[3]", 0],
+  ["fv", "f64[3]", 24],
+  ["ftotal", "f64[3]", 48],
+  ["q_wall", "f64", 72],
+  ["area_total", "f64", 80],
+  ["p_mean", "f64", 88],
+]

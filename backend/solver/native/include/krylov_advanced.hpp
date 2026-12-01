@@ -90,10 +90,27 @@ public:
     }
 
     std::vector<double> step(const std::vector<double>& x_k, const std::vector<double>& g_k) {
+        return step_scaled(x_k, g_k, nullptr);
+    }
+
+    std::vector<double> step_scaled(
+        const std::vector<double>& x_k,
+        const std::vector<double>& g_k,
+        const double* inv_scale
+    ) {
         const size_t n = x_k.size();
         if (m_max_ <= 0 || g_k.size() != n || n == 0) {
             return g_k;
         }
+        auto dot_w = [&](const std::vector<double>& a, const std::vector<double>& b) -> double {
+            if (!inv_scale) return tree_dot(a, b);
+            double acc = 0.0;
+            for (size_t i = 0; i < n; ++i) {
+                const double w = inv_scale[i];
+                acc += (a[i] * w) * (b[i] * w);
+            }
+            return acc;
+        };
         std::vector<double> f_k(n);
         for (size_t i = 0; i < n; ++i) {
             f_k[i] = g_k[i] - x_k[i];
@@ -110,7 +127,7 @@ public:
             dx[i] = x_k[i] - x_last_[i];
             df[i] = f_k[i] - f_last_[i];
         }
-        const double df_norm = tree_norm(df);
+        const double df_norm = std::sqrt(std::max(dot_w(df, df), 0.0));
         x_last_ = x_k;
         f_last_ = f_k;
 
@@ -128,9 +145,9 @@ public:
         std::vector<double> gram(static_cast<size_t>(mk) * mk, 0.0);
         std::vector<double> rhs(static_cast<size_t>(mk), 0.0);
         for (int a = 0; a < mk; ++a) {
-            rhs[static_cast<size_t>(a)] = tree_dot(df_hist_[static_cast<size_t>(a)], f_k);
+            rhs[static_cast<size_t>(a)] = dot_w(df_hist_[static_cast<size_t>(a)], f_k);
             for (int b = a; b < mk; ++b) {
-                const double dab = tree_dot(df_hist_[static_cast<size_t>(a)], df_hist_[static_cast<size_t>(b)]);
+                const double dab = dot_w(df_hist_[static_cast<size_t>(a)], df_hist_[static_cast<size_t>(b)]);
                 gram[static_cast<size_t>(a) * mk + b] = dab;
                 gram[static_cast<size_t>(b) * mk + a] = dab;
             }
@@ -145,7 +162,6 @@ public:
             gnorm2 += v * v;
         }
         if (gnorm2 > 400.0 * 400.0) {
-            // Safeguarding restart if extrapolation direction becomes nearly linearly dependent
             dx_hist_.clear();
             df_hist_.clear();
             return g_k;

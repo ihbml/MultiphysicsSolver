@@ -94,10 +94,11 @@ int32_t verify_jfnk_jvp_complex_step_impl(double* max_err_out) {
         pm.face_patch_orig.data()
     );
     const std::vector<int32_t> region(8, 0);
-    const WlsCellPrecomp wls = build_wls_precomp(mesh, pm, region);
     SolverConfigC cfg{};
     cfg.rho = 1.2; cfg.mu = 0.015; cfg.enable_nonorth_corr = 1; cfg.enable_mrf = 1;
     cfg.mrf_omega[2] = 0.5;
+    const bool body_force_active = (cfg.enable_mrf != 0) || (cfg.beta_thermal != 0.0);
+    const WlsCellPrecomp wls = build_wls_precomp(mesh, pm, region, body_force_active);
     const std::vector<double> d_mob(8, 0.02);
 
     std::vector<ops::Dual<double>> x_d(32), f_d;
@@ -163,7 +164,8 @@ int32_t run_jfnk_flow_impl(
     const int64_t anchor_cell = find_pressure_anchor_state(
         n_cells, n_faces, mesh, pm, region, has_fluid_cells, need_anchor
     );
-    const WlsCellPrecomp wls = build_wls_precomp(mesh, pm, region);
+    const bool body_force_active = (cfg.enable_mrf != 0) || (cfg.beta_thermal != 0.0);
+    const WlsCellPrecomp wls = build_wls_precomp(mesh, pm, region, body_force_active);
 
     std::vector<double> x(static_cast<size_t>(n_cells) * 4, 0.0);
     std::vector<double> ux(static_cast<size_t>(n_cells), 0.0);

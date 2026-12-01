@@ -47,4 +47,39 @@ int32_t trace_streamlines_impl(
     int32_t* counts_out
 );
 
+int32_t compute_boundary_forces_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches_in,
+    const double* u_cell,
+    const double* p_cell,
+    const double* t_cell,
+    const double* mu_eff_cell,
+    const double* kappa_eff_cell,
+    SolverForcesReportC* forces_out
+);
+
+int32_t slice_mesh_plane_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* face_centres,
+    const double* u_cell,
+    const double* p_cell,
+    const double* t_cell,
+    const double* plane_origin,
+    const double* plane_normal,
+    int32_t max_points,
+    double* points_out,
+    int32_t* count_out
+);
+
 } // namespace cfd_solver

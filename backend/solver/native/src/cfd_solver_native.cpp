@@ -1,5 +1,6 @@
 #include "cfd_solver_abi.h"
 #include "fvm_operators.hpp"
+#include "gpu_linear_solver.hpp"
 #include "insitu_postproc.hpp"
 #include "solver_backend.hpp"
 
@@ -27,6 +28,22 @@ static_assert(offsetof(SolverReportC, n_seg0_fast) == 16, "SolverReportC.n_seg0_
 static_assert(offsetof(SolverReportC, mass_imbalance) == 88, "SolverReportC.mass_imbalance offset mismatch");
 static_assert(offsetof(SolverReportC, linear_iters_total) == 96, "SolverReportC.linear_iters_total offset mismatch");
 static_assert(offsetof(SolverReportC, final_cfl) == 104, "SolverReportC.final_cfl offset mismatch");
+
+static_assert(sizeof(SolverThermoConfigC) == 96, "SolverThermoConfigC size mismatch");
+static_assert(offsetof(SolverThermoConfigC, p_ref) == 16, "SolverThermoConfigC.p_ref offset mismatch");
+static_assert(offsetof(SolverThermoConfigC, prandtl) == 88, "SolverThermoConfigC.prandtl offset mismatch");
+static_assert(sizeof(SolverTurbulenceConfigC) == 72, "SolverTurbulenceConfigC size mismatch");
+static_assert(offsetof(SolverTurbulenceConfigC, pr_t) == 24, "SolverTurbulenceConfigC.pr_t offset mismatch");
+static_assert(offsetof(SolverTurbulenceConfigC, turb_alpha) == 64, "SolverTurbulenceConfigC.turb_alpha offset mismatch");
+static_assert(sizeof(SolverContinuumConfigC) == 128, "SolverContinuumConfigC size mismatch");
+static_assert(offsetof(SolverContinuumConfigC, darcy_inv_k) == 80, "SolverContinuumConfigC.darcy_inv_k offset mismatch");
+static_assert(offsetof(SolverContinuumConfigC, forchheimer_c2) == 104, "SolverContinuumConfigC.forchheimer_c2 offset mismatch");
+static_assert(sizeof(SolverExecConfigC) == 40, "SolverExecConfigC size mismatch");
+static_assert(offsetof(SolverExecConfigC, emood_beta) == 32, "SolverExecConfigC.emood_beta offset mismatch");
+static_assert(sizeof(SolverHarmonicConfigC) == 72, "SolverHarmonicConfigC size mismatch");
+static_assert(offsetof(SolverHarmonicConfigC, forcing_amp_p) == 64, "SolverHarmonicConfigC.forcing_amp_p offset mismatch");
+static_assert(sizeof(SolverForcesReportC) == 96, "SolverForcesReportC size mismatch");
+static_assert(offsetof(SolverForcesReportC, p_mean) == 88, "SolverForcesReportC.p_mean offset mismatch");
 
 namespace cfd_solver {
 
@@ -114,6 +131,35 @@ int32_t run_jfnk_flow_impl(
 
 int32_t verify_jfnk_jvp_complex_step_impl(double* max_err_out);
 
+int32_t run_flow_ex_impl(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* cell_volumes, const double* face_centres, const double* face_areas,
+    const double* cell_kappa, const int32_t* cell_region, const double* wall_dist_in,
+    int32_t n_patches, const SolverPatchBcC* patches_in, const SolverConfigC& cfg,
+    const SolverExecConfigC* exec_cfg, const SolverThermoConfigC* thermo_cfg,
+    const SolverTurbulenceConfigC* turb_cfg, const SolverContinuumConfigC* cont_cfg,
+    double* u_io, double* p_io, double* t_io, double* turb_io, double* rho_io, double* face_mass_out,
+    SolverReportC* report_out
+);
+
+int32_t run_compressible_impl(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* cell_volumes, const double* face_centres, const double* face_areas,
+    int32_t n_patches, const SolverPatchBcC* patches_in, const SolverConfigC& cfg,
+    const SolverExecConfigC* exec_cfg, const SolverThermoConfigC* thermo_cfg,
+    double* rho_io, double* u_io, double* p_io, double* t_io, SolverReportC* report_out
+);
+
+int32_t run_harmonic_balance_impl(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* cell_volumes, const double* face_centres, const double* face_areas,
+    const double* cell_kappa, const int32_t* cell_region, int32_t n_patches, const SolverPatchBcC* patches_in,
+    const SolverConfigC& cfg, const SolverExecConfigC* exec_cfg, const SolverThermoConfigC* thermo_cfg,
+    const SolverTurbulenceConfigC* turb_cfg, const SolverHarmonicConfigC* hb_cfg_in,
+    double* u_slices_io, double* p_slices_io, double* t_slices_io, double* turb_slices_io,
+    SolverReportC* report_out
+);
+
 } // namespace cfd_solver
 
 namespace {
@@ -141,7 +187,27 @@ CFD_SOLVER_API const char* cfd_solver_abi_layout_json(void) {
         "\"n_seg0_fast\":16,\"n_seg1_corr\":24,\"n_seg2_halo_fast\":32,\"n_seg3_halo_corr\":40,"
         "\"residual_u\":48,\"residual_p\":56,\"residual_t\":64,\"max_continuity_err\":72,"
         "\"elapsed_ms\":80,\"mass_imbalance\":88,"
-        "\"linear_iters_total\":96,\"aa_steps_accepted\":100,\"final_cfl\":104}}"
+        "\"linear_iters_total\":96,\"aa_steps_accepted\":100,\"final_cfl\":104}},"
+        "\"SolverThermoConfigC\":{\"size\":96,\"offsets\":{"
+        "\"eos_mode\":0,\"transport_mode\":4,\"enable_viscous_heating\":8,\"enable_pressure_work\":12,"
+        "\"p_ref\":16,\"r_specific\":24,\"gamma\":32,\"p_inf\":40,\"t_crit\":48,\"p_crit\":56,"
+        "\"omega_ac\":64,\"suth_c1\":72,\"suth_s\":80,\"prandtl\":88}},"
+        "\"SolverTurbulenceConfigC\":{\"size\":72,\"offsets\":{"
+        "\"model\":0,\"wall_law\":4,\"enable_curvature_corr\":8,\"enable_gamma_transition\":12,"
+        "\"enable_compressibility_corr\":16,\"pad0\":20,\"pr_t\":24,\"c_sgs\":32,"
+        "\"k_inlet\":40,\"omega_inlet\":48,\"nu_t_inlet\":56,\"turb_alpha\":64}},"
+        "\"SolverContinuumConfigC\":{\"size\":128,\"offsets\":{"
+        "\"rheology_mode\":0,\"enable_porous\":4,\"porous_region_id\":8,\"pad0\":12,"
+        "\"mu_0\":16,\"mu_inf\":24,\"k_cons\":32,\"n_index\":40,\"lambda_cy\":48,\"a_cy\":56,"
+        "\"tau_y\":64,\"m_papanastasiou\":72,\"darcy_inv_k\":80,\"forchheimer_c2\":104}},"
+        "\"SolverExecConfigC\":{\"size\":40,\"offsets\":{"
+        "\"backend_mode\":0,\"gpu_precond_mode\":4,\"enable_implicit_wls\":8,\"enable_thomas_lines\":12,"
+        "\"enable_visc_transpose\":16,\"compress_flux_mode\":20,\"enable_emood\":24,\"pad0\":28,\"emood_beta\":32}},"
+        "\"SolverHarmonicConfigC\":{\"size\":72,\"offsets\":{"
+        "\"n_harmonics\":0,\"max_hb_iters\":4,\"forcing_patch_id\":8,\"pad0\":12,"
+        "\"omega_rad_s\":16,\"pseudo_cfl_hb\":24,\"tol_hb\":32,\"forcing_amp_u\":40,\"forcing_amp_p\":64}},"
+        "\"SolverForcesReportC\":{\"size\":96,\"offsets\":{"
+        "\"fp\":0,\"fv\":24,\"ftotal\":48,\"q_wall\":72,\"area_total\":80,\"p_mean\":88}}"
         "}}";
     return kLayoutJson;
 }
@@ -464,6 +530,122 @@ CFD_SOLVER_API int32_t cfd_solver_cuda_verify_parity(
         g_last_solver_error = "unknown native exception";
         return CFD_SOLVER_EXCEPTION_OR_OOM;
     }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_run_flow_ex(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* cell_volumes, const double* face_centres, const double* face_areas,
+    const double* cell_kappa, const int32_t* cell_region, const double* wall_dist_in,
+    int32_t n_patches, const SolverPatchBcC* patches, const SolverConfigC* cfg,
+    const SolverExecConfigC* exec_cfg, const SolverThermoConfigC* thermo_cfg,
+    const SolverTurbulenceConfigC* turb_cfg, const SolverContinuumConfigC* cont_cfg,
+    double* u_io, double* p_io, double* t_io, double* turb_io, double* rho_io, double* face_mass_out,
+    SolverReportC* report_out
+) {
+    try {
+        g_last_solver_error.clear();
+        if (!cfg || !report_out) return CFD_SOLVER_INVALID_ARGUMENT;
+        return cfd_solver::run_flow_ex_impl(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes, face_centres, face_areas,
+            cell_kappa, cell_region, wall_dist_in, n_patches, patches, *cfg, exec_cfg, thermo_cfg,
+            turb_cfg, cont_cfg, u_io, p_io, t_io, turb_io, rho_io, face_mass_out, report_out
+        );
+    } catch (const std::domain_error& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVARIANT_VIOLATED; }
+      catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
+      catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_run_compressible(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* cell_volumes, const double* face_centres, const double* face_areas,
+    int32_t n_patches, const SolverPatchBcC* patches, const SolverConfigC* cfg,
+    const SolverExecConfigC* exec_cfg, const SolverThermoConfigC* thermo_cfg,
+    double* rho_io, double* u_io, double* p_io, double* t_io, SolverReportC* report_out
+) {
+    try {
+        g_last_solver_error.clear();
+        if (!cfg || !report_out) return CFD_SOLVER_INVALID_ARGUMENT;
+        return cfd_solver::run_compressible_impl(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes, face_centres, face_areas,
+            n_patches, patches, *cfg, exec_cfg, thermo_cfg, rho_io, u_io, p_io, t_io, report_out
+        );
+    } catch (const std::domain_error& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVARIANT_VIOLATED; }
+      catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
+      catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_run_harmonic_balance(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* cell_volumes, const double* face_centres, const double* face_areas,
+    const double* cell_kappa, const int32_t* cell_region, int32_t n_patches, const SolverPatchBcC* patches,
+    const SolverConfigC* cfg, const SolverExecConfigC* exec_cfg, const SolverThermoConfigC* thermo_cfg,
+    const SolverTurbulenceConfigC* turb_cfg, const SolverHarmonicConfigC* hb_cfg,
+    double* u_slices_io, double* p_slices_io, double* t_slices_io, double* turb_slices_io,
+    SolverReportC* report_out
+) {
+    try {
+        g_last_solver_error.clear();
+        if (!cfg || !report_out) return CFD_SOLVER_INVALID_ARGUMENT;
+        return cfd_solver::run_harmonic_balance_impl(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes, face_centres, face_areas,
+            cell_kappa, cell_region, n_patches, patches, *cfg, exec_cfg, thermo_cfg, turb_cfg, hb_cfg,
+            u_slices_io, p_slices_io, t_slices_io, turb_slices_io, report_out
+        );
+    } catch (const std::domain_error& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVARIANT_VIOLATED; }
+      catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
+      catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_compute_boundary_forces(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* face_centres, const double* face_areas,
+    int32_t n_patches, const SolverPatchBcC* patches,
+    const double* u_cell, const double* p_cell, const double* t_cell,
+    const double* mu_eff_cell, const double* kappa_eff_cell, SolverForcesReportC* forces_out
+) {
+    try {
+        g_last_solver_error.clear();
+        return cfd_solver::compute_boundary_forces_impl(
+            n_cells, n_faces, owner, neighbour, cell_centres, face_centres, face_areas,
+            n_patches, patches, u_cell, p_cell, t_cell, mu_eff_cell, kappa_eff_cell, forces_out
+        );
+    } catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
+      catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_slice_plane(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* face_centres,
+    const double* u_cell, const double* p_cell, const double* t_cell,
+    const double* plane_origin, const double* plane_normal,
+    int32_t max_points, double* points_out, int32_t* count_out
+) {
+    try {
+        g_last_solver_error.clear();
+        return cfd_solver::slice_mesh_plane_impl(
+            n_cells, n_faces, owner, neighbour, cell_centres, face_centres,
+            u_cell, p_cell, t_cell, plane_origin, plane_normal, max_points, points_out, count_out
+        );
+    } catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
+      catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_verify_gpu_precond_parity(
+    int32_t n_cells, int32_t precond_mode, int32_t backend_mode,
+    double* max_err_out, int32_t* iters_out, double* gpu_ms_out
+) {
+    try {
+        g_last_solver_error.clear();
+        return cfd_solver::verify_gpu_precond_parity_impl(
+            n_cells, precond_mode, backend_mode, max_err_out, iters_out, gpu_ms_out
+        );
+    } catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
 }
 
 } // extern "C"

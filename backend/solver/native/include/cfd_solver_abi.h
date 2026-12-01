@@ -219,6 +219,262 @@ CFD_SOLVER_API int32_t cfd_solver_trace_streamlines(
     int32_t* counts_out
 );
 
+enum CfdEosMode : int32_t {
+    EOS_INCOMPRESSIBLE = 0,
+    EOS_IDEAL_GAS = 1,
+    EOS_PENG_ROBINSON = 2,
+    EOS_STIFFENED_GAS = 3,
+};
+
+enum CfdTransportMode : int32_t {
+    TRANSPORT_CONST = 0,
+    TRANSPORT_SUTHERLAND = 1,
+    TRANSPORT_POWER_LAW = 2,
+};
+
+enum CfdTurbulenceModel : int32_t {
+    TURB_LAMINAR = 0,
+    TURB_K_OMEGA_SST = 1,
+    TURB_SA_NOFT2 = 2,
+    TURB_REALIZABLE_KE = 3,
+    TURB_WALE_LES = 4,
+    TURB_VREMAN_LES = 5,
+    TURB_SST_IDDES = 6,
+    TURB_SA_IDDES = 7,
+};
+
+enum CfdWallLawMode : int32_t {
+    WALL_LAW_NONE = 0,
+    WALL_LAW_SPALDING_ALL_YPLUS = 1,
+};
+
+enum CfdRheologyMode : int32_t {
+    RHEOLOGY_NEWTONIAN = 0,
+    RHEOLOGY_POWER_LAW = 1,
+    RHEOLOGY_CARREAU_YASUDA = 2,
+    RHEOLOGY_HERSCHEL_BULKLEY = 3,
+    RHEOLOGY_CASSON = 4,
+};
+
+enum CfdBackendMode : int32_t {
+    BACKEND_AUTO = 0,
+    BACKEND_CPU_OPENMP = 1,
+    BACKEND_CUDA_FP32_AMG = 2,
+    BACKEND_CUDA_FP64 = 3,
+};
+
+enum CfdGpuPrecondMode : int32_t {
+    GPU_PRECOND_JACOBI = 0,
+    GPU_PRECOND_Q6_NEWTON = 1,
+    GPU_PRECOND_ISAI0 = 2,
+    GPU_PRECOND_X_MCGS = 3,
+};
+
+enum CfdCompressFluxMode : int32_t {
+    COMPRESS_FLUX_ECKEP_HES = 0,
+    COMPRESS_FLUX_ALLMACH_HLLC = 1,
+};
+
+typedef struct SolverThermoConfigC {
+    int32_t eos_mode;
+    int32_t transport_mode;
+    int32_t enable_viscous_heating;
+    int32_t enable_pressure_work;
+    double p_ref;
+    double r_specific;
+    double gamma;
+    double p_inf;
+    double t_crit;
+    double p_crit;
+    double omega_ac;
+    double suth_c1;
+    double suth_s;
+    double prandtl;
+} SolverThermoConfigC;
+
+typedef struct SolverTurbulenceConfigC {
+    int32_t model;
+    int32_t wall_law;
+    int32_t enable_curvature_corr;
+    int32_t enable_gamma_transition;
+    int32_t enable_compressibility_corr;
+    int32_t pad0;
+    double pr_t;
+    double c_sgs;
+    double k_inlet;
+    double omega_inlet;
+    double nu_t_inlet;
+    double turb_alpha;
+} SolverTurbulenceConfigC;
+
+typedef struct SolverContinuumConfigC {
+    int32_t rheology_mode;
+    int32_t enable_porous;
+    int32_t porous_region_id;
+    int32_t pad0;
+    double mu_0;
+    double mu_inf;
+    double k_cons;
+    double n_index;
+    double lambda_cy;
+    double a_cy;
+    double tau_y;
+    double m_papanastasiou;
+    double darcy_inv_k[3];
+    double forchheimer_c2[3];
+} SolverContinuumConfigC;
+
+typedef struct SolverExecConfigC {
+    int32_t backend_mode;
+    int32_t gpu_precond_mode;
+    int32_t enable_implicit_wls;
+    int32_t enable_thomas_lines;
+    int32_t enable_visc_transpose;
+    int32_t compress_flux_mode;
+    int32_t enable_emood;
+    int32_t pad0;
+    double emood_beta;
+} SolverExecConfigC;
+
+typedef struct SolverHarmonicConfigC {
+    int32_t n_harmonics;
+    int32_t max_hb_iters;
+    int32_t forcing_patch_id;
+    int32_t pad0;
+    double omega_rad_s;
+    double pseudo_cfl_hb;
+    double tol_hb;
+    double forcing_amp_u[3];
+    double forcing_amp_p;
+} SolverHarmonicConfigC;
+
+typedef struct SolverForcesReportC {
+    double fp[3];
+    double fv[3];
+    double ftotal[3];
+    double q_wall;
+    double area_total;
+    double p_mean;
+} SolverForcesReportC;
+
+CFD_SOLVER_API int32_t cfd_solver_run_flow_ex(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* cell_kappa,
+    const int32_t* cell_region,
+    const double* wall_dist_in,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const SolverConfigC* cfg,
+    const SolverExecConfigC* exec_cfg,
+    const SolverThermoConfigC* thermo_cfg,
+    const SolverTurbulenceConfigC* turb_cfg,
+    const SolverContinuumConfigC* cont_cfg,
+    double* u_io,
+    double* p_io,
+    double* t_io,
+    double* turb_io,
+    double* rho_io,
+    double* face_mass_out,
+    SolverReportC* report_out
+);
+
+CFD_SOLVER_API int32_t cfd_solver_run_compressible(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const SolverConfigC* cfg,
+    const SolverExecConfigC* exec_cfg,
+    const SolverThermoConfigC* thermo_cfg,
+    double* rho_io,
+    double* u_io,
+    double* p_io,
+    double* t_io,
+    SolverReportC* report_out
+);
+
+CFD_SOLVER_API int32_t cfd_solver_run_harmonic_balance(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* cell_kappa,
+    const int32_t* cell_region,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const SolverConfigC* cfg,
+    const SolverExecConfigC* exec_cfg,
+    const SolverThermoConfigC* thermo_cfg,
+    const SolverTurbulenceConfigC* turb_cfg,
+    const SolverHarmonicConfigC* hb_cfg,
+    double* u_slices_io,
+    double* p_slices_io,
+    double* t_slices_io,
+    double* turb_slices_io,
+    SolverReportC* report_out
+);
+
+CFD_SOLVER_API int32_t cfd_solver_compute_boundary_forces(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* u_cell,
+    const double* p_cell,
+    const double* t_cell,
+    const double* mu_eff_cell,
+    const double* kappa_eff_cell,
+    SolverForcesReportC* forces_out
+);
+
+CFD_SOLVER_API int32_t cfd_solver_slice_plane(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* face_centres,
+    const double* u_cell,
+    const double* p_cell,
+    const double* t_cell,
+    const double* plane_origin,
+    const double* plane_normal,
+    int32_t max_points,
+    double* points_out,
+    int32_t* count_out
+);
+
+CFD_SOLVER_API int32_t cfd_solver_verify_gpu_precond_parity(
+    int32_t n_cells,
+    int32_t precond_mode,
+    int32_t backend_mode,
+    double* max_err_out,
+    int32_t* iters_out,
+    double* gpu_ms_out
+);
+
 CFD_SOLVER_API const char* cfd_solver_cuda_info_json(void);
 
 CFD_SOLVER_API int32_t cfd_solver_cuda_verify_parity(

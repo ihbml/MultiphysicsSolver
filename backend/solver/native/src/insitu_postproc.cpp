@@ -456,4 +456,179 @@ int32_t trace_streamlines_impl(
     return CFD_SOLVER_OK;
 }
 
+int32_t compute_boundary_forces_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches_in,
+    const double* u_cell,
+    const double* p_cell,
+    const double* t_cell,
+    const double* mu_eff_cell,
+    const double* kappa_eff_cell,
+    SolverForcesReportC* forces_out
+) {
+    if (n_cells <= 0 || n_faces <= 0 || n_patches < 0 || !owner || !neighbour ||
+        !cell_centres || !face_centres || !face_areas || !u_cell || !p_cell || !forces_out) {
+        throw std::invalid_argument("invalid argument passed to compute_boundary_forces_impl");
+    }
+    for (int32_t pi = 0; pi < n_patches; ++pi) {
+        forces_out[pi] = SolverForcesReportC{};
+    }
+    if (n_patches == 0 || !patches_in) return CFD_SOLVER_OK;
+
+    for (int32_t pi = 0; pi < n_patches; ++pi) {
+        const SolverPatchBcC& pbc = patches_in[pi];
+        const int64_t f0 = pbc.start_face;
+        const int64_t nf = pbc.num_faces;
+        if (f0 < 0 || nf < 0 || f0 + nf > n_faces) {
+            throw std::invalid_argument("patch range out of bounds in compute_boundary_forces_impl");
+        }
+        double fpx = 0.0, fpy = 0.0, fpz = 0.0;
+        double fvx = 0.0, fvy = 0.0, fvz = 0.0;
+        double q_tot = 0.0, area_tot = 0.0, p_area_sum = 0.0;
+
+        for (int64_t k = 0; k < nf; ++k) {
+            const int64_t f = f0 + k;
+            if (neighbour[f] >= 0) continue;
+            const int64_t c = owner[f];
+            if (c < 0 || c >= n_cells) continue;
+            const Vec3 sf{face_areas[3 * f + 0], face_areas[3 * f + 1], face_areas[3 * f + 2]};
+            const double smag = norm(sf);
+            if (smag <= 1e-30) continue;
+            const Vec3 n_out = sf / smag;
+            const Vec3 xf{face_centres[3 * f + 0], face_centres[3 * f + 1], face_centres[3 * f + 2]};
+            const Vec3 xc{cell_centres[3 * c + 0], cell_centres[3 * c + 1], cell_centres[3 * c + 2]};
+            const double dn = std::max(std::abs(dot(xc - xf, n_out)), 1e-12);
+
+            const double pf = (pbc.bc_type == BC_OUTLET_PRESSURE) ? pbc.p_val : p_cell[c];
+            fpx += pf * sf.x;
+            fpy += pf * sf.y;
+            fpz += pf * sf.z;
+            area_tot += smag;
+            p_area_sum += pf * smag;
+
+            if (pbc.bc_type == BC_WALL_NOSLIP || pbc.bc_type == BC_MOVING_WALL) {
+                const Vec3 uw = (pbc.bc_type == BC_MOVING_WALL)
+                    ? Vec3{pbc.u_val[0], pbc.u_val[1], pbc.u_val[2]}
+                    : Vec3{0.0, 0.0, 0.0};
+                const Vec3 uc{u_cell[3 * c + 0], u_cell[3 * c + 1], u_cell[3 * c + 2]};
+                const Vec3 du = uc - uw;
+                const Vec3 dut = du - n_out * dot(du, n_out);
+                const double mu = mu_eff_cell ? std::max(mu_eff_cell[c], 0.0) : 0.0;
+                // Viscous force exerted ON the solid boundary in flow direction: +mu * dut / dn * area
+                const double coeff = mu * smag / dn;
+                fvx -= coeff * dut.x;
+                fvy -= coeff * dut.y;
+                fvz -= coeff * dut.z;
+            }
+            if (t_cell && kappa_eff_cell) {
+                const double kap = std::max(kappa_eff_cell[c], 0.0);
+                if (pbc.t_bc_type == TBC_FIXED_VALUE) {
+                    q_tot += kap * smag * (t_cell[c] - pbc.t_val) / dn;
+                } else if (pbc.t_bc_type == TBC_FIXED_FLUX) {
+                    q_tot += pbc.q_val * smag;
+                }
+            }
+        }
+        forces_out[pi].fp[0] = fpx;
+        forces_out[pi].fp[1] = fpy;
+        forces_out[pi].fp[2] = fpz;
+        forces_out[pi].fv[0] = fvx;
+        forces_out[pi].fv[1] = fvy;
+        forces_out[pi].fv[2] = fvz;
+        forces_out[pi].ftotal[0] = fpx + fvx;
+        forces_out[pi].ftotal[1] = fpy + fvy;
+        forces_out[pi].ftotal[2] = fpz + fvz;
+        forces_out[pi].q_wall = q_tot;
+        forces_out[pi].area_total = area_tot;
+        forces_out[pi].p_mean = (area_tot > 0.0) ? (p_area_sum / area_tot) : 0.0;
+    }
+    return CFD_SOLVER_OK;
+}
+
+int32_t slice_mesh_plane_impl(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* face_centres,
+    const double* u_cell,
+    const double* p_cell,
+    const double* t_cell,
+    const double* plane_origin,
+    const double* plane_normal,
+    int32_t max_points,
+    double* points_out,
+    int32_t* count_out
+) {
+    if (n_cells <= 0 || n_faces <= 0 || max_points <= 0 || !owner || !neighbour ||
+        !cell_centres || !u_cell || !p_cell || !plane_origin || !plane_normal ||
+        !points_out || !count_out) {
+        throw std::invalid_argument("invalid argument passed to slice_mesh_plane_impl");
+    }
+    const Vec3 x0{plane_origin[0], plane_origin[1], plane_origin[2]};
+    Vec3 nrm{plane_normal[0], plane_normal[1], plane_normal[2]};
+    const double nlen = norm(nrm);
+    if (nlen <= 1e-30) {
+        throw std::invalid_argument("zero plane_normal in slice_mesh_plane_impl");
+    }
+    nrm = nrm / nlen;
+
+    // Collect intersections along cell-to-cell internal dual edges (and boundary owner->face edges)
+    int32_t written = 0;
+    for (int64_t f = 0; f < n_faces && written < max_points; ++f) {
+        const int64_t p = owner[f];
+        const int64_t n = neighbour[f];
+        if (p < 0 || p >= n_cells) continue;
+        const Vec3 xp{cell_centres[3 * p + 0], cell_centres[3 * p + 1], cell_centres[3 * p + 2]};
+        const double dp = dot(xp - x0, nrm);
+
+        if (n >= 0 && n < n_cells) {
+            const Vec3 xn{cell_centres[3 * n + 0], cell_centres[3 * n + 1], cell_centres[3 * n + 2]};
+            const double dn = dot(xn - x0, nrm);
+            if ((dp >= 0.0 && dn <= 0.0) || (dp <= 0.0 && dn >= 0.0)) {
+                const double denom = dp - dn;
+                const double t = (std::abs(denom) > 1e-30) ? std::clamp(dp / denom, 0.0, 1.0) : 0.5;
+                const double w0 = 1.0 - t, w1 = t;
+                double* row = points_out + static_cast<size_t>(written) * 8;
+                row[0] = w0 * xp.x + w1 * xn.x;
+                row[1] = w0 * xp.y + w1 * xn.y;
+                row[2] = w0 * xp.z + w1 * xn.z;
+                row[3] = w0 * p_cell[p] + w1 * p_cell[n];
+                row[4] = w0 * u_cell[3 * p + 0] + w1 * u_cell[3 * n + 0];
+                row[5] = w0 * u_cell[3 * p + 1] + w1 * u_cell[3 * n + 1];
+                row[6] = w0 * u_cell[3 * p + 2] + w1 * u_cell[3 * n + 2];
+                row[7] = t_cell ? (w0 * t_cell[p] + w1 * t_cell[n]) : 0.0;
+                ++written;
+            }
+        } else if (face_centres) {
+            const Vec3 xf{face_centres[3 * f + 0], face_centres[3 * f + 1], face_centres[3 * f + 2]};
+            const double df = dot(xf - x0, nrm);
+            if ((dp >= 0.0 && df <= 0.0) || (dp <= 0.0 && df >= 0.0)) {
+                const double denom = dp - df;
+                const double t = (std::abs(denom) > 1e-30) ? std::clamp(dp / denom, 0.0, 1.0) : 0.5;
+                double* row = points_out + static_cast<size_t>(written) * 8;
+                row[0] = (1.0 - t) * xp.x + t * xf.x;
+                row[1] = (1.0 - t) * xp.y + t * xf.y;
+                row[2] = (1.0 - t) * xp.z + t * xf.z;
+                row[3] = p_cell[p];
+                row[4] = u_cell[3 * p + 0];
+                row[5] = u_cell[3 * p + 1];
+                row[6] = u_cell[3 * p + 2];
+                row[7] = t_cell ? t_cell[p] : 0.0;
+                ++written;
+            }
+        }
+    }
+    *count_out = written;
+    return CFD_SOLVER_OK;
+}
+
 } // namespace cfd_solver

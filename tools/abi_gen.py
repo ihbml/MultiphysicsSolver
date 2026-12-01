@@ -100,6 +100,14 @@ def verify_solver_abi_against_schema(require_dll: bool = True) -> Dict[str, Any]
         SolverReportC,
         get_solver_dll,
     )
+    from backend.solver.solver_ex import (
+        SolverContinuumConfigC,
+        SolverExecConfigC,
+        SolverForcesReportC,
+        SolverHarmonicConfigC,
+        SolverThermoConfigC,
+        SolverTurbulenceConfigC,
+    )
 
     schema = load_abi_schema()
     expected_version = int(schema["solver_abi_version"])
@@ -107,6 +115,12 @@ def verify_solver_abi_against_schema(require_dll: bool = True) -> Dict[str, Any]
         "SolverConfigC": SolverConfigC,
         "SolverPatchBcC": SolverPatchBcC,
         "SolverReportC": SolverReportC,
+        "SolverThermoConfigC": SolverThermoConfigC,
+        "SolverTurbulenceConfigC": SolverTurbulenceConfigC,
+        "SolverContinuumConfigC": SolverContinuumConfigC,
+        "SolverExecConfigC": SolverExecConfigC,
+        "SolverHarmonicConfigC": SolverHarmonicConfigC,
+        "SolverForcesReportC": SolverForcesReportC,
     }
 
     for sname, sdef in schema["solver_struct"].items():

@@ -1,0 +1,406 @@
+#pragma once
+
+#include "cfd_solver_abi.h"
+#include "continuum_models.hpp"
+#include "fvm_bc_common.hpp"
+#include "fvm_mesh_layout.hpp"
+#include "gpu_linear_solver.hpp"
+#include "linear_solvers.hpp"
+#include "turbulence_rans.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <stdexcept>
+#include <vector>
+
+namespace cfd_solver {
+
+inline Vec3 face_k_corr(const FvmMeshLayout& mesh, int64_t f) noexcept {
+    if (!mesh.is_corrected(f)) return {0.0, 0.0, 0.0};
+    const size_t ci = static_cast<size_t>(mesh.correction_index(f));
+    return {mesh.corr.kx[ci], mesh.corr.ky[ci], mesh.corr.kz[ci]};
+}
+
+inline double effective_alpha(const FvmMeshLayout& mesh, int64_t f, bool implicit_wls) noexcept {
+    const size_t sf = static_cast<size_t>(f);
+    const double base = mesh.faces.alpha[sf];
+    if (!implicit_wls) return base;
+    const double s_mag = std::max(mesh.faces.area_mag[sf], 1e-30);
+    const double k_ratio = norm(face_k_corr(mesh, f)) / s_mag;
+    if (k_ratio <= 0.35) return base;
+    // Stabilized over-relaxed implicit diffusion for high-skewness faces (theta_f > 20-40 deg)
+    const double cos_est = std::clamp(1.0 / std::sqrt(1.0 + k_ratio * k_ratio), 0.35, 1.0);
+    return base / cos_est;
+}
+
+inline std::vector<double> compute_wall_distance(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const double* wall_dist_in
+) {
+    const size_t nc = static_cast<size_t>(mesh.n_cells);
+    std::vector<double> wd(nc, 1.0);
+    if (wall_dist_in) {
+        for (size_t i = 0; i < nc; ++i) wd[i] = std::max(std::abs(wall_dist_in[i]), 1e-8);
+        return wd;
+    }
+    std::vector<Vec3> wall_fc;
+    for (int64_t f = 0; f < mesh.n_faces; ++f) {
+        const size_t sf = static_cast<size_t>(f);
+        if (mesh.faces.neighbor[sf] >= 0) continue;
+        const int32_t pi = mesh.faces.patch_idx[sf];
+        if (pi < 0) continue;
+        const auto bt = pm.patches[static_cast<size_t>(pi)].bc_type;
+        if (bt == BC_WALL_NOSLIP || bt == BC_MOVING_WALL) {
+            wall_fc.push_back(mesh.fcenter(f));
+        }
+    }
+    if (wall_fc.empty()) return wd;
+
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (mesh.n_cells > 512)
+    for (int64_t i = 0; i < mesh.n_cells; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const Vec3 xc = mesh.cell(i);
+            double d2_min = 1e30;
+            for (const Vec3& wf : wall_fc) {
+                d2_min = std::min(d2_min, norm2(xc - wf));
+            }
+            wd[static_cast<size_t>(i)] = std::max(std::sqrt(d2_min), 1e-8);
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) throw std::runtime_error("OpenMP failure in compute_wall_distance");
+    return wd;
+}
+
+inline linear::SolveReport dispatch_linear_solve(
+    const FvmMeshLayout& mesh,
+    const linear::SparsityMap& sparsity,
+    const linear::CSR<double>& mat,
+    const std::vector<double>& rhs,
+    const std::vector<double>* x_init,
+    bool is_pressure,
+    const SolverConfigC& cfg,
+    const SolverExecConfigC* exec_cfg,
+    double tol_rel,
+    int max_iters
+) {
+    const int backend = exec_cfg ? exec_cfg->backend_mode : BACKEND_CPU_OPENMP;
+    const int precond = exec_cfg ? exec_cfg->gpu_precond_mode : GPU_PRECOND_Q6_NEWTON;
+    const bool thomas = exec_cfg ? (exec_cfg->enable_thomas_lines != 0) : false;
+
+#ifdef CFD_ENABLE_CUDA
+    const bool try_gpu = (backend == BACKEND_CUDA_FP32_AMG || backend == BACKEND_CUDA_FP64 ||
+                          (backend == BACKEND_AUTO && mesh.n_cells >= 256));
+    if (try_gpu) {
+        std::vector<double> diag(static_cast<size_t>(mesh.n_cells), 1.0);
+        std::vector<double> a_on(static_cast<size_t>(mesh.n_faces), 0.0);
+        std::vector<double> a_no(static_cast<size_t>(mesh.n_faces), 0.0);
+        for (int64_t i = 0; i < mesh.n_cells; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            diag[si] = mat.val[static_cast<size_t>(sparsity.diag_pos[si])];
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                if (mesh.faces.neighbor[sf] < 0) continue;
+                const double av = mat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])];
+                if (mesh.faces.owner[sf] == i) a_on[sf] = av;
+                else a_no[sf] = av;
+            }
+        }
+        std::vector<double> xg = x_init ? *x_init : std::vector<double>(static_cast<size_t>(mesh.n_cells), 0.0);
+        const int eff_backend = (backend == BACKEND_AUTO) ? BACKEND_CUDA_FP32_AMG : backend;
+        int32_t gpu_iters = 0;
+        double gpu_res = 1e30;
+        double gpu_ms = 0.0;
+        const int32_t rc = solve_scalar_linear_gpu_impl(
+            mesh, diag.data(), a_on.data(), a_no.data(), rhs.data(), xg.data(),
+            precond, eff_backend, thomas, tol_rel, max_iters,
+            &gpu_iters, &gpu_res, &gpu_ms
+        );
+        const double bnorm = std::max(tree_norm(rhs), 1e-30);
+        const double rel_res = gpu_res / bnorm;
+        if (rc == CFD_SOLVER_OK && std::isfinite(rel_res) && rel_res <= std::max(tol_rel * 10.0, 1e-8)) {
+            linear::SolveReport rep{};
+            rep.x = std::move(xg);
+            rep.iterations = gpu_iters;
+            rep.converged = true;
+            rep.eta_round = rel_res;
+            return rep;
+        }
+    }
+#else
+    (void)mesh; (void)sparsity; (void)backend; (void)precond; (void)thomas;
+#endif
+
+    if (is_pressure) {
+        return linear::solve_pressure_system(mat, rhs, cfg.linear_solver, tol_rel, max_iters);
+    }
+    return linear::solve_bicgstab(mat, rhs, nullptr, tol_rel, max_iters, x_init);
+}
+
+inline void solve_transport_scalar(
+    const FvmMeshLayout& mesh,
+    const linear::SparsityMap& sparsity,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const std::vector<double>& face_mass,
+    const std::vector<double>& gamma_cell,
+    const std::vector<double>& src_diag,
+    const std::vector<double>& src_rhs,
+    const std::vector<double>& bc_wall_val,
+    bool fix_wall_dirichlet,
+    double inlet_val,
+    double urf,
+    double dt_safe,
+    bool has_transient,
+    const std::vector<double>& rho_cell,
+    const std::vector<double>& phi_old_time,
+    std::vector<double>& phi_io,
+    const SolverConfigC& cfg,
+    const SolverExecConfigC* exec_cfg,
+    double floor_val,
+    int& lin_iters_acc
+) {
+    const int64_t n_cells = mesh.n_cells;
+    const size_t nc = static_cast<size_t>(n_cells);
+    linear::CSR<double> mat = sparsity.create_zero_matrix();
+    std::vector<double> rhs(nc, 0.0);
+
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (n_cells > 1024)
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            if (region[si] != 0) {
+                mat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
+                rhs[si] = floor_val;
+                continue;
+            }
+            const double v_i = std::max(mesh.volume[si], 1e-30);
+            const double a_time = has_transient ? (rho_cell[si] * v_i / dt_safe) : 0.0;
+            double diag_raw = a_time + std::max(src_diag[si], 0.0);
+            double b_i = a_time * phi_old_time[si] + std::max(src_rhs[si], 0.0);
+
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                const int64_t other = (pn == i) ? nb : pn;
+
+                if (other >= 0) {
+                    const size_t so = static_cast<size_t>(other);
+                    if (region[so] != 0) continue;
+                    const double beta = mesh.faces.beta[sf];
+                    const double gam_f = harmonic_kappa(gamma_cell[pn], gamma_cell[nb], beta);
+                    const double df_diff = gam_f * mesh.faces.alpha[sf];
+                    const double mf = sgn * face_mass[sf];
+                    diag_raw += df_diff + std::max(mf, 0.0);
+                    mat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(df_diff + std::max(-mf, 0.0));
+                } else {
+                    const int32_t pi = mesh.faces.patch_idx[sf];
+                    const auto bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
+                    if (bt == BC_INLET_VELOCITY) {
+                        const double mf = sgn * face_mass[sf];
+                        const double df_diff = gamma_cell[si] * mesh.faces.alpha[sf];
+                        const double c_in = df_diff + std::max(-mf, 0.0);
+                        diag_raw += df_diff + std::max(mf, 0.0);
+                        b_i += c_in * inlet_val;
+                    } else if ((bt == BC_WALL_NOSLIP || bt == BC_MOVING_WALL) && fix_wall_dirichlet) {
+                        const double df_diff = gamma_cell[si] * mesh.faces.alpha[sf];
+                        diag_raw += df_diff;
+                        b_i += df_diff * bc_wall_val[si];
+                    }
+                }
+            }
+            const double diag_tot = std::max(diag_raw, 1e-30);
+            const double diag_rel = diag_tot / urf;
+            b_i += (diag_rel - diag_tot) * phi_io[si];
+            mat.val[static_cast<size_t>(sparsity.diag_pos[si])] = diag_rel;
+            rhs[si] = b_i;
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) throw std::runtime_error("OpenMP failure in solve_transport_scalar");
+
+    const auto rep = dispatch_linear_solve(mesh, sparsity, mat, rhs, &phi_io, false, cfg, exec_cfg, 1e-8, 250);
+    lin_iters_acc += rep.iterations;
+    for (size_t i = 0; i < nc; ++i) {
+        phi_io[i] = (region[i] == 0) ? std::max(rep.x[i], floor_val) : floor_val;
+    }
+}
+
+inline void evaluate_wall_law_cells(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const std::vector<double>& ux,
+    const std::vector<double>& uy,
+    const std::vector<double>& uz,
+    const std::vector<double>& temp,
+    const std::vector<double>& rho_cell,
+    const std::vector<double>& mu_lam,
+    const std::vector<double>& cp_cell,
+    const std::vector<double>& kappa_base,
+    double pr_t,
+    std::vector<double>& wall_omega_val,
+    std::vector<double>& wall_mu_t,
+    std::vector<double>& wall_h_eff,
+    std::vector<uint8_t>& is_wall_cell
+) {
+    for (int64_t f = 0; f < mesh.n_faces; ++f) {
+        const size_t sf = static_cast<size_t>(f);
+        if (mesh.faces.neighbor[sf] >= 0) continue;
+        const int32_t pi = mesh.faces.patch_idx[sf];
+        if (pi < 0) continue;
+        const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+        if (pbc.bc_type != BC_WALL_NOSLIP && pbc.bc_type != BC_MOVING_WALL) continue;
+        const int64_t p_id = mesh.faces.owner[sf];
+        const size_t sp = static_cast<size_t>(p_id);
+        if (region[sp] != 0) continue;
+        const Vec3 s_f = mesh.farea(f);
+        const double smag = std::max(mesh.faces.area_mag[sf], 1e-30);
+        const Vec3 n_hat = s_f / smag;
+        const double yp = std::max(std::abs(dot(mesh.cell(p_id) - mesh.fcenter(f), n_hat)), 1e-8);
+        const Vec3 uw = (pbc.bc_type == BC_MOVING_WALL) ? Vec3{pbc.u_val[0], pbc.u_val[1], pbc.u_val[2]} : Vec3{};
+        const Vec3 du{ux[sp] - uw.x, uy[sp] - uw.y, uz[sp] - uw.z};
+        const Vec3 dut = du - n_hat * dot(du, n_hat);
+        const double pr_loc = cp_cell[sp] * mu_lam[sp] / std::max(kappa_base[sp], 1e-12);
+        const auto ws = turb::eval_all_yplus_wall(
+            rho_cell[sp], mu_lam[sp], cp_cell[sp], pr_loc,
+            pr_t > 0.0 ? pr_t : 0.85, norm(dut), yp, temp[sp], pbc.t_val
+        );
+        is_wall_cell[sp] = 1;
+        wall_omega_val[sp] = ws.omega_wall;
+        wall_mu_t[sp] = ws.mu_t_wall;
+        wall_h_eff[sp] = (ws.t_plus > 0.0) ? (rho_cell[sp] * cp_cell[sp] * ws.utau / ws.t_plus) : 0.0;
+    }
+}
+
+inline void solve_energy_equation(
+    const FvmMeshLayout& mesh,
+    const linear::SparsityMap& sparsity,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const std::vector<double>& ux,
+    const std::vector<double>& uy,
+    const std::vector<double>& uz,
+    const std::vector<double>& p,
+    const std::vector<double>& p_old_n,
+    const std::vector<double>& t_old_n,
+    const std::vector<double>& face_mass,
+    const std::vector<double>& rho_cell,
+    const std::vector<double>& cp_cell,
+    const std::vector<double>& kap_eff,
+    const std::vector<double>& mu_eff,
+    const std::vector<Vec3>& gux,
+    const std::vector<Vec3>& guy,
+    const std::vector<Vec3>& guz,
+    const std::vector<Vec3>& gp_t,
+    const std::vector<uint8_t>& is_wall_cell,
+    const std::vector<double>& wall_h_eff,
+    bool has_transient,
+    double dt_safe,
+    double alpha_t,
+    const SolverConfigC& cfg,
+    const SolverExecConfigC* exec_cfg,
+    const SolverThermoConfigC* thermo_cfg,
+    std::vector<double>& temp,
+    int& total_lin_iters
+) {
+    const int64_t n_cells = mesh.n_cells;
+    const size_t nc = static_cast<size_t>(n_cells);
+    linear::CSR<double> emat = sparsity.create_zero_matrix();
+    std::vector<double> erhs(nc, 0.0);
+    const bool add_visc = thermo_cfg ? (thermo_cfg->enable_viscous_heating != 0) : false;
+    const bool add_pwork = thermo_cfg ? (thermo_cfg->enable_pressure_work != 0) : false;
+
+    for (int64_t i = 0; i < n_cells; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        const double v_i = std::max(mesh.volume[si], 1e-30);
+        double diag_e = has_transient && region[si] == 0 ? (rho_cell[si] * cp_cell[si] * v_i / dt_safe) : 0.0;
+        double b_e = has_transient && region[si] == 0 ? (diag_e * t_old_n[si]) : 0.0;
+        double div_m_cp = 0.0;
+
+        if (region[si] == 0) {
+            if (add_visc) b_e += continuum::viscous_heating_rate(mu_eff[si], gux[si], guy[si], guz[si]) * v_i;
+            if (add_pwork) {
+                const double dp_dt = has_transient ? ((p[si] - p_old_n[si]) / dt_safe) : 0.0;
+                b_e += (dp_dt + dot(Vec3{ux[si], uy[si], uz[si]}, gp_t[si])) * v_i;
+            }
+        }
+
+        int64_t r0 = 0, r1 = 0;
+        mesh.cell_faces.row_bounds(i, r0, r1);
+        for (int64_t k = r0; k < r1; ++k) {
+            const size_t sk = static_cast<size_t>(k);
+            const int64_t f = mesh.cell_faces.faces[sk];
+            const size_t sf = static_cast<size_t>(f);
+            const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+            const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+            const int64_t other = (pn == i) ? nb : pn;
+            if (other >= 0) {
+                const double beta = mesh.faces.beta[sf];
+                const double cond = harmonic_kappa(kap_eff[pn], kap_eff[nb], beta) * mesh.faces.alpha[sf];
+                const double mf_cp = (region[pn] == 0 && region[nb] == 0) ? (sgn * face_mass[sf] * 0.5 * (cp_cell[pn] + cp_cell[nb])) : 0.0;
+                div_m_cp += mf_cp;
+                diag_e += cond + std::max(mf_cp, 0.0);
+                emat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(cond + std::max(-mf_cp, 0.0));
+            } else {
+                const int32_t pi = mesh.faces.patch_idx[sf];
+                if (pi >= 0) {
+                    const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+                    const double mf_cp = (region[si] == 0) ? (sgn * face_mass[sf] * cp_cell[si]) : 0.0;
+                    div_m_cp += mf_cp;
+                    double cond = kap_eff[si] * mesh.faces.alpha[sf];
+                    if ((pbc.bc_type == BC_WALL_NOSLIP || pbc.bc_type == BC_MOVING_WALL) &&
+                        is_wall_cell[si] && wall_h_eff[si] > 0.0) {
+                        cond = wall_h_eff[si] * mesh.faces.area_mag[sf];
+                    }
+                    if (pbc.bc_type == BC_OUTLET_PRESSURE) {
+                        diag_e += std::max(mf_cp, 0.0);
+                    } else if (pbc.bc_type == BC_INLET_VELOCITY && pbc.t_bc_type == TBC_FIXED_VALUE) {
+                        diag_e += cond + std::max(mf_cp, 0.0);
+                        b_e += (cond + std::max(-mf_cp, 0.0)) * pbc.t_val;
+                    } else if (pbc.t_bc_type == TBC_FIXED_VALUE) {
+                        diag_e += cond;
+                        b_e += cond * pbc.t_val;
+                    } else if (pbc.t_bc_type == TBC_FIXED_FLUX) {
+                        b_e += pbc.q_val * mesh.faces.area_mag[sf];
+                    } else if (pbc.t_bc_type == TBC_ROBIN_CHT) {
+                        const double ha = pbc.q_val * mesh.faces.area_mag[sf];
+                        const double geff = (cond * ha) / std::max(cond + ha, 1e-30);
+                        diag_e += geff;
+                        b_e += geff * pbc.t_val;
+                    }
+                }
+            }
+        }
+        const double cont_stab = std::max(-div_m_cp, 0.0);
+        diag_e += cont_stab;
+        b_e += cont_stab * temp[si];
+        const double diag_tot = std::max(diag_e, 1e-30);
+        const double diag_rel = diag_tot / alpha_t;
+        b_e += (diag_rel - diag_tot) * temp[si];
+        emat.val[static_cast<size_t>(sparsity.diag_pos[si])] = diag_rel;
+        erhs[si] = b_e;
+    }
+    const auto erep = dispatch_linear_solve(mesh, sparsity, emat, erhs, &temp, false, cfg, exec_cfg, 1e-10, 400);
+    total_lin_iters += erep.iterations;
+    temp = erep.x;
+}
+
+} // namespace cfd_solver

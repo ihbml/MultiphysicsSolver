@@ -49,11 +49,29 @@ def main() -> int:
         return 1
 
     max_err, cpu_ms, gpu_ms = verify_cuda_parity(args.cells)
-    print(f"[CUDA PARITY] n_cells={args.cells} max_err={max_err:.3e} cpu_ms={cpu_ms:.2f} gpu_ms={gpu_ms:.2f}")
+    print(f"[CUDA PARITY 2.5C] n_cells={args.cells} max_err={max_err:.3e} cpu_ms={cpu_ms:.2f} gpu_ms={gpu_ms:.2f}")
     if max_err >= 1e-10:
         print("[CUDA FAIL] Parity error >= 1e-10", file=sys.stderr)
         return 2
-    print("[CUDA OK] Mixed-precision FP32-PCG/FP64-IR parity verified (< 1e-10)")
+
+    from backend.solver import ExtendedFVMSolver
+
+    solver = ExtendedFVMSolver()
+    precond_names = {1: "Q6_NEWTON", 2: "ISAI0", 3: "X_MCGS"}
+    backend_names = {2: "FP32_AMG", 3: "FP64"}
+    for pmode, pname in precond_names.items():
+        for bmode, bname in backend_names.items():
+            rep = solver.verify_gpu_precond_parity(n_cells=args.cells, precond_mode=pmode, backend_mode=bmode)
+            tol = 1e-9
+            print(
+                f"[CUDA PARITY 2.5D] precond={pname} backend={bname} "
+                f"max_err={rep['max_err']:.3e} iters={rep['iterations']} gpu_ms={rep['gpu_ms']:.2f}"
+            )
+            if rep["max_err"] >= tol:
+                print(f"[CUDA FAIL] {pname}/{bname} max_err >= {tol}", file=sys.stderr)
+                return 3
+
+    print("[CUDA OK] Sprint 2.5C + 2.5D GPU FGMRES/Preconditioner parity verified")
     return 0
 
 
