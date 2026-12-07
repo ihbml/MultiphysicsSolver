@@ -1,0 +1,163 @@
+#include "cfd_solver_abi.h"
+#include "fvm_mesh_layout.hpp"
+#include "linear_solvers.hpp"
+#include "multiphase_cavitation_dpm.hpp"
+#include "multiphase_vof.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <vector>
+
+extern "C" {
+
+CFD_SOLVER_API int32_t cfd_solver_step_vof_multiphase(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* face_vol_flux,
+    const double* p_cell,
+    const double* exact_kappa_cell,
+    const SolverVofConfigC* vof_cfg,
+    double* alpha_io,
+    double* p_rgh_io,
+    double* u_io,
+    double* kappa_out,
+    double* mdot_cav_out,
+    double* dmdot_dp_out,
+    SolverReportC* report_out
+) {
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (n_cells <= 0 || n_faces <= 0 || !owner || !neighbour || !cell_centres ||
+            !cell_volumes || !face_centres || !face_areas || !vof_cfg || !alpha_io || !report_out) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        if (!(vof_cfg->rho_l > 0.0) || !(vof_cfg->rho_g > 0.0)) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+
+        std::vector<int32_t> dummy_patch(static_cast<size_t>(n_faces), -1);
+        const cfd_solver::FvmMeshLayout mesh = cfd_solver::build_fvm_mesh_layout(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+            face_centres, face_areas, dummy_patch.data()
+        );
+        const cfd_solver::linear::SparsityMap sp = cfd_solver::linear::build_cell_sparsity(mesh);
+
+        std::vector<double> alpha(alpha_io, alpha_io + n_cells);
+        double mass_before = 0.0;
+        for (int64_t i = 0; i < n_cells; ++i) mass_before += alpha[static_cast<size_t>(i)] * mesh.volume[static_cast<size_t>(i)];
+
+        // 1. VOF Advection (THINC/QQ + True Iterative Residual-Flux Multi-Pass MULES)
+        if (face_vol_flux && vof_cfg->dt > 0.0) {
+            const double beta = (vof_cfg->thinc_beta > 0.0) ? vof_cfg->thinc_beta : 1.5;
+            cfd_solver::vof::advect_vof_thinc_mules(
+                mesh, face_vol_flux, vof_cfg->dt, beta, vof_cfg->advection_mode, vof_cfg->mules_iters, alpha
+            );
+        }
+
+        // 2. Curvature (7-Term Quartic Paraboloid or exact override)
+        std::vector<double> kappa;
+        if (exact_kappa_cell) {
+            kappa.assign(exact_kappa_cell, exact_kappa_cell + n_cells);
+        } else if (vof_cfg->enable_csf || kappa_out) {
+            kappa = cfd_solver::vof::compute_quartic_paraboloid_curvature(mesh, alpha);
+        } else {
+            kappa.assign(static_cast<size_t>(n_cells), 0.0);
+        }
+        if (kappa_out) {
+            for (int64_t i = 0; i < n_cells; ++i) kappa_out[i] = kappa[static_cast<size_t>(i)];
+        }
+
+        // 3. Balanced-Force CSF + Hydrostatic p_rgh projection
+        if (p_rgh_io) {
+            std::vector<double> p_rgh(p_rgh_io, p_rgh_io + n_cells);
+            std::vector<double> u_vec;
+            if (u_io) u_vec.assign(u_io, u_io + 3 * n_cells);
+            cfd_solver::vof::balanced_force_csf_prgh_projection(
+                mesh, sp, alpha, kappa, *vof_cfg, p_rgh, u_io ? &u_vec : nullptr
+            );
+            for (int64_t i = 0; i < n_cells; ++i) p_rgh_io[i] = p_rgh[static_cast<size_t>(i)];
+            if (u_io) {
+                for (int64_t i = 0; i < 3 * n_cells; ++i) u_io[i] = u_vec[static_cast<size_t>(i)];
+            }
+        }
+
+        // 4. Optional Mass-Exact 2-Stage Patankar Cavitation
+        if (vof_cfg->cavitation_model != CAV_MODEL_NONE && p_cell) {
+            cfd_solver::vof::step_patankar_cavitation(
+                *vof_cfg, vof_cfg->dt, p_cell, alpha, mdot_cav_out, dmdot_dp_out
+            );
+        }
+
+        double mass_after = 0.0;
+        for (int64_t i = 0; i < n_cells; ++i) {
+            alpha_io[i] = alpha[static_cast<size_t>(i)];
+            mass_after += alpha[static_cast<size_t>(i)] * mesh.volume[static_cast<size_t>(i)];
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        *report_out = SolverReportC{};
+        report_out->status = CFD_SOLVER_OK;
+        report_out->iterations = 1;
+        report_out->converged = 1;
+        report_out->mass_imbalance = std::abs(mass_after - mass_before);
+        report_out->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return CFD_SOLVER_OK;
+    } catch (...) {
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_step_dpm_wallfilm(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* u_gas_cell,
+    const double* t_gas_cell,
+    const SolverVofConfigC* vof_cfg,
+    int32_t n_particles,
+    double* part_pos_io,
+    double* part_vel_io,
+    double* part_diam_io,
+    int64_t* part_cell_io,
+    int32_t* part_state_io,
+    int32_t* total_hops_out,
+    double* mass_summary_out
+) {
+    try {
+        if (n_cells <= 0 || n_faces <= 0 || !owner || !neighbour || !cell_centres ||
+            !cell_volumes || !face_centres || !face_areas || !u_gas_cell || !vof_cfg ||
+            n_particles < 0) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        if (n_particles > 0 && (!part_pos_io || !part_vel_io || !part_diam_io || !part_cell_io || !part_state_io)) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        std::vector<int32_t> dummy_patch(static_cast<size_t>(n_faces), -1);
+        const cfd_solver::FvmMeshLayout mesh = cfd_solver::build_fvm_mesh_layout(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+            face_centres, face_areas, dummy_patch.data()
+        );
+        cfd_solver::vof::step_dpm_particles_csr(
+            mesh, u_gas_cell, t_gas_cell, *vof_cfg, n_particles,
+            part_pos_io, part_vel_io, part_diam_io, part_cell_io, part_state_io,
+            total_hops_out, mass_summary_out
+        );
+        return CFD_SOLVER_OK;
+    } catch (...) {
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+} // extern "C"

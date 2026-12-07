@@ -1,0 +1,256 @@
+"""Phase 3E: Native Multiphase VOF (THINC/QQ + Multi-Pass MULES, Balanced-Force CSF, Cavitation, DPM/EWF)."""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+
+from backend.meshing.models import UnstructuredMesh
+from backend.solver.native_driver import SolverReportC, get_solver_dll
+
+
+class VofAdvectionMode(IntEnum):
+    THINC_QQ_MULES = 0
+    MULES_ONLY = 1
+
+
+class CavitationModel(IntEnum):
+    NONE = 0
+    SCHNERR_SAUER = 1
+    KUNZ = 2
+    ZGB = 3
+    LEE = 4
+
+
+class SolverVofConfigC(ctypes.Structure):
+    _fields_ = [
+        ("advection_mode", ctypes.c_int32),
+        ("mules_iters", ctypes.c_int32),
+        ("cavitation_model", ctypes.c_int32),
+        ("enable_csf", ctypes.c_int32),
+        ("rho_l", ctypes.c_double),
+        ("rho_g", ctypes.c_double),
+        ("mu_l", ctypes.c_double),
+        ("mu_g", ctypes.c_double),
+        ("sigma", ctypes.c_double),
+        ("p_vap", ctypes.c_double),
+        ("thinc_beta", ctypes.c_double),
+        ("c_evap", ctypes.c_double),
+        ("c_cond", ctypes.c_double),
+        ("bubble_n0", ctypes.c_double),
+        ("dt", ctypes.c_double),
+        ("gravity", ctypes.c_double * 3),
+        ("p_ref", ctypes.c_double),
+        ("alpha_nuc", ctypes.c_double),
+    ]
+
+
+@dataclass
+class VofConfig:
+    advection_mode: VofAdvectionMode = VofAdvectionMode.THINC_QQ_MULES
+    mules_iters: int = 3
+    cavitation_model: CavitationModel = CavitationModel.NONE
+    enable_csf: bool = True
+    rho_l: float = 1000.0
+    rho_g: float = 1.0
+    mu_l: float = 1e-3
+    mu_g: float = 1.8e-5
+    sigma: float = 0.0728
+    p_vap: float = 2340.0
+    thinc_beta: float = 1.5
+    c_evap: float = 1.0
+    c_cond: float = 1.0
+    bubble_n0: float = 1e13
+    dt: float = 1e-4
+    gravity: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    p_ref: float = 0.0
+    alpha_nuc: float = 5e-4
+
+    def to_c(self) -> SolverVofConfigC:
+        return SolverVofConfigC(
+            advection_mode=int(self.advection_mode),
+            mules_iters=int(self.mules_iters),
+            cavitation_model=int(self.cavitation_model),
+            enable_csf=1 if self.enable_csf else 0,
+            rho_l=float(self.rho_l),
+            rho_g=float(self.rho_g),
+            mu_l=float(self.mu_l),
+            mu_g=float(self.mu_g),
+            sigma=float(self.sigma),
+            p_vap=float(self.p_vap),
+            thinc_beta=float(self.thinc_beta),
+            c_evap=float(self.c_evap),
+            c_cond=float(self.c_cond),
+            bubble_n0=float(self.bubble_n0),
+            dt=float(self.dt),
+            gravity=(ctypes.c_double * 3)(*map(float, self.gravity)),
+            p_ref=float(self.p_ref),
+            alpha_nuc=float(self.alpha_nuc),
+        )
+
+
+def _bind_vof(dll: ctypes.CDLL) -> None:
+    if getattr(dll, "_phase3e_bound", False):
+        return
+    dbl_p = ctypes.POINTER(ctypes.c_double)
+    i64_p = ctypes.POINTER(ctypes.c_int64)
+    i32_p = ctypes.POINTER(ctypes.c_int32)
+
+    dll.cfd_solver_step_vof_multiphase.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, i64_p, i64_p,
+        dbl_p, dbl_p, dbl_p, dbl_p,
+        dbl_p, dbl_p, dbl_p,
+        ctypes.POINTER(SolverVofConfigC),
+        dbl_p, dbl_p, dbl_p, dbl_p, dbl_p, dbl_p,
+        ctypes.POINTER(SolverReportC),
+    ]
+    dll.cfd_solver_step_vof_multiphase.restype = ctypes.c_int32
+
+    dll.cfd_solver_step_dpm_wallfilm.argtypes = [
+        ctypes.c_int64, ctypes.c_int64, i64_p, i64_p,
+        dbl_p, dbl_p, dbl_p, dbl_p,
+        dbl_p, dbl_p,
+        ctypes.POINTER(SolverVofConfigC),
+        ctypes.c_int32, dbl_p, dbl_p, dbl_p, i64_p, i32_p, i32_p, dbl_p,
+    ]
+    dll.cfd_solver_step_dpm_wallfilm.restype = ctypes.c_int32
+    dll._phase3e_bound = True
+
+
+class MultiphaseVofSolver:
+    """High-level wrapper for Phase 3E VOF, Balanced-Force CSF, Patankar Cavitation, and O(1) DPM/EWF."""
+
+    def __init__(self) -> None:
+        self._dll = get_solver_dll(strict_native=True)
+        _bind_vof(self._dll)
+
+    def step_vof(
+        self,
+        mesh: UnstructuredMesh,
+        alpha_init: np.ndarray,
+        config: VofConfig,
+        *,
+        face_vol_flux: Optional[np.ndarray] = None,
+        p_cell: Optional[np.ndarray] = None,
+        exact_kappa: Optional[np.ndarray] = None,
+        p_rgh_init: Optional[np.ndarray] = None,
+        u_init: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        nc = int(mesh.num_cells)
+        nf = int(mesh.num_faces)
+        owner = np.ascontiguousarray(mesh.owner, dtype=np.int64)
+        neighbour = np.ascontiguousarray(mesh.neighbour, dtype=np.int64)
+        cc = np.ascontiguousarray(mesh.cell_centres, dtype=np.float64)
+        cv = np.ascontiguousarray(mesh.cell_volumes, dtype=np.float64)
+        fc = np.ascontiguousarray(mesh.face_centres, dtype=np.float64)
+        fa = np.ascontiguousarray(mesh.face_areas, dtype=np.float64)
+
+        dbl_p = ctypes.POINTER(ctypes.c_double)
+        def _dp(arr: Optional[np.ndarray]) -> Any:
+            return arr.ctypes.data_as(dbl_p) if arr is not None else ctypes.cast(0, dbl_p)
+
+        flux_a = np.ascontiguousarray(face_vol_flux, dtype=np.float64) if face_vol_flux is not None else None
+        p_a = np.ascontiguousarray(p_cell, dtype=np.float64) if p_cell is not None else None
+        ek_a = np.ascontiguousarray(exact_kappa, dtype=np.float64) if exact_kappa is not None else None
+        alpha_io = np.ascontiguousarray(alpha_init, dtype=np.float64).copy()
+        prgh_io = np.ascontiguousarray(p_rgh_init, dtype=np.float64).copy() if p_rgh_init is not None else None
+        u_io = np.ascontiguousarray(u_init, dtype=np.float64).copy() if u_init is not None else None
+        kappa_out = np.zeros(nc, dtype=np.float64)
+        mdot_out = np.zeros(nc, dtype=np.float64) if config.cavitation_model != CavitationModel.NONE else None
+        dmdp_out = np.zeros(nc, dtype=np.float64) if config.cavitation_model != CavitationModel.NONE else None
+        rep = SolverReportC()
+        c_cfg = config.to_c()
+
+        rc = self._dll.cfd_solver_step_vof_multiphase(
+            nc, nf,
+            owner.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            neighbour.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)),
+            _dp(cc), _dp(cv), _dp(fc), _dp(fa),
+            _dp(flux_a), _dp(p_a), _dp(ek_a),
+            ctypes.byref(c_cfg),
+            _dp(alpha_io), _dp(prgh_io), _dp(u_io), _dp(kappa_out), _dp(mdot_out), _dp(dmdp_out),
+            ctypes.byref(rep),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cfd_solver_step_vof_multiphase failed with rc={rc}")
+        return {
+            "alpha": alpha_io,
+            "p_rgh": prgh_io,
+            "u": u_io,
+            "kappa": kappa_out,
+            "mdot_cav": mdot_out,
+            "dmdot_dp": dmdp_out,
+            "report": rep,
+        }
+
+    def step_dpm_wallfilm(
+        self,
+        mesh: UnstructuredMesh,
+        u_gas: np.ndarray,
+        part_pos: np.ndarray,
+        part_vel: np.ndarray,
+        part_diam: np.ndarray,
+        part_cell: np.ndarray,
+        config: VofConfig,
+        *,
+        t_gas: Optional[np.ndarray] = None,
+        part_state: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        nc = int(mesh.num_cells)
+        nf = int(mesh.num_faces)
+        owner = np.ascontiguousarray(mesh.owner, dtype=np.int64)
+        neighbour = np.ascontiguousarray(mesh.neighbour, dtype=np.int64)
+        cc = np.ascontiguousarray(mesh.cell_centres, dtype=np.float64)
+        cv = np.ascontiguousarray(mesh.cell_volumes, dtype=np.float64)
+        fc = np.ascontiguousarray(mesh.face_centres, dtype=np.float64)
+        fa = np.ascontiguousarray(mesh.face_areas, dtype=np.float64)
+        ug_a = np.ascontiguousarray(u_gas, dtype=np.float64)
+        tg_a = np.ascontiguousarray(t_gas, dtype=np.float64) if t_gas is not None else None
+
+        pos_io = np.ascontiguousarray(part_pos, dtype=np.float64).reshape(-1, 3).copy()
+        vel_io = np.ascontiguousarray(part_vel, dtype=np.float64).reshape(-1, 3).copy()
+        diam_io = np.ascontiguousarray(part_diam, dtype=np.float64).reshape(-1).copy()
+        cell_io = np.ascontiguousarray(part_cell, dtype=np.int64).reshape(-1).copy()
+        n_p = int(diam_io.shape[0])
+        state_io = (
+            np.ascontiguousarray(part_state, dtype=np.int32).reshape(n_p).copy()
+            if part_state is not None
+            else np.zeros(n_p, dtype=np.int32)
+        )
+        hops = ctypes.c_int32(0)
+        msum = np.zeros(4, dtype=np.float64)
+        c_cfg = config.to_c()
+
+        dbl_p = ctypes.POINTER(ctypes.c_double)
+        i64_p = ctypes.POINTER(ctypes.c_int64)
+        i32_p = ctypes.POINTER(ctypes.c_int32)
+        def _dp(arr: Optional[np.ndarray]) -> Any:
+            return arr.ctypes.data_as(dbl_p) if arr is not None else ctypes.cast(0, dbl_p)
+
+        rc = self._dll.cfd_solver_step_dpm_wallfilm(
+            nc, nf,
+            owner.ctypes.data_as(i64_p), neighbour.ctypes.data_as(i64_p),
+            _dp(cc), _dp(cv), _dp(fc), _dp(fa),
+            _dp(ug_a), _dp(tg_a), ctypes.byref(c_cfg),
+            n_p, _dp(pos_io), _dp(vel_io), _dp(diam_io),
+            cell_io.ctypes.data_as(i64_p), state_io.ctypes.data_as(i32_p),
+            ctypes.byref(hops), _dp(msum),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cfd_solver_step_dpm_wallfilm failed with rc={rc}")
+        return {
+            "pos": pos_io,
+            "vel": vel_io,
+            "diam": diam_io,
+            "cell": cell_io,
+            "state": state_io,
+            "total_hops": int(hops.value),
+            "mass_after": float(msum[0]),
+            "mass_film_added": float(msum[1]),
+            "mass_evap_added": float(msum[2]),
+            "mass_balance_err": float(msum[3]),
+        }

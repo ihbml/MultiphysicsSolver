@@ -258,3 +258,67 @@ fields = [
   ["cht_tol", "f64", 32],
   ["h_robin", "f64", 40],
 ]
+
+[solver_struct.SolverAcousticsConfigC]
+size = 112
+fields = [
+  ["model", "i32", 0],
+  ["precond_mode", "i32", 4],
+  ["max_iters", "i32", 8],
+  ["restart_m", "i32", 12],
+  ["omega_rad_s", "f64", 16],
+  ["rho0", "f64", 24],
+  ["c0", "f64", 32],
+  ["csl_beta", "f64", 40],
+  ["pml_thickness", "f64", 48],
+  ["pml_sigma_max", "f64", 56],
+  ["tol_rel", "f64", 64],
+  ["particle_radius", "f64", 72],
+  ["rho_particle", "f64", 80],
+  ["c_particle", "f64", 88],
+  ["p_ref", "f64", 96],
+  ["pad0", "f64", 104],
+]
+
+[solver_struct.SolverChemistryConfigC]
+size = 88
+fields = [
+  ["mechanism_id", "i32", 0],
+  ["integrator_mode", "i32", 4],
+  ["reactor_mode", "i32", 8],
+  ["tci_mode", "i32", 12],
+  ["enable_soret", "i32", 16],
+  ["enable_wall_catalysis", "i32", 20],
+  ["max_substeps", "i32", 24],
+  ["pad0", "i32", 28],
+  ["dt", "f64", 32],
+  ["rtol", "f64", 40],
+  ["atol", "f64", 48],
+  ["pressure_pa", "f64", 56],
+  ["mprk_alpha", "f64", 64],
+  ["wall_washcoat_thickness", "f64", 72],
+  ["wall_tortuosity", "f64", 80],
+]
+
+[solver_struct.SolverVofConfigC]
+size = 144
+fields = [
+  ["advection_mode", "i32", 0],
+  ["mules_iters", "i32", 4],
+  ["cavitation_model", "i32", 8],
+  ["enable_csf", "i32", 12],
+  ["rho_l", "f64", 16],
+  ["rho_g", "f64", 24],
+  ["mu_l", "f64", 32],
+  ["mu_g", "f64", 40],
+  ["sigma", "f64", 48],
+  ["p_vap", "f64", 56],
+  ["thinc_beta", "f64", 64],
+  ["c_evap", "f64", 72],
+  ["c_cond", "f64", 80],
+  ["bubble_n0", "f64", 88],
+  ["dt", "f64", 96],
+  ["gravity", "f64[3]", 104],
+  ["p_ref", "f64", 128],
+  ["alpha_nuc", "f64", 136],
+]

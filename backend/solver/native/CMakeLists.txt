@@ -44,6 +44,9 @@ set(SOLVER_SOURCES
     src/compressible_solver.cpp
     src/harmonic_balance.cpp
     src/radiation_cht_solver.cpp
+    src/acoustics_solver.cpp
+    src/chemistry_solver.cpp
+    src/multiphase_vof_solver.cpp
 )
 
 if(CFD_ENABLE_CUDA)

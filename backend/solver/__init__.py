@@ -1,5 +1,21 @@
 """Native C++20/OpenMP 4-Quadrant FVM Solver Package."""
 
+from backend.solver.acoustics import (
+    AcousticsConfig,
+    AcousticsModel,
+    AcousticsPrecond,
+    AcousticsSolver,
+    SolverAcousticsConfigC,
+)
+from backend.solver.chemistry import (
+    ChemistryConfig,
+    ChemistryIntegrator,
+    ChemistryMechanism,
+    ChemistryReactorMode,
+    ChemistrySolver,
+    ChemistryTciMode,
+    SolverChemistryConfigC,
+)
 from backend.solver.hardware_autotuner import (
     GpuDeviceProfile,
     HardwareProfile,
@@ -16,6 +32,18 @@ from backend.solver.insitu_postproc import (
     get_cuda_info,
     trace_streamlines,
     verify_cuda_parity,
+)
+from backend.solver.multiphase_vof import (
+    CavitationModel,
+    MultiphaseVofSolver,
+    SolverVofConfigC,
+    VofAdvectionMode,
+    VofConfig,
+)
+from backend.solver.multiphysics_pipeline import (
+    MultiphysicsCouplingPlan,
+    MultiphysicsOrchestrator,
+    MultiphysicsStepReport,
 )
 from backend.solver.native_driver import (
     NativeFVMSolver,
@@ -61,6 +89,17 @@ from backend.solver.solver_ex import (
 )
 
 __all__ = [
+    "AcousticsConfig",
+    "AcousticsModel",
+    "AcousticsPrecond",
+    "AcousticsSolver",
+    "CavitationModel",
+    "ChemistryConfig",
+    "ChemistryIntegrator",
+    "ChemistryMechanism",
+    "ChemistryReactorMode",
+    "ChemistrySolver",
+    "ChemistryTciMode",
     "ChtConfig",
     "ChtCouplingMode",
     "ContinuumConfig",
@@ -70,6 +109,10 @@ __all__ = [
     "HarmonicConfig",
     "HardwareProfile",
     "InSituFields",
+    "MultiphaseVofSolver",
+    "MultiphysicsCouplingPlan",
+    "MultiphysicsOrchestrator",
+    "MultiphysicsStepReport",
     "NativeFVMSolver",
     "NativeSolverConfig",
     "PatchBC",
@@ -77,6 +120,8 @@ __all__ = [
     "RadiationChtSolver",
     "RadiationConfig",
     "RadiationModel",
+    "SolverAcousticsConfigC",
+    "SolverChemistryConfigC",
     "SolverChtConfigC",
     "SolverConfigC",
     "SolverContinuumConfigC",
@@ -95,8 +140,11 @@ __all__ = [
     "SolverThermoConfigC",
     "SolverTurbulenceConfigC",
     "SolverTurbulenceModel",
+    "SolverVofConfigC",
     "ThermoConfig",
     "TurbulenceConfig",
+    "VofAdvectionMode",
+    "VofConfig",
     "apply_recommended_env",
     "classify_gpu_policy",
     "compute_insitu_fields",
