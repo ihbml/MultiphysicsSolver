@@ -46,6 +46,12 @@ static_assert(sizeof(SolverHarmonicConfigC) == 72, "SolverHarmonicConfigC size m
 static_assert(offsetof(SolverHarmonicConfigC, forcing_amp_p) == 64, "SolverHarmonicConfigC.forcing_amp_p offset mismatch");
 static_assert(sizeof(SolverForcesReportC) == 96, "SolverForcesReportC size mismatch");
 static_assert(offsetof(SolverForcesReportC, p_mean) == 88, "SolverForcesReportC.p_mean offset mismatch");
+static_assert(sizeof(SolverRadiationConfigC) == 112, "SolverRadiationConfigC size mismatch");
+static_assert(offsetof(SolverRadiationConfigC, absorption_coeff) == 32, "SolverRadiationConfigC.absorption_coeff offset mismatch");
+static_assert(offsetof(SolverRadiationConfigC, rad_tol) == 104, "SolverRadiationConfigC.rad_tol offset mismatch");
+static_assert(sizeof(SolverChtConfigC) == 48, "SolverChtConfigC size mismatch");
+static_assert(offsetof(SolverChtConfigC, r_contact) == 16, "SolverChtConfigC.r_contact offset mismatch");
+static_assert(offsetof(SolverChtConfigC, h_robin) == 40, "SolverChtConfigC.h_robin offset mismatch");
 
 namespace cfd_solver {
 
@@ -162,6 +168,23 @@ int32_t run_harmonic_balance_impl(
     SolverReportC* report_out
 );
 
+int32_t run_radiation_cht_impl(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* cell_volumes, const double* face_centres, const double* face_areas,
+    const double* cell_kappa_tensor, const double* cell_kappa, const int32_t* cell_region,
+    const double* cell_q_vol, const double* face_mass_flux, int32_t n_patches, const SolverPatchBcC* patches_in,
+    const double* patch_emissivity, const double* patch_specularity,
+    const SolverConfigC& cfg, const SolverExecConfigC* exec_cfg,
+    const SolverRadiationConfigC* rad_cfg, const SolverChtConfigC* cht_cfg,
+    double* t_io, double* g_io, double* q_rad_wall_out, SolverReportC* report_out
+);
+
+int32_t compute_s2s_viewfactors_impl(
+    int32_t n_surfaces, const int32_t* vert_offsets, const double* verts_xyz,
+    const double* inward_normals, const double* areas, const double* emissivities, const double* temperatures,
+    int32_t enable_sinkhorn, double* vf_out, double* radiosity_out, double* q_net_out
+);
+
 } // namespace cfd_solver
 
 namespace {
@@ -214,7 +237,16 @@ CFD_SOLVER_API const char* cfd_solver_abi_layout_json(void) {
         "\"n_harmonics\":0,\"max_hb_iters\":4,\"forcing_patch_id\":8,\"pad0\":12,"
         "\"omega_rad_s\":16,\"pseudo_cfl_hb\":24,\"tol_hb\":32,\"forcing_amp_u\":40,\"forcing_amp_p\":64}},"
         "\"SolverForcesReportC\":{\"size\":96,\"offsets\":{"
-        "\"fp\":0,\"fv\":24,\"ftotal\":48,\"q_wall\":72,\"area_total\":80,\"p_mean\":88}}"
+        "\"fp\":0,\"fv\":24,\"ftotal\":48,\"q_wall\":72,\"area_total\":80,\"p_mean\":88}},"
+        "\"SolverRadiationConfigC\":{\"size\":112,\"offsets\":{"
+        "\"model\":0,\"sn_order\":4,\"enable_wsggm\":8,\"enable_overhang_pixelation\":12,"
+        "\"enable_specular_sinkhorn\":16,\"max_rad_iters\":20,\"aa_depth\":24,\"exact_isotherm_bc\":28,"
+        "\"absorption_coeff\":32,\"scattering_coeff\":40,\"phase_anisotropy\":48,\"refractive_index\":56,"
+        "\"wall_emissivity\":64,\"wall_specularity\":72,\"wsggm_x_h2o\":80,\"wsggm_x_co2\":88,"
+        "\"wsggm_p_pa\":96,\"rad_tol\":104}},"
+        "\"SolverChtConfigC\":{\"size\":48,\"offsets\":{"
+        "\"coupling_mode\":0,\"max_cht_iters\":4,\"enable_radiation_coupling\":8,\"pad0\":12,"
+        "\"r_contact\":16,\"aitken_omega_init\":24,\"cht_tol\":32,\"h_robin\":40}}"
         "}}";
     return kLayoutJson;
 }
@@ -652,6 +684,47 @@ CFD_SOLVER_API int32_t cfd_solver_verify_gpu_precond_parity(
             n_cells, precond_mode, backend_mode, max_err_out, iters_out, gpu_ms_out
         );
     } catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_run_radiation_cht(
+    int64_t n_cells, int64_t n_faces, const int64_t* owner, const int64_t* neighbour,
+    const double* cell_centres, const double* cell_volumes, const double* face_centres, const double* face_areas,
+    const double* cell_kappa_tensor, const double* cell_kappa, const int32_t* cell_region,
+    const double* cell_q_vol, const double* face_mass_flux, int32_t n_patches, const SolverPatchBcC* patches,
+    const double* patch_emissivity, const double* patch_specularity,
+    const SolverConfigC* cfg, const SolverExecConfigC* exec_cfg,
+    const SolverRadiationConfigC* rad_cfg, const SolverChtConfigC* cht_cfg,
+    double* t_io, double* g_io, double* q_rad_wall_out, SolverReportC* report_out
+) {
+    try {
+        g_last_solver_error.clear();
+        if (!cfg || !report_out) return CFD_SOLVER_INVALID_ARGUMENT;
+        return cfd_solver::run_radiation_cht_impl(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes, face_centres, face_areas,
+            cell_kappa_tensor, cell_kappa, cell_region, cell_q_vol, face_mass_flux, n_patches, patches,
+            patch_emissivity, patch_specularity, *cfg, exec_cfg, rad_cfg, cht_cfg,
+            t_io, g_io, q_rad_wall_out, report_out
+        );
+    } catch (const std::domain_error& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVARIANT_VIOLATED; }
+      catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
+      catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_compute_s2s_viewfactors(
+    int32_t n_surfaces, const int32_t* vert_offsets, const double* verts_xyz,
+    const double* inward_normals, const double* areas, const double* emissivities, const double* temperatures,
+    int32_t enable_sinkhorn, double* vf_out, double* radiosity_out, double* q_net_out
+) {
+    try {
+        g_last_solver_error.clear();
+        return cfd_solver::compute_s2s_viewfactors_impl(
+            n_surfaces, vert_offsets, verts_xyz, inward_normals, areas,
+            emissivities, temperatures, enable_sinkhorn, vf_out, radiosity_out, q_net_out
+        );
+    } catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
+      catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
       catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
 }
 

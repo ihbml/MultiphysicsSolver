@@ -39,12 +39,23 @@ int32_t run_flow_impl(
     if (cfg.coupling_mode < SOLVER_MODE_SIMPLE || cfg.coupling_mode > SOLVER_MODE_PIMPLE) {
         throw std::invalid_argument("Invalid coupling_mode");
     }
+    if ((cfg.coupling_mode == SOLVER_MODE_PISO || cfg.coupling_mode == SOLVER_MODE_PIMPLE) &&
+        (!(cfg.dt > 0.0) || !std::isfinite(cfg.dt))) {
+        throw std::invalid_argument("PISO/PIMPLE requires strictly positive finite dt > 0");
+    }
+    if (cfg.enable_mrf != 0) {
+        throw std::invalid_argument("SIMPLE/PISO/PIMPLE does not support enable_mrf; use COUPLED_4X4, COUPLED_5X5, JFNK_COUPLED, or ExtendedFVMSolver");
+    }
+    if (cfg.beta_thermal != 0.0) {
+        throw std::invalid_argument("SIMPLE/PISO/PIMPLE does not support beta_thermal buoyancy; use COUPLED_5X5 or ExtendedFVMSolver");
+    }
     if (!(cfg.rho > 0.0) || !(cfg.mu > 0.0) || !std::isfinite(cfg.rho) || !std::isfinite(cfg.mu)) {
         throw std::invalid_argument("rho and mu must be positive finite");
     }
     if (cfg.enable_energy && (!(cfg.cp > 0.0) || !(cfg.kappa > 0.0) || !t_io)) {
         throw std::invalid_argument("energy enabled requires positive cp/kappa and non-null t_io");
     }
+    validate_finite_inputs(n_cells, u_io, p_io, t_io, cfg.enable_energy != 0);
 
     const PatchMap pm = build_patch_map(n_faces, neighbour, n_patches, patches_in);
     const FvmMeshLayout mesh = build_fvm_mesh_layout(
@@ -71,9 +82,8 @@ int32_t run_flow_impl(
         if (cfg.enable_energy && t_io) temp[static_cast<size_t>(i)] = t_io[i];
     }
 
-    bool need_anchor = false;
-    const int64_t anchor_cell = find_pressure_anchor_state(
-        n_cells, n_faces, mesh, pm, region, has_fluid_cells, need_anchor
+    const PressureAnchorState pa = find_pressure_anchor_components(
+        n_cells, n_faces, mesh, pm, region, has_fluid_cells
     );
 
     std::vector<Vec3> d_u(static_cast<size_t>(n_cells));
@@ -296,7 +306,7 @@ int32_t run_flow_impl(
                                 rhs_i -= sign * (m_orig * (u_ho - u_upw) - nonorth_flux);
                             } else if (other >= 0) {
                                 // Fluid-solid CHT interface acts as isotropic no-slip stationary wall for fluid
-                                diag_unrel += diff;
+                                diag_unrel += cfg.mu * fluid_solid_wall_alpha(mesh, f, i, sign);
                             } else {
                                 const int32_t pi = mesh.faces.patch_idx[sf];
                                 const int32_t bc_type = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
@@ -321,7 +331,8 @@ int32_t run_flow_impl(
                                     diag_unrel += d_im;
                                     rhs_i += d_ex;
                                 } else if (bc_type == BC_OUTLET_PRESSURE) {
-                                    diag_unrel += mf;
+                                    diag_unrel += std::max(mf, 0.0);
+                                    rhs_i -= std::min(mf, 0.0) * (*vel_prev_ptrs[comp])[si];
                                 }
                                 // BC_EMPTY -> zero contribution
                             }
@@ -445,7 +456,7 @@ int32_t run_flow_impl(
                 linear::CSR<double> pmat = sparsity.create_zero_matrix();
                 for (int64_t i = 0; i < n_cells; ++i) {
                     const size_t si = static_cast<size_t>(i);
-                    if (region[si] != 0 || (need_anchor && i == anchor_cell)) {
+                    if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
                         pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
                         continue;
                     }
@@ -465,7 +476,7 @@ int32_t run_flow_impl(
                             const double d_f = directional_mobility(d_bar_v, mesh.farea(f));
                             const double gf = cfg.rho * d_f * mesh.faces.alpha[sf];
                             diag += gf;
-                            if (!(need_anchor && other == anchor_cell)) {
+                            if (!(pa.any_anchor && pa.is_anchor[static_cast<size_t>(other)] != 0)) {
                                 pmat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] -= gf;
                             }
                         } else if (other < 0) {
@@ -484,7 +495,7 @@ int32_t run_flow_impl(
                 for (int nonorth = 0; nonorth < n_nonorth; ++nonorth) {
                     for (int64_t i = 0; i < n_cells; ++i) {
                         const size_t si = static_cast<size_t>(i);
-                        prhs[si] = (region[si] == 0 && !(need_anchor && i == anchor_cell)) ? -div_star[si] : 0.0;
+                        prhs[si] = (region[si] == 0 && !(pa.any_anchor && pa.is_anchor[si] != 0)) ? -div_star[si] : 0.0;
                     }
                     if (nonorth > 0 && use_nonorth) {
                         const auto gpc = ops::compute_gradients_wls(mesh, pc, p_bc_eval, region.data(), 0);
@@ -503,7 +514,7 @@ int32_t run_flow_impl(
                         }
                         const auto src_no = ops::gather_cell_divergence(mesh, exp_flux);
                         for (int64_t i = 0; i < n_cells; ++i) {
-                            if (region[static_cast<size_t>(i)] == 0 && !(need_anchor && i == anchor_cell)) {
+                            if (region[static_cast<size_t>(i)] == 0 && !(pa.any_anchor && pa.is_anchor[static_cast<size_t>(i)] != 0)) {
                                 prhs[static_cast<size_t>(i)] += src_no[static_cast<size_t>(i)];
                             }
                         }
@@ -546,8 +557,8 @@ int32_t run_flow_impl(
                     }
                 }
 
-                if (need_anchor) {
-                    linear::project_volume_weighted_zero_mean(pc, mesh.volume, region, 0);
+                if (pa.any_anchor) {
+                    project_component_zero_mean(pc, mesh.volume, pa);
                 }
                 for (int64_t i = 0; i < n_cells; ++i) {
                     const size_t si = static_cast<size_t>(i);
@@ -557,8 +568,8 @@ int32_t run_flow_impl(
                     uy[si] -= d_u[si].y * gradpc[si].y;
                     uz[si] -= d_u[si].z * gradpc[si].z;
                 }
-                if (need_anchor) {
-                    linear::project_volume_weighted_zero_mean(p, mesh.volume, region, 0);
+                if (pa.any_anchor) {
+                    project_component_zero_mean(p, mesh.volume, pa);
                 }
 
                 // Snapshot face velocity history for consistent Rhie-Chow
@@ -637,18 +648,20 @@ int32_t run_flow_impl(
                         if (pi >= 0 && (bc.bc_type == BC_EMPTY || bc.bc_type == BC_SYMMETRY)) continue;
                         const double diff = kappa_cell[si] * mesh.faces.alpha[sf];
                         if (pi >= 0 && bc.t_bc_type == TBC_FIXED_VALUE) {
-                            diag_unrel += diff;
-                            rhs_i += (diff - mf_cp) * bc.t_val;
+                            diag_unrel += diff + std::max(mf_cp, 0.0);
+                            rhs_i += (diff + std::max(-mf_cp, 0.0)) * bc.t_val;
                         } else if (pi >= 0 && bc.t_bc_type == TBC_FIXED_FLUX) {
                             rhs_i += bc.q_val * mesh.faces.area_mag[sf];
-                            diag_unrel += mf_cp;
+                            diag_unrel += std::max(mf_cp, 0.0);
+                            rhs_i -= std::min(mf_cp, 0.0) * t_prev[si];
                         } else if (pi >= 0 && bc.t_bc_type == TBC_ROBIN_CHT) {
                             const double h_eff = 1.0 / (1.0 / std::max(bc.q_val, 1e-12) + 1.0 / std::max(diff / mesh.faces.area_mag[sf], 1e-12));
                             const double g_rob = h_eff * mesh.faces.area_mag[sf];
                             diag_unrel += g_rob;
                             rhs_i += g_rob * bc.t_val;
                         } else {
-                            diag_unrel += mf_cp;
+                            diag_unrel += std::max(mf_cp, 0.0);
+                            rhs_i -= std::min(mf_cp, 0.0) * t_prev[si];
                         }
                     }
                 }
@@ -668,58 +681,39 @@ int32_t run_flow_impl(
         if (use_aa) {
             const auto x_in = pack_aa_state(ux_prev, uy_prev, uz_prev, p_prev, fm_prev, t_prev);
             const auto g_out = pack_aa_state(ux, uy, uz, p, face_mass, temp);
-            const auto x_acc = aa.step(x_in, g_out);
+            const auto inv_sc = build_aa_block_inv_scale(mesh, ux, uy, uz, p, face_mass, temp, cfg.rho, cfg.enable_energy != 0);
+            const auto x_acc = aa.step_scaled(x_in, g_out, inv_sc.data());
             const size_t n4 = static_cast<size_t>(n_cells);
             const size_t nf_sz = static_cast<size_t>(n_faces);
             for (size_t i = 0; i < n4; ++i) {
-                ux[i] = x_acc[i];
-                uy[i] = x_acc[n4 + i];
-                uz[i] = x_acc[2 * n4 + i];
-                p[i] = x_acc[3 * n4 + i];
+                ux[i] = x_acc[i]; uy[i] = x_acc[n4 + i]; uz[i] = x_acc[2 * n4 + i]; p[i] = x_acc[3 * n4 + i];
             }
             for (size_t f = 0; f < nf_sz; ++f) face_mass[f] = x_acc[4 * n4 + f];
             if (cfg.enable_energy) {
                 for (size_t i = 0; i < n4; ++i) temp[i] = x_acc[4 * n4 + nf_sz + i];
             }
-            if (need_anchor) linear::project_volume_weighted_zero_mean(p, mesh.volume, region, 0);
+            if (pa.any_anchor) project_component_zero_mean(p, mesh.volume, pa);
+            rebuild_face_velocity_history(mesh, region, ux, uy, uz, face_mass, cfg.rho, u_face_prev, u_bar_prev);
         }
 
-        // Assess outer residuals & continuity error
-        double max_div = 0.0, sum_div = 0.0;
-        if (has_fluid_cells) {
-            const auto final_div = ops::gather_cell_divergence(mesh, face_mass);
-            for (int64_t i = 0; i < n_cells; ++i) {
-                if (region[static_cast<size_t>(i)] == 0) {
-                    max_div = std::max(max_div, std::abs(final_div[static_cast<size_t>(i)]));
-                    sum_div += final_div[static_cast<size_t>(i)];
-                }
-            }
+        const OuterResidualStats stats = compute_outer_residuals(
+            mesh, region, has_fluid_cells, cfg.rho, tol_rel,
+            ux, uy, uz, p, temp, ux_prev, uy_prev, uz_prev, p_prev, t_prev, face_mass, cfg.enable_energy != 0
+        );
+        if (!stats.all_finite) {
+            throw std::domain_error("Non-finite field encountered during SIMPLE/PISO iteration");
         }
-        max_cont_err = max_div;
-        mass_imb = sum_div;
-
-        double du2 = 0.0, u2 = 0.0, dp2 = 0.0, p2 = 0.0, dt2 = 0.0, t2 = 0.0;
-        for (int64_t i = 0; i < n_cells; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            const double dux = ux[si] - ux_prev[si];
-            const double duy = uy[si] - uy_prev[si];
-            const double duz = uz[si] - uz_prev[si];
-            du2 += dux * dux + duy * duy + duz * duz;
-            u2 += ux[si] * ux[si] + uy[si] * uy[si] + uz[si] * uz[si];
-            const double dpv = p[si] - p_prev[si];
-            dp2 += dpv * dpv;
-            p2 += p[si] * p[si];
-            const double dtv = temp[si] - t_prev[si];
-            dt2 += dtv * dtv;
-            t2 += temp[si] * temp[si];
-        }
-        res_u = std::sqrt(du2) / std::max(std::sqrt(u2), 1e-30);
-        res_p = std::sqrt(dp2) / std::max(std::sqrt(p2), 1e-30);
-        res_t = cfg.enable_energy ? (std::sqrt(dt2) / std::max(std::sqrt(t2), 1e-30)) : 0.0;
+        res_u = stats.res_u;
+        res_p = stats.res_p;
+        res_t = stats.res_t;
+        max_cont_err = stats.max_cont_err;
+        mass_imb = stats.mass_imb;
         outer_done = outer + 1;
 
-        const bool flow_ok = !has_fluid_cells || (res_u <= tol_rel && res_p <= tol_rel && max_cont_err <= std::max(tol_rel * cfg.rho, 1e-7));
-        const bool temp_ok = !cfg.enable_energy || (res_t <= tol_rel);
+        const bool flow_ok = !has_fluid_cells ||
+            (std::isfinite(res_u) && std::isfinite(res_p) && std::isfinite(max_cont_err) &&
+             res_u <= tol_rel && res_p <= tol_rel && max_cont_err <= stats.cont_tol);
+        const bool temp_ok = !cfg.enable_energy || (std::isfinite(res_t) && res_t <= tol_rel);
         if ((is_simple && flow_ok && temp_ok && outer >= 2) || (!is_simple && flow_ok && temp_ok)) {
             converged = true;
             if (is_simple) break;

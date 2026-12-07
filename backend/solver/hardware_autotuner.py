@@ -26,6 +26,7 @@ class GpuDeviceProfile:
     fp64_throttled: bool = False
     has_native_fp64_atomic: bool = True
     max_cells_vram: int = 0
+    max_cells_by_mode: Dict[str, int] = field(default_factory=dict)
     recommended_backend: str = "cpu_openmp"
 
 
@@ -58,6 +59,43 @@ class HardwareProfile:
         return cls(**payload, gpus=gpus)
 
 
+def estimate_max_cells_vram(
+    vram_mib: int,
+    *,
+    coupling_mode: str = "simple",
+    krylov_m: int = 32,
+    fp32_matrix: bool = False,
+    fp32_krylov: bool = False,
+    utilization: float = 0.80,
+) -> int:
+    """Estimate max cell count for a given VRAM size & solver mode using BSR + Krylov workspace formula.
+
+    Formula: bytes_per_cell = 7 * B^2 * s_A + B * s_V * (2*m + 4) for assembled coupled FGMRES,
+    or matrix-free B * s_V * (2*m + 4) for JFNK, or 650 B/cell for segregated SIMPLE/PISO.
+    """
+    usable_bytes = max(0.0, float(int(vram_mib)) * 1024.0 * 1024.0 * float(utilization))
+    mode = str(coupling_mode).strip().lower()
+    m = max(4, int(krylov_m))
+    s_a = 4 if fp32_matrix else 8
+    s_v = 4 if fp32_krylov else 8
+
+    if mode in ("simple", "piso", "pimple", "segregated"):
+        bytes_per_cell = 650.0
+    elif mode in ("jfnk", "jfnk_coupled"):
+        b = 4
+        bytes_per_cell = float(b * s_v * (2 * m + 4) + 128)
+    elif mode in ("coupled_5x5", "5x5"):
+        b = 5
+        bytes_per_cell = float(7 * b * b * s_a + b * s_v * (2 * m + 4))
+    else:
+        # Default coupled_4x4 (FGMRES or GMRES-IR when fp32_krylov=True without Z basis)
+        b = 4
+        k_vecs = (m + 4) if fp32_krylov else (2 * m + 4)
+        bytes_per_cell = float(7 * b * b * s_a + b * s_v * k_vecs)
+
+    return int(usable_bytes // max(bytes_per_cell, 1.0))
+
+
 def classify_gpu_policy(
     compute_cap: str,
     vram_mib: int,
@@ -78,10 +116,16 @@ def classify_gpu_policy(
         or (major == 7 and minor == 5)
         or (major >= 8 and minor >= 6)
     )
-    # Hardware atomicAdd(double*) exists starting at GP100 (sm_60) and Volta+ (sm_70+); absent on sm_61.
-    has_native_fp64_atomic = (major > 6) or (major == 6 and minor == 0)
-    # Conservative 650 bytes/cell budget at 80% VRAM utilization for 4-quadrant FVM + Krylov workspace.
-    max_cells_vram = int((max(0, int(vram_mib)) * 1024 * 1024 * 0.80) // 650)
+    # Hardware atomicAdd(double*) exists starting at Compute Capability 6.0 (including Pascal sm_61 at 1/32 FP64 rate).
+    has_native_fp64_atomic = major >= 6
+    max_cells_by_mode = {
+        "simple": estimate_max_cells_vram(vram_mib, coupling_mode="simple"),
+        "coupled_4x4_fgmres": estimate_max_cells_vram(vram_mib, coupling_mode="coupled_4x4", krylov_m=30, fp32_matrix=False, fp32_krylov=False),
+        "coupled_4x4_gmres_ir": estimate_max_cells_vram(vram_mib, coupling_mode="coupled_4x4", krylov_m=30, fp32_matrix=True, fp32_krylov=True),
+        "coupled_5x5_fgmres": estimate_max_cells_vram(vram_mib, coupling_mode="coupled_5x5", krylov_m=30, fp32_matrix=False, fp32_krylov=False),
+        "jfnk": estimate_max_cells_vram(vram_mib, coupling_mode="jfnk", krylov_m=30, fp32_krylov=True),
+    }
+    max_cells_vram = max_cells_by_mode["simple"]
 
     if not cuda_compiled:
         rec = "cpu_openmp"
@@ -99,6 +143,7 @@ def classify_gpu_policy(
         fp64_throttled=fp64_throttled,
         has_native_fp64_atomic=has_native_fp64_atomic,
         max_cells_vram=max_cells_vram,
+        max_cells_by_mode=max_cells_by_mode,
         recommended_backend=rec,
     )
 

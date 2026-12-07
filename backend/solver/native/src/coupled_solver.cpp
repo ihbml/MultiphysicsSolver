@@ -47,6 +47,7 @@ int32_t run_coupled_impl_b(
             throw std::invalid_argument("COUPLED_5X5 requires positive cp/kappa and non-null t_io");
         }
     }
+    validate_finite_inputs(n_cells, u_io, p_io, t_io, B == 5);
 
     const PatchMap pm = build_patch_map(n_faces, neighbour, n_patches, patches_in);
     const FvmMeshLayout mesh = build_fvm_mesh_layout(
@@ -60,9 +61,11 @@ int32_t run_coupled_impl_b(
     bool has_fluid_cells = false;
     validate_region_and_kappa(n_cells, cell_region, cell_kappa, cfg.kappa, region, kappa_cell, has_fluid_cells);
 
-    bool need_anchor = false;
-    const int64_t anchor_cell = find_pressure_anchor_state(
-        n_cells, n_faces, mesh, pm, region, has_fluid_cells, need_anchor
+    const PressureAnchorState pa = find_pressure_anchor_components(
+        n_cells, n_faces, mesh, pm, region, has_fluid_cells,
+        cfg.enable_mrf != 0,
+        Vec3{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]},
+        Vec3{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]}
     );
 
     std::vector<double> ux(static_cast<size_t>(n_cells), 0.0);
@@ -81,7 +84,7 @@ int32_t run_coupled_impl_b(
             if (t_io) temp[si] = t_io[i];
         }
     }
-    if (need_anchor) linear::project_volume_weighted_zero_mean(p, mesh.volume, region, 0);
+    if (pa.any_anchor) project_component_zero_mean(p, mesh.volume, pa);
 
     // Initial momentum diagonal mobility estimate for consistent Rhie-Chow startup
     std::vector<double> d_mob(static_cast<size_t>(n_cells), 0.0);
@@ -116,6 +119,8 @@ int32_t run_coupled_impl_b(
     double res_u = 0.0, res_p = 0.0, res_t = 0.0, max_cont_err = 0.0, mass_imb = 0.0;
     double res0_norm = -1.0, res_prev = 0.0;
     bool rolled_back_once = false;
+    std::vector<double> ux_good = ux, uy_good = uy, uz_good = uz, p_good = p, t_good = temp, fm_good = face_mass;
+    const double cfl_max = 1e6;
 
     for (int outer = 0; outer < max_iters; ++outer) {
         const std::vector<double> ux_prev = ux, uy_prev = uy, uz_prev = uz, p_prev = p, t_prev = temp;
@@ -123,20 +128,35 @@ int32_t run_coupled_impl_b(
         CoupledAssemblyResult<B> sys;
         assemble_coupled_defect_system<B>(
             mesh, sparsity, pm, region, kappa_cell, cfg,
-            ux, uy, uz, p, temp, face_mass, d_mob, cfl_pseudo, anchor_cell, need_anchor, sys
+            ux, uy, uz, p, temp, face_mass, d_mob, cfl_pseudo, pa, sys
         );
         d_mob = sys.d_mob;
         if (res0_norm < 0.0) {
+            if (!std::isfinite(sys.steady_res_norm)) {
+                throw std::domain_error("Non-finite initial steady residual in COUPLED solver");
+            }
             res0_norm = std::max(sys.steady_res_norm, 1e-30);
             res_prev = res0_norm;
-        } else if (!rolled_back_once && outer >= 2 && sys.steady_res_norm > 6.0 * res_prev) {
-            // Residual growth guard: damp pseudo-CFL and re-assemble from previous safe state
+        } else if (!rolled_back_once && outer >= 1 && (!std::isfinite(sys.steady_res_norm) || sys.steady_res_norm > 2.5 * res_prev)) {
+            // Real state rollback: restore last accepted state, damp pseudo-CFL, and re-assemble
+            ux = ux_good;
+            uy = uy_good;
+            uz = uz_good;
+            p = p_good;
+            temp = t_good;
+            face_mass = fm_good;
             cfl_pseudo = std::max(0.5, cfl_pseudo * 0.25);
             rolled_back_once = true;
             --outer;
             continue;
         }
         rolled_back_once = false;
+        ux_good = ux;
+        uy_good = uy;
+        uz_good = uz;
+        p_good = p;
+        t_good = temp;
+        fm_good = face_mass;
 
         // Choose block preconditioner
         std::vector<double> dx(static_cast<size_t>(n_cells) * B, 0.0);
@@ -149,7 +169,7 @@ int32_t run_coupled_impl_b(
                 const int k_rec = std::clamp(cfg.gcro_dr_k > 0 ? cfg.gcro_dr_k : 8, 1, 16);
                 const auto rep = linear::solve_gcro_dr(
                     static_cast<int>(n_cells) * B, sys.rhs_defect, dx, matvec, pre_fn,
-                    gcro_state, k_rec, lin_tol, 120, 24
+                    gcro_state, k_rec, lin_tol, 150, 30
                 );
                 total_linear_iters += rep.iterations;
             } else {
@@ -167,7 +187,7 @@ int32_t run_coupled_impl_b(
         } else if (cfg.preconditioner_mode == PRECOND_PCD_SCHUR || cfg.linear_solver == LINEAR_BLOCK_PCD_FGMRES) {
             const linear::BlockTriangularPCD<B> pcd(
                 sys.bsr, mesh, sparsity, region, face_mass, sys.dtau_cell, pm,
-                cfg.rho, cfg.mu, anchor_cell, need_anchor
+                cfg.rho, cfg.mu, pa
             );
             run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { pcd.apply(r, z); });
         } else {
@@ -220,54 +240,36 @@ int32_t run_coupled_impl_b(
             cfl_pseudo = std::max(5.0, cfl_pseudo * 0.5);
         }
 
-        if (need_anchor) linear::project_volume_weighted_zero_mean(p, mesh.volume, region, 0);
+        if (pa.any_anchor) project_component_zero_mean(p, mesh.volume, pa);
         update_coupled_face_mass(mesh, pm, region, cfg, ux, uy, uz, p, d_mob, face_mass);
 
         // SER pseudo-CFL evolution
-        if (sys.steady_res_norm < 0.9 * res_prev) {
+        if (std::isfinite(sys.steady_res_norm) && sys.steady_res_norm < 0.9 * res_prev) {
             const double ratio = res_prev / std::max(sys.steady_res_norm, 1e-30);
-            cfl_pseudo = std::clamp(cfl_pseudo * std::min(ratio, 4.0), 5.0, 1e6);
-        } else if (sys.steady_res_norm > 1.25 * res_prev) {
-            cfl_pseudo = std::max(5.0, cfl_pseudo * 0.5);
+            cfl_pseudo = std::clamp(cfl_pseudo * std::min(ratio, 4.0), 1.0, cfl_max);
+        } else if (!std::isfinite(sys.steady_res_norm) || sys.steady_res_norm > 1.25 * res_prev) {
+            cfl_pseudo = std::max(1.0, cfl_pseudo * 0.5);
         }
         res_prev = sys.steady_res_norm;
 
-        // Continuity & relative step residuals
-        double max_div = 0.0, sum_div = 0.0;
-        if (has_fluid_cells) {
-            const auto div = ops::gather_cell_divergence(mesh, face_mass);
-            for (int64_t i = 0; i < n_cells; ++i) {
-                const size_t si = static_cast<size_t>(i);
-                if (region[si] == 0) {
-                    max_div = std::max(max_div, std::abs(div[si]));
-                    sum_div += div[si];
-                }
-            }
+        const OuterResidualStats stats = compute_outer_residuals(
+            mesh, region, has_fluid_cells, cfg.rho, tol_rel,
+            ux, uy, uz, p, temp, ux_prev, uy_prev, uz_prev, p_prev, t_prev, face_mass, B == 5
+        );
+        if (!stats.all_finite) {
+            throw std::domain_error("Non-finite field encountered in COUPLED solver");
         }
-        max_cont_err = max_div;
-        mass_imb = sum_div;
-
-        double du2 = 0.0, u2 = 0.0, dp2 = 0.0, p2 = 0.0, dt2 = 0.0, t2 = 0.0;
-        for (int64_t i = 0; i < n_cells; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            const double dux = ux[si] - ux_prev[si], duy = uy[si] - uy_prev[si], duz = uz[si] - uz_prev[si];
-            du2 += dux * dux + duy * duy + duz * duz;
-            u2 += ux[si] * ux[si] + uy[si] * uy[si] + uz[si] * uz[si];
-            const double dpv = p[si] - p_prev[si];
-            dp2 += dpv * dpv;
-            p2 += p[si] * p[si];
-            const double dtv = temp[si] - t_prev[si];
-            dt2 += dtv * dtv;
-            t2 += temp[si] * temp[si];
-        }
-        res_u = std::sqrt(du2) / std::max(std::sqrt(u2), 1e-30);
-        res_p = std::sqrt(dp2) / std::max(std::sqrt(p2), 1e-30);
-        res_t = (B == 5) ? (std::sqrt(dt2) / std::max(std::sqrt(t2), 1e-30)) : 0.0;
+        res_u = stats.res_u;
+        res_p = stats.res_p;
+        res_t = stats.res_t;
+        max_cont_err = stats.max_cont_err;
+        mass_imb = stats.mass_imb;
         outer_done = outer + 1;
 
         const bool flow_ok = !has_fluid_cells ||
-            (res_u <= tol_rel && res_p <= tol_rel && max_cont_err <= std::max(tol_rel * cfg.rho, 1e-7));
-        const bool temp_ok = (B != 5) || (res_t <= tol_rel);
+            (std::isfinite(res_u) && std::isfinite(res_p) && std::isfinite(max_cont_err) &&
+             res_u <= tol_rel && res_p <= tol_rel && max_cont_err <= stats.cont_tol);
+        const bool temp_ok = (B != 5) || (std::isfinite(res_t) && res_t <= tol_rel);
         if (flow_ok && temp_ok && outer >= 1) {
             converged = true;
             break;

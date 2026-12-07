@@ -70,6 +70,7 @@ class AndersonAccelerator {
     int m_max_ = 0;
     double beta_ = 1.0;
     bool has_prev_ = false;
+    double f_last_norm_ = 0.0;
     std::vector<double> x_last_;
     std::vector<double> f_last_;
     std::vector<std::vector<double>> dx_hist_;
@@ -83,6 +84,7 @@ public:
 
     void reset() {
         has_prev_ = false;
+        f_last_norm_ = 0.0;
         x_last_.clear();
         f_last_.clear();
         dx_hist_.clear();
@@ -115,10 +117,26 @@ public:
         for (size_t i = 0; i < n; ++i) {
             f_k[i] = g_k[i] - x_k[i];
         }
+        const double fk2 = dot_w(f_k, f_k);
+        if (!std::isfinite(fk2)) {
+            reset();
+            return g_k;
+        }
+        const double f_norm = std::sqrt(std::max(fk2, 0.0));
         if (!has_prev_) {
             x_last_ = x_k;
             f_last_ = f_k;
+            f_last_norm_ = f_norm;
             has_prev_ = true;
+            return g_k;
+        }
+
+        if (f_last_norm_ > 1e-30 && f_norm > 10.0 * f_last_norm_) {
+            dx_hist_.clear();
+            df_hist_.clear();
+            x_last_ = x_k;
+            f_last_ = f_k;
+            f_last_norm_ = f_norm;
             return g_k;
         }
 
@@ -127,11 +145,12 @@ public:
             dx[i] = x_k[i] - x_last_[i];
             df[i] = f_k[i] - f_last_[i];
         }
-        const double df_norm = std::sqrt(std::max(dot_w(df, df), 0.0));
+        const double df2 = dot_w(df, df);
         x_last_ = x_k;
         f_last_ = f_k;
+        f_last_norm_ = f_norm;
 
-        if (!(df_norm > 1e-30) || !std::isfinite(df_norm)) {
+        if (!std::isfinite(df2) || !(df2 > 1e-60)) {
             return g_k;
         }
         if (static_cast<int>(dx_hist_.size()) >= m_max_) {
@@ -161,7 +180,7 @@ public:
             }
             gnorm2 += v * v;
         }
-        if (gnorm2 > 400.0 * 400.0) {
+        if (gnorm2 > 100.0 * 100.0) {
             dx_hist_.clear();
             df_hist_.clear();
             return g_k;
@@ -177,6 +196,12 @@ public:
             const auto& dfa = df_hist_[static_cast<size_t>(a)];
             for (size_t i = 0; i < n; ++i) {
                 x_next[i] -= ga * ((1.0 - beta_) * dxa[i] + beta_ * (dxa[i] + dfa[i]));
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(x_next[i])) {
+                reset();
+                return g_k;
             }
         }
         ++accepted_steps;
@@ -214,8 +239,9 @@ inline KrylovReport solve_fgmres_generic(
     double rnorm = tree_norm(r);
     rep.initial_res = rnorm;
     rep.final_res = rnorm;
+    if (!std::isfinite(rnorm) || !std::isfinite(b_norm)) return rep;
     const double target = std::max(tol * b_norm, 1e-14);
-    if (rnorm <= target) {
+    if (std::isfinite(rnorm) && rnorm <= target) {
         rep.converged = true;
         return rep;
     }
@@ -312,6 +338,7 @@ inline KrylovReport solve_fgmres_generic(
         const double new_rnorm = tree_norm(r);
         rep.iterations = total_its;
         rep.final_res = new_rnorm;
+        if (!std::isfinite(new_rnorm)) break;
         if (new_rnorm <= target) {
             rep.converged = true;
             break;
@@ -425,19 +452,25 @@ inline KrylovReport solve_gcro_dr(
     double rnorm = tree_norm(r);
     rep.initial_res = rnorm;
     rep.final_res = rnorm;
+    if (!std::isfinite(rnorm) || !std::isfinite(b_norm)) return rep;
     const double target = std::max(tol * b_norm, 1e-14);
-    if (rnorm <= target) {
+    if (std::isfinite(rnorm) && rnorm <= target) {
         rep.converged = true;
         return rep;
     }
 
+    int total_its = 0;
     // Re-align recycled U, C with potentially updated nonlinear operator A: C_j = A * U_j, orthonormalized.
     if (!state.U.empty() && static_cast<int>(state.U[0].size()) == dof_n) {
         std::vector<std::vector<double>> new_U, new_C;
         std::vector<double> ctmp;
         for (size_t idx = 0; idx < state.U.size(); ++idx) {
             std::vector<double> u_cand = state.U[idx];
+            const double un = tree_norm(u_cand);
+            if (!std::isfinite(un) || un <= 1e-30) continue;
+            for (int i = 0; i < dof_n; ++i) u_cand[static_cast<size_t>(i)] /= un;
             matvec(u_cand, ctmp);
+            ++total_its;
             for (size_t q = 0; q < new_C.size(); ++q) {
                 const double hq = tree_dot(ctmp, new_C[q]);
                 for (int i = 0; i < dof_n; ++i) {
@@ -446,7 +479,7 @@ inline KrylovReport solve_gcro_dr(
                 }
             }
             const double cn = tree_norm(ctmp);
-            if (cn > 1e-12) {
+            if (std::isfinite(cn) && cn > 1e-12) {
                 for (int i = 0; i < dof_n; ++i) {
                     ctmp[static_cast<size_t>(i)] /= cn;
                     u_cand[static_cast<size_t>(i)] /= cn;
@@ -461,7 +494,6 @@ inline KrylovReport solve_gcro_dr(
         state.clear();
     }
 
-    int total_its = 0;
     while (total_its < max_iters) {
         const int k_cur = static_cast<int>(state.C.size());
         // Project residual onto C_k^\perp: x <- x + U_k (C_k^T r), r <- r - C_k (C_k^T r)
@@ -648,6 +680,7 @@ inline KrylovReport solve_gcro_dr(
         const double new_rnorm = tree_norm(r);
         rep.iterations = total_its;
         rep.final_res = new_rnorm;
+        if (!std::isfinite(new_rnorm)) break;
         if (new_rnorm <= target) {
             rep.converged = true;
             break;

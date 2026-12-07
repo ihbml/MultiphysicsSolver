@@ -389,6 +389,50 @@ typedef struct SolverForcesReportC {
     double p_mean;
 } SolverForcesReportC;
 
+enum CfdRadiationModel : int32_t {
+    RAD_NONE = 0,
+    RAD_P1 = 1,
+    RAD_FVDOM = 2,
+    RAD_S2S = 3,
+};
+
+enum CfdChtCouplingMode : int32_t {
+    CHT_MONOLITHIC_TENSOR = 0,
+    CHT_AITKEN_ROBIN_ROBIN = 1,
+};
+
+typedef struct SolverRadiationConfigC {
+    int32_t model;
+    int32_t sn_order;
+    int32_t enable_wsggm;
+    int32_t enable_overhang_pixelation;
+    int32_t enable_specular_sinkhorn;
+    int32_t max_rad_iters;
+    int32_t aa_depth;
+    int32_t exact_isotherm_bc;
+    double absorption_coeff;
+    double scattering_coeff;
+    double phase_anisotropy;
+    double refractive_index;
+    double wall_emissivity;
+    double wall_specularity;
+    double wsggm_x_h2o;
+    double wsggm_x_co2;
+    double wsggm_p_pa;
+    double rad_tol;
+} SolverRadiationConfigC;
+
+typedef struct SolverChtConfigC {
+    int32_t coupling_mode;
+    int32_t max_cht_iters;
+    int32_t enable_radiation_coupling;
+    int32_t pad0;
+    double r_contact;
+    double aitken_omega_init;
+    double cht_tol;
+    double h_robin;
+} SolverChtConfigC;
+
 CFD_SOLVER_API int32_t cfd_solver_run_flow_ex(
     int64_t n_cells,
     int64_t n_faces,
@@ -514,6 +558,48 @@ CFD_SOLVER_API int32_t cfd_solver_cuda_verify_parity(
     double* max_err_out,
     double* cpu_ms_out,
     double* gpu_ms_out
+);
+
+CFD_SOLVER_API int32_t cfd_solver_run_radiation_cht(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const double* cell_kappa_tensor,
+    const double* cell_kappa,
+    const int32_t* cell_region,
+    const double* cell_q_vol,
+    const double* face_mass_flux,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* patch_emissivity,
+    const double* patch_specularity,
+    const SolverConfigC* cfg,
+    const SolverExecConfigC* exec_cfg,
+    const SolverRadiationConfigC* rad_cfg,
+    const SolverChtConfigC* cht_cfg,
+    double* t_io,
+    double* g_io,
+    double* q_rad_wall_out,
+    SolverReportC* report_out
+);
+
+CFD_SOLVER_API int32_t cfd_solver_compute_s2s_viewfactors(
+    int32_t n_surfaces,
+    const int32_t* vert_offsets,
+    const double* verts_xyz,
+    const double* inward_normals,
+    const double* areas,
+    const double* emissivities,
+    const double* temperatures,
+    int32_t enable_sinkhorn,
+    double* vf_out,
+    double* radiosity_out,
+    double* q_net_out
 );
 
 #ifdef __cplusplus

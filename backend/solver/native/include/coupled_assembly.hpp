@@ -41,8 +41,7 @@ inline void assemble_coupled_defect_system(
     const std::vector<double>& face_mass,
     const std::vector<double>& d_mob_prev,
     double cfl_pseudo,
-    int64_t anchor_cell,
-    bool need_anchor,
+    const PressureAnchorState& pa,
     CoupledAssemblyResult<B>& out
 ) {
     const int64_t n_cells = mesh.n_cells;
@@ -193,7 +192,6 @@ inline void assemble_coupled_defect_system(
                             mf -= cfg.rho * dot(u_frame, s_out);
                         }
                         const double m_pos = std::max(mf, 0.0);
-                        const double m_neg = std::min(mf, 0.0);
                         const double diff = cfg.mu * alpha_f;
                         sum_pos_diag += m_pos + diff;
                         sum_abs_m += std::abs(mf);
@@ -243,12 +241,9 @@ inline void assemble_coupled_defect_system(
                             }
                             b_loc[c] -= mf * (u_ho - u_upw) - nonorth_f;
                         }
-                        if (use_nonorth && mesh.is_corrected(f)) {
-                            b_loc[3] -= rc_cond * dot(gp_bar, kcorr_out) / std::max(alpha_f, 1e-30);
-                        }
                     } else if (is_fluid && !other_fluid) {
                         // Fluid-Solid CHT interface acts as isotropic stationary wall for momentum
-                        const double diff = cfg.mu * alpha_f;
+                        const double diff = cfg.mu * fluid_solid_wall_alpha(mesh, f, i, sign);
                         sum_pos_diag += diff;
                         for (int c = 0; c < 3; ++c) {
                             dblk.m[c][c] += diff;
@@ -418,8 +413,12 @@ inline void assemble_coupled_defect_system(
     for (size_t i = 0; i < x_vec.size(); ++i) {
         out.rhs_defect[i] = rhs_steady[i] - ax_steady[i];
     }
-    if (need_anchor && anchor_cell >= 0) {
-        out.rhs_defect[static_cast<size_t>(anchor_cell) * B + 3] = 0.0;
+    if (pa.any_anchor) {
+        for (int64_t i = 0; i < n_cells; ++i) {
+            if (pa.is_anchor[static_cast<size_t>(i)] != 0) {
+                out.rhs_defect[static_cast<size_t>(i) * B + 3] = 0.0;
+            }
+        }
     }
     out.steady_res_norm = tree_norm(out.rhs_defect);
 
@@ -440,16 +439,55 @@ inline void assemble_coupled_defect_system(
                 dblk.m[4][4] += cfg.rho * cfg.cp * vol_i / std::max(out.dtau_cell[si], 1e-30);
             }
         }
-    }
-    if (need_anchor && anchor_cell >= 0) {
-        const size_t sa = static_cast<size_t>(anchor_cell);
-        const int r0 = out.bsr.row[sa], r1 = out.bsr.row[sa + 1];
-        for (int k = r0; k < r1; ++k) {
-            for (int col_b = 0; col_b < B; ++col_b) {
-                out.bsr.val[static_cast<size_t>(k)].m[3][col_b] = 0.0;
+        if constexpr (B == 5) {
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                const int64_t other = (pn == i) ? nb : pn;
+                if (other < 0) continue;
+                const size_t so = static_cast<size_t>(other);
+                if (region[so] != 0) continue;
+                const double sign = static_cast<double>(mesh.cell_faces.signs[sk]);
+                const double mf = sign * face_mass[sf];
+                const double dRT_dm = (mf < 0.0)
+                    ? (cfg.cp * (temp[so] - temp[si]))
+                    : ((mf == 0.0) ? (0.5 * cfg.cp * (temp[so] - temp[si])) : 0.0);
+                if (dRT_dm != 0.0) {
+                    const Vec3 s_out = mesh.farea(f) * sign;
+                    const double s_arr[3]{s_out.x, s_out.y, s_out.z};
+                    const double beta_pn = mesh.faces.beta[sf];
+                    const double w_other = (pn == i) ? beta_pn : (1.0 - beta_pn);
+                    const double w_self = 1.0 - w_other;
+                    const double d_f = (1.0 - beta_pn) * d_mob_prev[static_cast<size_t>(pn)]
+                                     + beta_pn * d_mob_prev[static_cast<size_t>(nb)];
+                    const double rc_cond = cfg.rho * d_f * mesh.faces.alpha[sf];
+                    auto& nblk = out.bsr.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])];
+                    for (int c = 0; c < 3; ++c) {
+                        dblk.m[4][c] += dRT_dm * cfg.rho * w_self * s_arr[c];
+                        nblk.m[4][c] += dRT_dm * cfg.rho * w_other * s_arr[c];
+                    }
+                    dblk.m[4][3] += dRT_dm * rc_cond;
+                    nblk.m[4][3] -= dRT_dm * rc_cond;
+                }
             }
         }
-        out.bsr.val[static_cast<size_t>(out.bsr.diag_pos[sa])].m[3][3] = 1.0;
+    }
+    if (pa.any_anchor) {
+        for (int64_t i = 0; i < n_cells; ++i) {
+            const size_t sa = static_cast<size_t>(i);
+            if (pa.is_anchor[sa] == 0) continue;
+            const int r0 = out.bsr.row[sa], r1 = out.bsr.row[sa + 1];
+            for (int k = r0; k < r1; ++k) {
+                for (int col_b = 0; col_b < B; ++col_b) {
+                    out.bsr.val[static_cast<size_t>(k)].m[3][col_b] = 0.0;
+                }
+            }
+            out.bsr.val[static_cast<size_t>(out.bsr.diag_pos[sa])].m[3][3] = 1.0;
+        }
     }
 }
 
@@ -485,6 +523,34 @@ inline void update_coupled_face_mass(
         return ops::ScalarBcKind::neumann_zero;
     }, region.data(), 0);
 
+    const bool use_nonorth = (cfg.enable_nonorth_corr != 0);
+    std::vector<Vec3> gux, guy, guz;
+    if (use_nonorth && (mesh.n_seg1() > 0 || mesh.n_seg3() > 0)) {
+        auto u_bc_eval = [&](int comp) {
+            return [&, comp](int64_t f, double u_i, double& ov) -> ops::ScalarBcKind {
+                const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+                if (pi < 0) return ops::ScalarBcKind::internal;
+                const auto& bc = pm.patches[static_cast<size_t>(pi)];
+                if (bc.bc_type == BC_INLET_VELOCITY || bc.bc_type == BC_MOVING_WALL || bc.bc_type == BC_WALL_NOSLIP) {
+                    double uw = (bc.bc_type == BC_WALL_NOSLIP) ? 0.0 : bc.u_val[comp];
+                    if (enable_mrf && bc.bc_type == BC_MOVING_WALL) {
+                        const Vec3 u_rot = cross_vec(omega, mesh.fcenter(f) - mrf_orig);
+                        uw += (comp == 0) ? u_rot.x : (comp == 1 ? u_rot.y : u_rot.z);
+                    }
+                    ov = uw;
+                    return ops::ScalarBcKind::dirichlet;
+                }
+                if (bc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+                if (bc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+                ov = u_i;
+                return ops::ScalarBcKind::neumann_zero;
+            };
+        };
+        gux = ops::compute_gradients_wls(mesh, ux, u_bc_eval(0), region.data(), 0);
+        guy = ops::compute_gradients_wls(mesh, uy, u_bc_eval(1), region.data(), 0);
+        guz = ops::compute_gradients_wls(mesh, uz, u_bc_eval(2), region.data(), 0);
+    }
+
     for (int64_t f = 0; f < n_faces; ++f) {
         const size_t sf = static_cast<size_t>(f);
         const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
@@ -497,7 +563,17 @@ inline void update_coupled_face_mass(
             const double beta = mesh.faces.beta[sf];
             const Vec3 up{ux[static_cast<size_t>(pn)], uy[static_cast<size_t>(pn)], uz[static_cast<size_t>(pn)]};
             const Vec3 un{ux[static_cast<size_t>(nb)], uy[static_cast<size_t>(nb)], uz[static_cast<size_t>(nb)]};
-            const Vec3 u_bar = up * (1.0 - beta) + un * beta;
+            Vec3 u_bar = up * (1.0 - beta) + un * beta;
+            if (use_nonorth && mesh.is_corrected(f) && !gux.empty()) {
+                const size_t cidx = static_cast<size_t>(mesh.correction_index(f));
+                const Vec3 skew_v{mesh.corr.skew_x[cidx], mesh.corr.skew_y[cidx], mesh.corr.skew_z[cidx]};
+                const Vec3 gx_f = gux[static_cast<size_t>(pn)] * (1.0 - beta) + gux[static_cast<size_t>(nb)] * beta;
+                const Vec3 gy_f = guy[static_cast<size_t>(pn)] * (1.0 - beta) + guy[static_cast<size_t>(nb)] * beta;
+                const Vec3 gz_f = guz[static_cast<size_t>(pn)] * (1.0 - beta) + guz[static_cast<size_t>(nb)] * beta;
+                u_bar.x += dot(gx_f, skew_v);
+                u_bar.y += dot(gy_f, skew_v);
+                u_bar.z += dot(gz_f, skew_v);
+            }
             const Vec3 gp_bar = gp[static_cast<size_t>(pn)] * (1.0 - beta) + gp[static_cast<size_t>(nb)] * beta;
             const double d_f = (1.0 - beta) * d_mob[static_cast<size_t>(pn)] + beta * d_mob[static_cast<size_t>(nb)];
             const double dp_diss = d_f * mesh.faces.alpha[sf] * ((p[static_cast<size_t>(nb)] - p[static_cast<size_t>(pn)]) - dot(gp_bar, mesh.fdelta(f)));

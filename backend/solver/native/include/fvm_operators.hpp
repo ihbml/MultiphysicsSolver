@@ -38,7 +38,7 @@ struct Dual {
 template <typename T>
 inline Dual<T> sqrt(const Dual<T>& a) noexcept {
     const T s = std::sqrt(a.val);
-    return {s, a.dot / (T(2) * s)};
+    return {s, (s > T(0)) ? (a.dot / (T(2) * s)) : T(0)};
 }
 
 template <typename Scalar>

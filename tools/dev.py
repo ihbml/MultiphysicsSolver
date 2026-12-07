@@ -392,6 +392,7 @@ def cmd_verify(full: bool = False, skip_build: bool = False, include_slow: bool 
             "tests/test_solver_sprint25c.py",
             "tests/test_solver_sprint25d.py",
             "tests/test_solver_phase3a_turbulence.py",
+            "tests/test_solver_phase3b_radiation_cht.py",
             "tests/e2e_mesher_suite",
         ]
         marker_expr = "not scale_5m and not wsl_checkmesh and not wsl_openfoam and not fluent_ref"
@@ -408,6 +409,7 @@ def cmd_verify(full: bool = False, skip_build: bool = False, include_slow: bool 
             "tests/test_solver_sprint25c.py",
             "tests/test_solver_sprint25d.py",
             "tests/test_solver_phase3a_turbulence.py",
+            "tests/test_solver_phase3b_radiation_cht.py",
             "tests/e2e_mesher_suite",
         ]
         marker_expr = "not slow and not scale_5m and not wsl_checkmesh and not wsl_openfoam and not fluent_ref"
@@ -424,6 +426,7 @@ def cmd_verify(full: bool = False, skip_build: bool = False, include_slow: bool 
             "tests/test_solver_sprint25c.py",
             "tests/test_solver_sprint25d.py",
             "tests/test_solver_phase3a_turbulence.py",
+            "tests/test_solver_phase3b_radiation_cht.py",
         ]
         marker_expr = "not scale_5m and not wsl_checkmesh and not wsl_openfoam and not fluent_ref"
 

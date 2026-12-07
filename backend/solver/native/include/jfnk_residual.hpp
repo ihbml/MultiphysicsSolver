@@ -220,8 +220,7 @@ inline void evaluate_coupled_residual_t(
     const SolverConfigC& cfg,
     const std::vector<Scalar>& x_state,
     const std::vector<double>& d_mob_frozen,
-    int64_t anchor_cell,
-    bool need_anchor,
+    const PressureAnchorState& pa,
     std::vector<Scalar>& residual_out
 ) {
     const int64_t n_cells = mesh.n_cells;
@@ -374,7 +373,7 @@ inline void evaluate_coupled_residual_t(
                             res[c] += m_dot_rel * uf_c[c] + diff_f + p_f * Scalar(s_arr[c]);
                         }
                     } else {
-                        const Scalar diff = Scalar(cfg.mu * alpha_f);
+                        const Scalar diff = Scalar(cfg.mu * fluid_solid_wall_alpha(mesh, f, i, sign));
                         res[0] += diff * ux[si] + pv[si] * Scalar(s_arr[0]);
                         res[1] += diff * uy[si] + pv[si] * Scalar(s_arr[1]);
                         res[2] += diff * uz[si] + pv[si] * Scalar(s_arr[2]);
@@ -384,6 +383,10 @@ inline void evaluate_coupled_residual_t(
                     const auto& bc = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)] : SolverPatchBcC{};
                     if (pi >= 0 && bc.bc_type == BC_EMPTY) continue;
                     const double diff = cfg.mu * alpha_f;
+                    const Vec3 dfb = mesh.fcenter(f) - mesh.cell(i);
+                    const Scalar p_wall = body_force_active
+                        ? (pv[si] + ops::dot_t(gp[si], ops::Vec3T<Scalar>(dfb)))
+                        : pv[si];
 
                     if (pi >= 0 && bc.bc_type == BC_INLET_VELOCITY) {
                         const Vec3 ub{bc.u_val[0], bc.u_val[1], bc.u_val[2]};
@@ -393,7 +396,7 @@ inline void evaluate_coupled_residual_t(
                         const double uba[3]{ub.x, ub.y, ub.z};
                         const Scalar uc[3]{ux[si], uy[si], uz[si]};
                         for (int c = 0; c < 3; ++c) {
-                            res[c] += Scalar(diff) * (uc[c] - Scalar(uba[c])) + Scalar(m_rel * uba[c]) + pv[si] * Scalar(s_arr[c]);
+                            res[c] += Scalar(diff) * (uc[c] - Scalar(uba[c])) + Scalar(m_rel * uba[c]) + p_wall * Scalar(s_arr[c]);
                         }
                         res[3] += Scalar(m_abs);
                     } else if (pi < 0 || bc.bc_type == BC_WALL_NOSLIP || bc.bc_type == BC_MOVING_WALL) {
@@ -405,12 +408,11 @@ inline void evaluate_coupled_residual_t(
                         const double uwa[3]{uw.x, uw.y, uw.z};
                         const Scalar uc[3]{ux[si], uy[si], uz[si]};
                         for (int c = 0; c < 3; ++c) {
-                            res[c] += Scalar(diff) * (uc[c] - Scalar(uwa[c])) + pv[si] * Scalar(s_arr[c]);
+                            res[c] += Scalar(diff) * (uc[c] - Scalar(uwa[c])) + p_wall * Scalar(s_arr[c]);
                         }
                         res[3] += Scalar(cfg.rho * dot(uw, s_out));
                     } else if (bc.bc_type == BC_OUTLET_PRESSURE) {
                         const ops::Vec3T<Scalar> u_p{ux[si], uy[si], uz[si]};
-                        const Vec3 dfb = mesh.fcenter(f) - mesh.cell(i);
                         const double rc_cond = cfg.rho * d_mob_frozen[si] * alpha_f;
                         const Scalar rc_corr = Scalar(rc_cond) * ((Scalar(bc.p_val) - pv[si]) - ops::dot_t(gp[si], ops::Vec3T<Scalar>(dfb)));
                         const Scalar m_abs = Scalar(cfg.rho) * ops::dot_t(u_p, ops::Vec3T<Scalar>(s_out)) - rc_corr;
@@ -426,12 +428,12 @@ inline void evaluate_coupled_residual_t(
                         ops::Vec3T<Scalar> dim_d{}, dex_r{};
                         ops::symmetry_vector_diffusion_split<Scalar>(
                             Scalar(cfg.mu), ops::Vec3T<Scalar>(s_out),
-                            ops::Vec3T<Scalar>(mesh.fcenter(f) - mesh.cell(i)),
+                            ops::Vec3T<Scalar>(dfb),
                             ops::Vec3T<Scalar>{ux[si], uy[si], uz[si]}, dim_d, dex_r
                         );
-                        res[0] += dim_d.x * ux[si] - dex_r.x + pv[si] * Scalar(s_arr[0]);
-                        res[1] += dim_d.y * uy[si] - dex_r.y + pv[si] * Scalar(s_arr[1]);
-                        res[2] += dim_d.z * uz[si] - dex_r.z + pv[si] * Scalar(s_arr[2]);
+                        res[0] += dim_d.x * ux[si] - dex_r.x + p_wall * Scalar(s_arr[0]);
+                        res[1] += dim_d.y * uy[si] - dex_r.y + p_wall * Scalar(s_arr[1]);
+                        res[2] += dim_d.z * uz[si] - dex_r.z + p_wall * Scalar(s_arr[2]);
                     }
                 }
             }
@@ -443,8 +445,13 @@ inline void evaluate_coupled_residual_t(
     if (failed.load()) {
         throw std::runtime_error("evaluate_coupled_residual_t failed in OpenMP region");
     }
-    if (need_anchor && anchor_cell >= 0) {
-        residual_out[static_cast<size_t>(anchor_cell) * 4 + 3] = pv[static_cast<size_t>(anchor_cell)];
+    if (pa.any_anchor) {
+        for (int64_t i = 0; i < n_cells; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (pa.is_anchor[si] != 0) {
+                residual_out[si * 4 + 3] = pv[si];
+            }
+        }
     }
 }
 

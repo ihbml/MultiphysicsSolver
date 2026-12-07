@@ -140,7 +140,9 @@ inline double tree_dot(const std::vector<double>& a, const std::vector<double>& 
 }
 
 inline double tree_norm(const std::vector<double>& a, int64_t n = -1) {
-    return std::sqrt(std::max(0.0, tree_dot(a, a, n)));
+    const double d = tree_dot(a, a, n);
+    if (!std::isfinite(d)) return std::numeric_limits<double>::quiet_NaN();
+    return std::sqrt(std::max(0.0, d));
 }
 
 inline double tree_max_abs(const std::vector<double>& a, int64_t n = -1) {
@@ -298,6 +300,9 @@ inline FvmMeshLayout build_fvm_mesh_layout(
     if (n_cells <= 0 || n_faces <= 0 || !owner || !neighbour || !cell_centres ||
         !cell_volumes || !face_centres || !face_areas) {
         throw std::invalid_argument("null or non-positive mesh extents");
+    }
+    if (n_cells > 400000000LL) {
+        throw std::invalid_argument("n_cells exceeds 32-bit solver index limit");
     }
 
     FvmMeshLayout mesh;

@@ -222,3 +222,39 @@ fields = [
   ["area_total", "f64", 80],
   ["p_mean", "f64", 88],
 ]
+
+[solver_struct.SolverRadiationConfigC]
+size = 112
+fields = [
+  ["model", "i32", 0],
+  ["sn_order", "i32", 4],
+  ["enable_wsggm", "i32", 8],
+  ["enable_overhang_pixelation", "i32", 12],
+  ["enable_specular_sinkhorn", "i32", 16],
+  ["max_rad_iters", "i32", 20],
+  ["aa_depth", "i32", 24],
+  ["exact_isotherm_bc", "i32", 28],
+  ["absorption_coeff", "f64", 32],
+  ["scattering_coeff", "f64", 40],
+  ["phase_anisotropy", "f64", 48],
+  ["refractive_index", "f64", 56],
+  ["wall_emissivity", "f64", 64],
+  ["wall_specularity", "f64", 72],
+  ["wsggm_x_h2o", "f64", 80],
+  ["wsggm_x_co2", "f64", 88],
+  ["wsggm_p_pa", "f64", 96],
+  ["rad_tol", "f64", 104],
+]
+
+[solver_struct.SolverChtConfigC]
+size = 48
+fields = [
+  ["coupling_mode", "i32", 0],
+  ["max_cht_iters", "i32", 4],
+  ["enable_radiation_coupling", "i32", 8],
+  ["pad0", "i32", 12],
+  ["r_contact", "f64", 16],
+  ["aitken_omega_init", "f64", 24],
+  ["cht_tol", "f64", 32],
+  ["h_robin", "f64", 40],
+]

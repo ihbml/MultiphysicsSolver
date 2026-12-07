@@ -176,9 +176,10 @@ def test_hardware_autotuner_profile_and_sm61_policy(tmp_path: Path) -> None:
 
     sm61 = classify_gpu_policy("6.1", 8192, True, name="GeForce GTX 1070")
     assert sm61.fp64_throttled is True
-    assert sm61.has_native_fp64_atomic is False
+    assert sm61.has_native_fp64_atomic is True
     assert sm61.recommended_backend == "cuda_fp32_amg"
     assert sm61.max_cells_vram > 5_000_000
+    assert sm61.max_cells_by_mode["coupled_4x4_fgmres"] < sm61.max_cells_by_mode["simple"]
 
     sm80 = classify_gpu_policy("8.0", 40960, True, name="NVIDIA A100-SXM4-40GB")
     assert sm80.fp64_throttled is False

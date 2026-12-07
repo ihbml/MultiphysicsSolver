@@ -43,6 +43,7 @@ set(SOLVER_SOURCES
     src/flow_solver_ex.cpp
     src/compressible_solver.cpp
     src/harmonic_balance.cpp
+    src/radiation_cht_solver.cpp
 )
 
 if(CFD_ENABLE_CUDA)

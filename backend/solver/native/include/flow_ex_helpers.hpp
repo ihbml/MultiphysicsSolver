@@ -384,6 +384,7 @@ inline void solve_energy_equation(
                     }
                     if (pbc.bc_type == BC_OUTLET_PRESSURE) {
                         diag_e += std::max(mf_cp, 0.0);
+                        b_e -= std::min(mf_cp, 0.0) * temp[si];
                     } else if (pbc.bc_type == BC_INLET_VELOCITY && pbc.t_bc_type == TBC_FIXED_VALUE) {
                         diag_e += cond + std::max(mf_cp, 0.0);
                         b_e += (cond + std::max(-mf_cp, 0.0)) * pbc.t_val;

@@ -53,6 +53,7 @@ int32_t run_flow_ex_impl(
     if (!(cfg.rho > 0.0) || !(cfg.mu > 0.0) || !u_io || !p_io || !report_out) {
         throw std::invalid_argument("invalid argument in run_flow_ex_impl");
     }
+    validate_finite_inputs(n_cells, u_io, p_io, t_io, cfg.enable_energy != 0);
 
     const PatchMap pm = build_patch_map(n_faces, neighbour, n_patches, patches_in);
     const FvmMeshLayout mesh = build_fvm_mesh_layout(
@@ -66,9 +67,11 @@ int32_t run_flow_ex_impl(
     bool has_fluid_cells = false;
     validate_region_and_kappa(n_cells, cell_region, cell_kappa, cfg.kappa, region, kappa_base, has_fluid_cells);
 
-    bool need_anchor = false;
-    const int64_t anchor_cell = find_pressure_anchor_state(
-        n_cells, n_faces, mesh, pm, region, has_fluid_cells, need_anchor
+    const PressureAnchorState pa = find_pressure_anchor_components(
+        n_cells, n_faces, mesh, pm, region, has_fluid_cells,
+        cfg.enable_mrf != 0,
+        Vec3{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]},
+        Vec3{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]}
     );
     const std::vector<double> wall_dist = compute_wall_distance(mesh, pm, wall_dist_in);
 
@@ -337,10 +340,9 @@ int32_t run_flow_ex_impl(
                         const Vec3 s_f = mesh.farea(f);
                         const double af_eff = effective_alpha(mesh, f, implicit_wls);
 
-                        if (other >= 0) {
-                            const size_t so = static_cast<size_t>(other);
+                        if (other >= 0 && region[static_cast<size_t>(other)] == 0) {
                             const double beta = mesh.faces.beta[sf];
-                            const double mu_f = (region[so] == 0) ? (mu_eff[pn] * (1.0 - beta) + mu_eff[nb] * beta) : mu_eff[si];
+                            const double mu_f = mu_eff[pn] * (1.0 - beta) + mu_eff[nb] * beta;
                             const double diff = mu_f * af_eff;
                             const double mf = sgn * face_mass[sf];
                             diag_unrel += diff + std::max(mf, 0.0);
@@ -368,6 +370,8 @@ int32_t run_flow_ex_impl(
                                         : (gx_f.z * s_f.x + gy_f.z * s_f.y + gz_f.z * s_f.z - (2.0 / 3.0) * div_f * s_f.z);
                                 b_i += sgn * mu_f * ft;
                             }
+                        } else if (other >= 0) {
+                            diag_unrel += mu_eff[si] * fluid_solid_wall_alpha(mesh, f, i, sgn);
                         } else {
                             const int32_t pi = mesh.faces.patch_idx[sf];
                             const auto bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
@@ -383,6 +387,7 @@ int32_t run_flow_ex_impl(
                                 b_i += diff * ubc;
                             } else if (bt == BC_OUTLET_PRESSURE) {
                                 diag_unrel += std::max(mf, 0.0);
+                                b_i -= std::min(mf, 0.0) * (*vel_prev_ptrs[comp])[si];
                             } else if (bt == BC_SYMMETRY) {
                                 const double smag2 = std::max(norm2(s_f), 1e-30);
                                 const double n_c = (comp == 0) ? s_f.x : (comp == 1 ? s_f.y : s_f.z);
@@ -469,7 +474,7 @@ int32_t run_flow_ex_impl(
             std::vector<double> prhs(nc, 0.0);
             for (int64_t i = 0; i < n_cells; ++i) {
                 const size_t si = static_cast<size_t>(i);
-                if (region[si] != 0 || (need_anchor && i == anchor_cell)) {
+                if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
                     pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
                     continue;
                 }
@@ -492,7 +497,9 @@ int32_t run_flow_ex_impl(
                         const double rho_f = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
                         const double coeff = rho_f * directional_mobility(d_bar_v, s_f) * mesh.faces.alpha[sf];
                         pdiag += coeff;
-                        pmat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -coeff;
+                        if (!(pa.any_anchor && pa.is_anchor[static_cast<size_t>(other)] != 0)) {
+                            pmat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -coeff;
+                        }
                     } else if (other < 0) {
                         const int32_t pi = mesh.faces.patch_idx[sf];
                         if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
@@ -512,7 +519,7 @@ int32_t run_flow_ex_impl(
             ++pressure_solves;
             total_lin_iters += prep.iterations;
             std::vector<double> pcorr = prep.x;
-            if (need_anchor) linear::project_volume_weighted_zero_mean(pcorr, mesh.volume, region, 0);
+            if (pa.any_anchor) project_component_zero_mean(pcorr, mesh.volume, pa);
             const auto gpc = compute_p_grad(pcorr);
 
             for (size_t i = 0; i < nc; ++i) {
@@ -591,22 +598,20 @@ int32_t run_flow_ex_impl(
             }
         }
 
-        double du2 = 0.0, u2 = 0.0, dp2 = 0.0, p2 = 0.0, dt2 = 0.0, t2 = 0.0;
-        for (size_t i = 0; i < nc; ++i) {
-            if (region[i] != 0) continue;
-            du2 += (ux[i] - ux_prev[i]) * (ux[i] - ux_prev[i]) + (uy[i] - uy_prev[i]) * (uy[i] - uy_prev[i]) + (uz[i] - uz_prev[i]) * (uz[i] - uz_prev[i]);
-            u2 += ux[i] * ux[i] + uy[i] * uy[i] + uz[i] * uz[i];
-            dp2 += (p[i] - p_prev[i]) * (p[i] - p_prev[i]);
-            p2 += p[i] * p[i];
-            dt2 += (temp[i] - t_prev[i]) * (temp[i] - t_prev[i]);
-            t2 += temp[i] * temp[i];
+        const OuterResidualStats stats = compute_outer_residuals(
+            mesh, region, has_fluid_cells, cfg.rho, tol_rel,
+            ux, uy, uz, p, temp, ux_prev, uy_prev, uz_prev, p_prev, t_prev, face_mass, cfg.enable_energy != 0
+        );
+        if (!stats.all_finite) {
+            throw std::domain_error("Non-finite field encountered in ExtendedFVMSolver");
         }
-        res_u = std::sqrt(du2 / std::max(u2, 1e-20));
-        res_p = std::sqrt(dp2 / std::max(p2, 1e-20));
-        res_t = cfg.enable_energy ? std::sqrt(dt2 / std::max(t2, 1e-20)) : 0.0;
+        res_u = stats.res_u;
+        res_p = stats.res_p;
+        res_t = stats.res_t;
         outer_done = outer + 1;
 
-        if (outer >= 2 && res_u < tol_rel && res_p < tol_rel && (!cfg.enable_energy || res_t < tol_rel)) {
+        if (outer >= 2 && std::isfinite(res_u) && std::isfinite(res_p) &&
+            res_u < tol_rel && res_p < tol_rel && (!cfg.enable_energy || (std::isfinite(res_t) && res_t < tol_rel))) {
             converged = true;
             break;
         }

@@ -5,6 +5,7 @@ from backend.solver.hardware_autotuner import (
     HardwareProfile,
     apply_recommended_env,
     classify_gpu_policy,
+    estimate_max_cells_vram,
     load_hardware_profile,
     probe_hardware,
     save_hardware_profile,
@@ -32,6 +33,15 @@ from backend.solver.native_driver import (
     get_solver_dll,
 )
 
+from backend.solver.radiation_cht import (
+    ChtConfig,
+    ChtCouplingMode,
+    RadiationChtSolver,
+    RadiationConfig,
+    RadiationModel,
+    SolverChtConfigC,
+    SolverRadiationConfigC,
+)
 from backend.solver.solver_ex import (
     ContinuumConfig,
     ExecConfig,
@@ -50,6 +60,8 @@ from backend.solver.solver_ex import (
 )
 
 __all__ = [
+    "ChtConfig",
+    "ChtCouplingMode",
     "ContinuumConfig",
     "ExecConfig",
     "ExtendedFVMSolver",
@@ -61,6 +73,10 @@ __all__ = [
     "NativeSolverConfig",
     "PatchBC",
     "PatchForces",
+    "RadiationChtSolver",
+    "RadiationConfig",
+    "RadiationModel",
+    "SolverChtConfigC",
     "SolverConfigC",
     "SolverContinuumConfigC",
     "SolverCouplingMode",
@@ -71,6 +87,7 @@ __all__ = [
     "SolverPatchBcC",
     "SolverPatchBcType",
     "SolverPreconditionerMode",
+    "SolverRadiationConfigC",
     "SolverReportC",
     "SolverResult",
     "SolverThermalBcType",
@@ -82,6 +99,7 @@ __all__ = [
     "apply_recommended_env",
     "classify_gpu_policy",
     "compute_insitu_fields",
+    "estimate_max_cells_vram",
     "get_cuda_info",
     "get_solver_dll",
     "load_hardware_profile",

@@ -87,7 +87,10 @@ class BlockTriangularPCD {
     AMG amg_fx_, amg_fy_, amg_fz_, amg_ft_;
     CSR<double> np_op_;
     std::vector<CSR<double>> block_col_p_; // A^{up} columns (r = 0..2, c = 3)
+    std::vector<CSR<double>> block_col_t_; // A^{uT} columns (r = 0..2, c = 4) when B == 5
     CSR<double> coriolis_xy_, coriolis_xz_, coriolis_yz_;
+    CSR<double> coriolis_yx_, coriolis_zx_, coriolis_zy_;
+    bool has_coriolis_ = false;
 
 public:
     BlockTriangularPCD() = default;
@@ -102,18 +105,26 @@ public:
         const PatchMap& pm,
         double rho,
         double mu,
-        int64_t anchor_cell,
-        bool need_anchor
+        const PressureAnchorState& pa
     ) : bsr_(&bsr), mesh_(&mesh), region_(&region), n_(bsr.n), rho_(rho), mu_(mu), dtau_(dtau_cell) {
         amg_fx_ = AMG(bsr.extract_scalar_component(0, 0));
         amg_fy_ = AMG(bsr.extract_scalar_component(1, 1));
         amg_fz_ = AMG(bsr.extract_scalar_component(2, 2));
         if constexpr (B == 5) {
             amg_ft_ = AMG(bsr.extract_scalar_component(4, 4));
+            block_col_t_.resize(3);
+            for (int c = 0; c < 3; ++c) {
+                block_col_t_[static_cast<size_t>(c)] = bsr.extract_scalar_component(c, 4);
+            }
         }
         coriolis_xy_ = bsr.extract_scalar_component(0, 1);
         coriolis_xz_ = bsr.extract_scalar_component(0, 2);
         coriolis_yz_ = bsr.extract_scalar_component(1, 2);
+        coriolis_yx_ = bsr.extract_scalar_component(1, 0);
+        coriolis_zx_ = bsr.extract_scalar_component(2, 0);
+        coriolis_zy_ = bsr.extract_scalar_component(2, 1);
+        has_coriolis_ = (coriolis_xy_.infinity_norm() > 0.0 || coriolis_xz_.infinity_norm() > 0.0 ||
+                         coriolis_yz_.infinity_norm() > 0.0);
 
         block_col_p_.resize(3);
         for (int c = 0; c < 3; ++c) {
@@ -129,7 +140,7 @@ public:
                 ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = 1.0;
                 continue;
             }
-            if (need_anchor && i == anchor_cell) {
+            if (pa.any_anchor && pa.is_anchor[si] != 0) {
                 ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = 1.0;
                 continue;
             }
@@ -149,7 +160,7 @@ public:
                     const double cond = (mesh.faces.alpha[sf] / std::max(rho_, 1e-30));
                     diag_ap += cond;
                     const size_t opos = static_cast<size_t>(sp.cell_face_csr_pos[sk]);
-                    if (!(need_anchor && other == anchor_cell)) {
+                    if (!(pa.any_anchor && pa.is_anchor[static_cast<size_t>(other)] != 0)) {
                         ap_lap.val[opos] -= cond;
                     }
                     diag_np += std::max(vdot, 0.0);
@@ -159,7 +170,7 @@ public:
                     if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
                         diag_ap += (mesh.faces.alpha[sf] / std::max(rho_, 1e-30));
                     }
-                    diag_np += vdot;
+                    diag_np += std::max(vdot, 0.0);
                 }
             }
             ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = std::max(diag_ap, 1e-24);
@@ -198,7 +209,14 @@ public:
             dp[si] = ((*region_)[si] == 0) ? -(dp_inert[si] + rp_visc[si]) : 0.0;
         }
 
-        // Backward Block Gauss-Seidel on [w -> v -> u] (+ T for 5x5) after subtracting B^T * dp
+        std::vector<double> ut;
+        if constexpr (B == 5) {
+            std::vector<double> rhs_t(static_cast<size_t>(n_), 0.0);
+            for (int i = 0; i < n_; ++i) rhs_t[static_cast<size_t>(i)] = r[static_cast<size_t>(i) * B + 4];
+            ut = amg_ft_.apply_fp32(rhs_t, 1);
+        }
+
+        // Backward Block Gauss-Seidel on [w -> v -> u] after subtracting B^T * dp (+ A^{uT} * ut for 5x5)
         std::vector<double> rhs_x(static_cast<size_t>(n_), 0.0);
         std::vector<double> rhs_y(static_cast<size_t>(n_), 0.0);
         std::vector<double> rhs_z(static_cast<size_t>(n_), 0.0);
@@ -211,25 +229,46 @@ public:
             rhs_y[si] = r[si * B + 1] - gpy[si];
             rhs_z[si] = r[si * B + 2] - gpz[si];
         }
-
-        const std::vector<double> uz = amg_fz_.apply_fp32(rhs_z, 1);
-        const std::vector<double> c_yz = coriolis_yz_.multiply(uz);
-        for (int i = 0; i < n_; ++i) rhs_y[static_cast<size_t>(i)] -= c_yz[static_cast<size_t>(i)];
-
-        const std::vector<double> uy = amg_fy_.apply_fp32(rhs_y, 1);
-        const std::vector<double> c_xy = coriolis_xy_.multiply(uy);
-        const std::vector<double> c_xz = coriolis_xz_.multiply(uz);
-        for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            rhs_x[si] -= (c_xy[si] + c_xz[si]);
-        }
-        const std::vector<double> ux = amg_fx_.apply_fp32(rhs_x, 1);
-
-        std::vector<double> ut;
         if constexpr (B == 5) {
-            std::vector<double> rhs_t(static_cast<size_t>(n_), 0.0);
-            for (int i = 0; i < n_; ++i) rhs_t[static_cast<size_t>(i)] = r[static_cast<size_t>(i) * B + 4];
-            ut = amg_ft_.apply_fp32(rhs_t, 1);
+            const std::vector<double> btx = block_col_t_[0].multiply(ut);
+            const std::vector<double> bty = block_col_t_[1].multiply(ut);
+            const std::vector<double> btz = block_col_t_[2].multiply(ut);
+            for (int i = 0; i < n_; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                rhs_x[si] -= btx[si];
+                rhs_y[si] -= bty[si];
+                rhs_z[si] -= btz[si];
+            }
+        }
+
+        std::vector<double> uz = amg_fz_.apply_fp32(rhs_z, 1);
+        std::vector<double> rhs_y1 = rhs_y;
+        if (has_coriolis_) {
+            const std::vector<double> c_yz = coriolis_yz_.multiply(uz);
+            for (int i = 0; i < n_; ++i) rhs_y1[static_cast<size_t>(i)] -= c_yz[static_cast<size_t>(i)];
+        }
+        std::vector<double> uy = amg_fy_.apply_fp32(rhs_y1, 1);
+        std::vector<double> rhs_x1 = rhs_x;
+        if (has_coriolis_) {
+            const std::vector<double> c_xy = coriolis_xy_.multiply(uy);
+            const std::vector<double> c_xz = coriolis_xz_.multiply(uz);
+            for (int i = 0; i < n_; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                rhs_x1[si] -= (c_xy[si] + c_xz[si]);
+            }
+        }
+        std::vector<double> ux = amg_fx_.apply_fp32(rhs_x1, 1);
+        if (has_coriolis_) {
+            // Symmetric forward pass for lower-triangular Coriolis coupling (yx, zx, zy)
+            const std::vector<double> c_yx = coriolis_yx_.multiply(ux);
+            const std::vector<double> c_yz = coriolis_yz_.multiply(uz);
+            for (int i = 0; i < n_; ++i) rhs_y1[static_cast<size_t>(i)] = rhs_y[static_cast<size_t>(i)] - c_yx[static_cast<size_t>(i)] - c_yz[static_cast<size_t>(i)];
+            uy = amg_fy_.apply_fp32(rhs_y1, 1);
+            const std::vector<double> c_zx = coriolis_zx_.multiply(ux);
+            const std::vector<double> c_zy = coriolis_zy_.multiply(uy);
+            std::vector<double> rhs_z1(static_cast<size_t>(n_), 0.0);
+            for (int i = 0; i < n_; ++i) rhs_z1[static_cast<size_t>(i)] = rhs_z[static_cast<size_t>(i)] - c_zx[static_cast<size_t>(i)] - c_zy[static_cast<size_t>(i)];
+            uz = amg_fz_.apply_fp32(rhs_z1, 1);
         }
 
         for (int i = 0; i < n_; ++i) {
@@ -252,8 +291,7 @@ class SimpleRightPreconditioner {
     const std::vector<int32_t>* region_ = nullptr;
     int n_ = 0;
     double rho_ = 1.0;
-    bool need_anchor_ = false;
-    int64_t anchor_cell_ = -1;
+    PressureAnchorState pa_{};
 
     CSR<double> f_mat_;
     CSR<double> grad_p_x_, grad_p_y_, grad_p_z_;
@@ -272,10 +310,8 @@ public:
         const std::vector<int32_t>& region,
         const PatchMap& pm,
         double rho,
-        int64_t anchor_cell,
-        bool need_anchor
-    ) : mesh_(&mesh), region_(&region), n_(picard_bsr.n), rho_(rho),
-        need_anchor_(need_anchor), anchor_cell_(anchor_cell) {
+        const PressureAnchorState& pa
+    ) : mesh_(&mesh), region_(&region), n_(picard_bsr.n), rho_(rho), pa_(pa) {
         f_mat_ = picard_bsr.extract_scalar_component(0, 0);
         amg_u_ = AMG(f_mat_);
         a_diag_.assign(static_cast<size_t>(n_), 1.0);
@@ -295,7 +331,7 @@ public:
         CSR<double> ap_mat = sp.create_zero_matrix();
         for (int i = 0; i < n_; ++i) {
             const size_t si = static_cast<size_t>(i);
-            if (region[si] != 0 || (need_anchor && i == anchor_cell)) {
+            if (region[si] != 0 || (pa_.any_anchor && pa_.is_anchor[si] != 0)) {
                 ap_mat.val[static_cast<size_t>(sp.diag_pos[si])] = 1.0;
                 continue;
             }
@@ -315,7 +351,7 @@ public:
                     const double d_f = (pn == i) ? ((1.0 - beta) * d_i + beta * d_o) : ((1.0 - beta) * d_o + beta * d_i);
                     const double coeff = rho_ * d_f * mesh.faces.alpha[sf];
                     diag_sum += coeff;
-                    if (!(need_anchor && other == anchor_cell)) {
+                    if (!(pa_.any_anchor && pa_.is_anchor[static_cast<size_t>(other)] != 0)) {
                         ap_mat.val[static_cast<size_t>(sp.cell_face_csr_pos[sk])] -= coeff;
                     }
                 } else if (other < 0) {
@@ -353,7 +389,7 @@ public:
         std::vector<double> p_rhs(static_cast<size_t>(n_), 0.0);
         for (int i = 0; i < n_; ++i) {
             const size_t si = static_cast<size_t>(i);
-            if ((*region_)[si] != 0 || (need_anchor_ && i == anchor_cell_)) {
+            if ((*region_)[si] != 0 || (pa_.any_anchor && pa_.is_anchor[si] != 0)) {
                 p_rhs[si] = 0.0;
             } else {
                 p_rhs[si] = (dx[si] + dy[si] + dz[si]) - rp[si];

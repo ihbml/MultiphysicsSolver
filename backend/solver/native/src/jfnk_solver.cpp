@@ -110,8 +110,9 @@ int32_t verify_jfnk_jvp_complex_step_impl(double* max_err_out) {
         x_d[static_cast<size_t>(i)] = ops::Dual<double>(xv, vv);
         x_c[static_cast<size_t>(i)] = std::complex<double>(xv, vv * h_cs);
     }
-    evaluate_coupled_residual_t<ops::Dual<double>>(mesh, pm, wls, region, cfg, x_d, d_mob, -1, false, f_d);
-    evaluate_coupled_residual_t<std::complex<double>>(mesh, pm, wls, region, cfg, x_c, d_mob, -1, false, f_c);
+    const PressureAnchorState pa_empty{};
+    evaluate_coupled_residual_t<ops::Dual<double>>(mesh, pm, wls, region, cfg, x_d, d_mob, pa_empty, f_d);
+    evaluate_coupled_residual_t<std::complex<double>>(mesh, pm, wls, region, cfg, x_c, d_mob, pa_empty, f_c);
 
     double max_err = 0.0;
     for (size_t i = 0; i < 32; ++i) {
@@ -147,6 +148,10 @@ int32_t run_jfnk_flow_impl(
     if (!(cfg.rho > 0.0) || !(cfg.mu > 0.0) || !std::isfinite(cfg.rho) || !std::isfinite(cfg.mu)) {
         throw std::invalid_argument("rho and mu must be positive finite");
     }
+    if (cfg.enable_energy != 0 || cfg.beta_thermal != 0.0) {
+        throw std::invalid_argument("JFNK_COUPLED supports isothermal 4x4 flow only; use COUPLED_5X5 for energy/buoyancy");
+    }
+    validate_finite_inputs(n_cells, u_io, p_io, nullptr, false);
 
     const PatchMap pm = build_patch_map(n_faces, neighbour, n_patches, patches_in);
     const FvmMeshLayout mesh = build_fvm_mesh_layout(
@@ -160,9 +165,11 @@ int32_t run_jfnk_flow_impl(
     bool has_fluid_cells = false;
     validate_region_and_kappa(n_cells, cell_region, cell_kappa, cfg.kappa, region, kappa_cell, has_fluid_cells);
 
-    bool need_anchor = false;
-    const int64_t anchor_cell = find_pressure_anchor_state(
-        n_cells, n_faces, mesh, pm, region, has_fluid_cells, need_anchor
+    const PressureAnchorState pa = find_pressure_anchor_components(
+        n_cells, n_faces, mesh, pm, region, has_fluid_cells,
+        cfg.enable_mrf != 0,
+        Vec3{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]},
+        Vec3{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]}
     );
     const bool body_force_active = (cfg.enable_mrf != 0) || (cfg.beta_thermal != 0.0);
     const WlsCellPrecomp wls = build_wls_precomp(mesh, pm, region, body_force_active);
@@ -174,10 +181,16 @@ int32_t run_jfnk_flow_impl(
     std::vector<double> pv(static_cast<size_t>(n_cells), 0.0);
     std::vector<double> t_dummy(static_cast<size_t>(n_cells), cfg.t_ref);
 
-    const double p_shift = (need_anchor && anchor_cell >= 0) ? p_io[anchor_cell] : 0.0;
     for (int64_t i = 0; i < n_cells; ++i) {
         const size_t si = static_cast<size_t>(i);
         const bool fl = (region[si] == 0);
+        double p_shift = 0.0;
+        if (fl && pa.any_anchor) {
+            const int32_t cid = pa.cell_comp[si];
+            if (cid >= 0 && !pa.comp_has_fixed_p[static_cast<size_t>(cid)] && pa.comp_anchor[static_cast<size_t>(cid)] >= 0) {
+                p_shift = p_io[pa.comp_anchor[static_cast<size_t>(cid)]];
+            }
+        }
         ux[si] = fl ? u_io[3 * i + 0] : 0.0;
         uy[si] = fl ? u_io[3 * i + 1] : 0.0;
         uz[si] = fl ? u_io[3 * i + 2] : 0.0;
@@ -218,18 +231,30 @@ int32_t run_jfnk_flow_impl(
         CoupledAssemblyResult<4> picard;
         assemble_coupled_defect_system<4>(
             mesh, sparsity, pm, region, kappa_cell, cfg,
-            ux, uy, uz, pv, t_dummy, face_mass, d_mob, 1e4, anchor_cell, need_anchor, picard
+            ux, uy, uz, pv, t_dummy, face_mass, d_mob, 1e4, pa, picard
         );
         d_mob = picard.d_mob;
 
         std::vector<double> f_curr;
-        evaluate_coupled_residual_t<double>(mesh, pm, wls, region, cfg, x, d_mob, anchor_cell, need_anchor, f_curr);
+        evaluate_coupled_residual_t<double>(mesh, pm, wls, region, cfg, x, d_mob, pa, f_curr);
         const double fn_curr = tree_norm(f_curr);
+        if (!std::isfinite(fn_curr)) {
+            throw std::domain_error("Non-finite residual encountered in JFNK_COUPLED");
+        }
         if (res0 < 0.0) res0 = std::max(fn_curr, 1e-30);
-        if (fn_curr / res0 <= tol_rel && outer >= 1) {
-            converged = true;
-            outer_done = outer;
-            break;
+        if (outer >= 1 && fn_curr / res0 <= tol_rel) {
+            update_coupled_face_mass(mesh, pm, region, cfg, ux, uy, uz, pv, d_mob, face_mass);
+            const OuterResidualStats top_stats = compute_outer_residuals(
+                mesh, region, has_fluid_cells, cfg.rho, tol_rel,
+                ux, uy, uz, pv, t_dummy, ux_prev, uy_prev, uz_prev, p_prev, t_dummy, face_mass, false
+            );
+            max_cont_err = top_stats.max_cont_err;
+            mass_imb = top_stats.mass_imb;
+            if (top_stats.all_finite && top_stats.max_cont_err <= top_stats.cont_tol) {
+                converged = true;
+                outer_done = outer;
+                break;
+            }
         }
 
         // RHS = -F(x_k)
@@ -247,7 +272,7 @@ int32_t run_jfnk_flow_impl(
         auto jvp_matvec = [&](const std::vector<double>& v, std::vector<double>& jv) {
             std::vector<ops::Dual<double>> xd(x.size()), fd;
             for (size_t i = 0; i < x.size(); ++i) xd[i] = ops::Dual<double>(x[i], v[i]);
-            evaluate_coupled_residual_t<ops::Dual<double>>(mesh, pm, wls, region, cfg, xd, d_mob, anchor_cell, need_anchor, fd);
+            evaluate_coupled_residual_t<ops::Dual<double>>(mesh, pm, wls, region, cfg, xd, d_mob, pa, fd);
             jv.resize(fd.size());
             for (size_t i = 0; i < fd.size(); ++i) jv[i] = fd[i].dot;
         };
@@ -258,7 +283,7 @@ int32_t run_jfnk_flow_impl(
                 const int k_rec = std::clamp(cfg.gcro_dr_k > 0 ? cfg.gcro_dr_k : 8, 1, 16);
                 const auto rep = linear::solve_gcro_dr(
                     static_cast<int>(x.size()), neg_f, dx, jvp_matvec, pre_fn,
-                    gcro_state, k_rec, eta, 120, 24
+                    gcro_state, k_rec, eta, 150, 30
                 );
                 total_lin_iters += rep.iterations;
             } else {
@@ -271,13 +296,13 @@ int32_t run_jfnk_flow_impl(
 
         if (cfg.preconditioner_mode == PRECOND_SIMPLE_RIGHT) {
             const linear::SimpleRightPreconditioner p_simple(
-                picard.bsr, mesh, sparsity, region, pm, cfg.rho, anchor_cell, need_anchor
+                picard.bsr, mesh, sparsity, region, pm, cfg.rho, pa
             );
             solve_with_pre([&](const std::vector<double>& r, std::vector<double>& z) { p_simple.apply(r, z); });
         } else if (cfg.preconditioner_mode == PRECOND_PCD_SCHUR) {
             const linear::BlockTriangularPCD<4> pcd(
                 picard.bsr, mesh, sparsity, region, face_mass, picard.dtau_cell, pm,
-                cfg.rho, cfg.mu, anchor_cell, need_anchor
+                cfg.rho, cfg.mu, pa
             );
             solve_with_pre([&](const std::vector<double>& r, std::vector<double>& z) { pcd.apply(r, z); });
         } else {
@@ -289,6 +314,7 @@ int32_t run_jfnk_flow_impl(
         double step_alpha = 1.0;
         std::vector<double> x_trial(x.size());
         std::vector<double> f_trial;
+        bool ls_accepted = false;
         for (int ls = 0; ls < 8; ++ls) {
             bool ok_finite = true;
             for (size_t i = 0; i < x.size(); ++i) {
@@ -299,13 +325,18 @@ int32_t run_jfnk_flow_impl(
                 }
             }
             if (ok_finite) {
-                evaluate_coupled_residual_t<double>(mesh, pm, wls, region, cfg, x_trial, d_mob, anchor_cell, need_anchor, f_trial);
+                evaluate_coupled_residual_t<double>(mesh, pm, wls, region, cfg, x_trial, d_mob, pa, f_trial);
                 const double fn_trial = tree_norm(f_trial);
                 if (std::isfinite(fn_trial) && (fn_trial <= (1.0 - 1e-4 * step_alpha) * fn_curr || fn_trial <= fn_curr + 1e-13)) {
+                    ls_accepted = true;
                     break;
                 }
             }
             step_alpha *= 0.5;
+        }
+        if (!ls_accepted) {
+            outer_done = outer + 1;
+            break;
         }
         x = std::move(x_trial);
         for (int64_t i = 0; i < n_cells; ++i) {
@@ -317,46 +348,32 @@ int32_t run_jfnk_flow_impl(
         }
         update_coupled_face_mass(mesh, pm, region, cfg, ux, uy, uz, pv, d_mob, face_mass);
 
-        evaluate_coupled_residual_t<double>(mesh, pm, wls, region, cfg, x, d_mob, anchor_cell, need_anchor, f_curr);
+        evaluate_coupled_residual_t<double>(mesh, pm, wls, region, cfg, x, d_mob, pa, f_curr);
         const double fn_after = tree_norm(f_curr);
         res_prev = fn_curr;
 
-        double max_div = 0.0, sum_div = 0.0;
-        if (has_fluid_cells) {
-            const auto div = ops::gather_cell_divergence(mesh, face_mass);
-            for (int64_t i = 0; i < n_cells; ++i) {
-                if (region[static_cast<size_t>(i)] == 0) {
-                    max_div = std::max(max_div, std::abs(div[static_cast<size_t>(i)]));
-                    sum_div += div[static_cast<size_t>(i)];
-                }
-            }
+        const OuterResidualStats stats = compute_outer_residuals(
+            mesh, region, has_fluid_cells, cfg.rho, tol_rel,
+            ux, uy, uz, pv, t_dummy, ux_prev, uy_prev, uz_prev, p_prev, t_dummy, face_mass, false
+        );
+        if (!stats.all_finite || !std::isfinite(fn_after)) {
+            throw std::domain_error("Non-finite field encountered in JFNK_COUPLED");
         }
-        max_cont_err = max_div;
-        mass_imb = sum_div;
-
-        double du2 = 0.0, u2 = 0.0, dp2 = 0.0, p2 = 0.0;
-        for (int64_t i = 0; i < n_cells; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            const double dux = ux[si] - ux_prev[si], duy = uy[si] - uy_prev[si], duz = uz[si] - uz_prev[si];
-            du2 += dux * dux + duy * duy + duz * duz;
-            u2 += ux[si] * ux[si] + uy[si] * uy[si] + uz[si] * uz[si];
-            const double dpv = pv[si] - p_prev[si];
-            dp2 += dpv * dpv;
-            p2 += pv[si] * pv[si];
-        }
-        res_u = std::sqrt(du2) / std::max(std::sqrt(u2), 1e-30);
-        res_p = std::sqrt(dp2) / std::max(std::sqrt(p2), 1e-30);
+        res_u = stats.res_u;
+        res_p = stats.res_p;
+        max_cont_err = stats.max_cont_err;
+        mass_imb = stats.mass_imb;
         outer_done = outer + 1;
 
         if ((fn_after / res0 <= tol_rel || (res_u <= tol_rel && res_p <= tol_rel)) &&
-            max_cont_err <= std::max(tol_rel * cfg.rho, 1e-7) && outer >= 1) {
+            max_cont_err <= stats.cont_tol && outer >= 1) {
             converged = true;
             break;
         }
     }
 
-    if (need_anchor) {
-        linear::project_volume_weighted_zero_mean(pv, mesh.volume, region, 0);
+    if (pa.any_anchor) {
+        project_component_zero_mean(pv, mesh.volume, pa);
     }
     for (int64_t i = 0; i < n_cells; ++i) {
         const size_t si = static_cast<size_t>(i);
