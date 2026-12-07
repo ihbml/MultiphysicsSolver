@@ -149,7 +149,7 @@ int32_t run_flow_impl(
 
     auto compute_p_grad = [&](const std::vector<double>& p_field) -> std::vector<Vec3> {
         return cfg.use_wls_grad
-            ? ops::compute_gradients_wls(mesh, p_field, p_bc_eval, region.data(), 0)
+            ? ops::compute_gradients_wls(mesh, p_field, p_bc_eval, region.data(), 0, ops::ScalarBcKind::neumann_zero)
             : ops::compute_gradients_gg(mesh, p_field, p_bc_face_val, region.data(), 0);
     };
 
@@ -235,9 +235,9 @@ int32_t run_flow_impl(
 
         if (has_fluid_cells) {
             const std::vector<Vec3> gradp = compute_p_grad(p);
-            const std::vector<Vec3> grad_ux = ops::compute_gradients_wls(mesh, ux, u_comp_bc_eval(0), region.data(), 0);
-            const std::vector<Vec3> grad_uy = ops::compute_gradients_wls(mesh, uy, u_comp_bc_eval(1), region.data(), 0);
-            const std::vector<Vec3> grad_uz = ops::compute_gradients_wls(mesh, uz, u_comp_bc_eval(2), region.data(), 0);
+            const std::vector<Vec3> grad_ux = ops::compute_gradients_wls(mesh, ux, u_comp_bc_eval(0), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
+            const std::vector<Vec3> grad_uy = ops::compute_gradients_wls(mesh, uy, u_comp_bc_eval(1), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
+            const std::vector<Vec3> grad_uz = ops::compute_gradients_wls(mesh, uz, u_comp_bc_eval(2), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
             const std::vector<double> div_m = ops::gather_cell_divergence(mesh, face_mass);
 
             // Solve momentum component-by-component with shared M-matrix + per-component wall shear diagonal
@@ -529,7 +529,7 @@ int32_t run_flow_impl(
                     const auto k = p_bc_eval(f, v, ov);
                     if (k == ops::ScalarBcKind::dirichlet) ov = 0.0;
                     return k;
-                }, region.data(), 0);
+                }, region.data(), 0, ops::ScalarBcKind::neumann_zero);
 
                 // Update face_mass, pressure, and cell velocity
                 for (int64_t f = 0; f < n_faces; ++f) {
@@ -603,7 +603,7 @@ int32_t run_flow_impl(
                 out_val = t_i;
                 return ops::ScalarBcKind::neumann_zero;
             };
-            const std::vector<Vec3> grad_t = ops::compute_gradients_wls(mesh, temp, t_bc_eval);
+            const std::vector<Vec3> grad_t = ops::compute_gradients_wls(mesh, temp, t_bc_eval, region.data(), -2, ops::ScalarBcKind::empty);
             linear::CSR<double> tmat = sparsity.create_zero_matrix();
             std::vector<double> trhs(static_cast<size_t>(n_cells), 0.0);
 

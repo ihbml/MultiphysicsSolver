@@ -58,6 +58,61 @@ __global__ void k_final_reduce_f64(int num_partials, const double* block_out, do
     if (threadIdx.x == 0) *out_scalar = take_sqrt ? sqrt(fmax(0.0, sum)) : sum;
 }
 
+__device__ __forceinline__ float warp_sum_f32(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    return val;
+}
+
+__device__ __forceinline__ float block_sum_f32(float val) {
+    __shared__ float sdata[32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    val = warp_sum_f32(val);
+    if (lane == 0) sdata[warp] = val;
+    __syncthreads();
+    return (warp == 0) ? warp_sum_f32((lane < ((blockDim.x + 31) >> 5)) ? sdata[lane] : 0.0f) : 0.0f;
+}
+
+__global__ void k_dot_partial_f32(int64_t n, const float* a, const float* b, float* block_out) {
+    const int64_t gid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const float sum = block_sum_f32((gid < n) ? (a[gid] * b[gid]) : 0.0f);
+    if (threadIdx.x == 0) block_out[blockIdx.x] = sum;
+}
+
+__global__ void k_final_reduce_f32_dual(int num_partials, const float* block_out, float* out_f32, double* out_f64, int take_sqrt) {
+    float val = 0.0f;
+    for (int i = threadIdx.x; i < num_partials; i += blockDim.x) val += block_out[i];
+    const float sum = block_sum_f32(val);
+    if (threadIdx.x == 0) {
+        const float res = take_sqrt ? sqrtf(fmaxf(0.0f, sum)) : sum;
+        *out_f32 = res;
+        *out_f64 = static_cast<double>(res);
+    }
+}
+
+__global__ void k_axpy_neg_dev_f32(int64_t nc, const float* alpha_dev, const float* v, float* w) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < nc) w[i] -= (*alpha_dev) * v[i];
+}
+
+__global__ void k_scale_inv_dev_f32(int64_t nc, const float* w, const float* norm_dev, float* v_out) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < nc) { const float d = *norm_dev; v_out[i] = (d > 1e-30f) ? (w[i] / d) : 0.0f; }
+}
+
+__global__ void k_cast_scale_f64_to_f32(int64_t nc, const double* r64, const double* norm64, float* v32_out) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < nc) { const double d = *norm64; v32_out[i] = (d > 1e-30) ? static_cast<float>(r64[i] / d) : 0.0f; }
+}
+
+__global__ void k_gmres_ir_update_x64(int64_t nc, const float* Z32, const double* y64, const int* used_iters, double* x64) {
+    const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= nc) return;
+    const int k_eff = *used_iters;
+    double acc = x64[i];
+    for (int j = 0; j < k_eff; ++j) acc += y64[j] * static_cast<double>(Z32[static_cast<int64_t>(j) * nc + i]);
+    x64[i] = acc;
+}
+
 template <typename SrcT, typename DstT>
 __global__ void k_cast_vec(int64_t n, const SrcT* src, DstT* dst) {
     const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -283,12 +338,14 @@ struct SolverTempBufs {
     double *d_V = nullptr, *d_Z = nullptr, *d_H = nullptr, *d_cs = nullptr, *d_sn = nullptr;
     double *d_g = nullptr, *d_y = nullptr, *d_part = nullptr, *d_res_norm = nullptr, *g_lu64 = nullptr;
     float *diag32 = nullptr, *a_on32 = nullptr, *a_no32 = nullptr, *g_lu32 = nullptr;
+    float *d_V32 = nullptr, *d_Z32 = nullptr, *d_part32 = nullptr, *d_h32 = nullptr;
     int *d_conv_step = nullptr, *d_used_iters = nullptr;
     int64_t *line_off = nullptr, *line_cells = nullptr;
     ~SolverTempBufs() {
         cudaDeviceSynchronize();
         void* ptrs[] = {diag64, a_on64, a_no64, rhs64, x64, d_V, d_Z, d_H, d_cs, d_sn, d_g, d_y,
-                        d_part, d_res_norm, g_lu64, diag32, a_on32, a_no32, g_lu32, d_conv_step, d_used_iters, line_off, line_cells};
+                        d_part, d_res_norm, g_lu64, diag32, a_on32, a_no32, g_lu32,
+                        d_V32, d_Z32, d_part32, d_h32, d_conv_step, d_used_iters, line_off, line_cells};
         for (void* p : ptrs) if (p) cudaFree(p);
     }
 };
@@ -390,12 +447,19 @@ int32_t solve_scalar_linear_gpu_impl(
     bool ok =
         m_alloc(&tb.diag64, unc, "d64") && m_alloc(&tb.a_on64, unf, "ao64") && m_alloc(&tb.a_no64, unf, "an64") &&
         m_alloc(&tb.rhs64, unc, "b64") && m_alloc(&tb.x64, unc, "x64") &&
-        m_alloc(&tb.d_V, static_cast<size_t>(kFgmresM + 1) * unc, "V") && m_alloc(&tb.d_Z, static_cast<size_t>(kFgmresM) * unc, "Z") &&
         m_alloc(&tb.d_H, static_cast<size_t>((kFgmresM + 1) * kFgmresM), "H") && m_alloc(&tb.d_cs, kFgmresM, "cs") &&
         m_alloc(&tb.d_sn, kFgmresM, "sn") && m_alloc(&tb.d_g, kFgmresM + 1, "g") && m_alloc(&tb.d_y, kFgmresM, "y") &&
         m_alloc(&tb.d_part, static_cast<size_t>(grid_c), "part") && m_alloc(&tb.d_res_norm, 1, "rn") &&
         m_alloc(&tb.d_conv_step, 1, "cs_i") && m_alloc(&tb.d_used_iters, 1, "ui");
-    if (ok && use_fp32) ok = m_alloc(&tb.diag32, unc, "d32") && m_alloc(&tb.a_on32, unf, "ao32") && m_alloc(&tb.a_no32, unf, "an32");
+    if (ok && use_fp32) {
+        ok = m_alloc(&tb.diag32, unc, "d32") && m_alloc(&tb.a_on32, unf, "ao32") && m_alloc(&tb.a_no32, unf, "an32") &&
+             m_alloc(&tb.d_V32, static_cast<size_t>(kFgmresM + 1) * unc, "V32") &&
+             m_alloc(&tb.d_Z32, static_cast<size_t>(kFgmresM) * unc, "Z32") &&
+             m_alloc(&tb.d_part32, static_cast<size_t>(grid_c), "p32") && m_alloc(&tb.d_h32, 1, "h32");
+    } else if (ok) {
+        ok = m_alloc(&tb.d_V, static_cast<size_t>(kFgmresM + 1) * unc, "V") &&
+             m_alloc(&tb.d_Z, static_cast<size_t>(kFgmresM) * unc, "Z");
+    }
     if (ok && precond_mode == GPU_PRECOND_ISAI0) {
         ok = use_fp32 ? m_alloc(&tb.g_lu32, static_cast<size_t>(dm.nnz_inc), "g32") : m_alloc(&tb.g_lu64, static_cast<size_t>(dm.nnz_inc), "g64");
     }
@@ -445,36 +509,55 @@ int32_t solve_scalar_linear_gpu_impl(
 
     while (total_iters < max_iters && res_norm > tol_abs) {
         const int m_cycle = static_cast<int>((std::min)(static_cast<int32_t>(kFgmresM), max_iters - total_iters));
-        k_scale_inv_dev_f64<<<grid_c, kBlockSize>>>(nc, d_r, tb.d_res_norm, tb.d_V);
         k_fgmres_init_cycle<<<1, 1>>>(kFgmresM, tb.d_res_norm, tb.d_g, tb.d_conv_step);
 
-        for (int j = 0; j < m_cycle; ++j) {
-            double *V_j = tb.d_V + static_cast<int64_t>(j) * nc, *Z_j = tb.d_Z + static_cast<int64_t>(j) * nc;
-            if (use_fp32) {
-                k_cast_vec<double, float><<<grid_c, kBlockSize>>>(nc, V_j, dm.work_f32[0]);
-                launch_precond<float>(precond_mode, dm, mat32, grid_c, tb.g_lu32, dm.work_f32[2], dm.work_f32[3],
-                    dm.work_f32[4], n_lines, tb.line_off, tb.line_cells, enable_thomas_lines, dm.work_f32[0], dm.work_f32[1]);
-                k_cast_vec<float, double><<<grid_c, kBlockSize>>>(nc, dm.work_f32[1], Z_j);
-            } else {
+        if (use_fp32) {
+            // GMRES-IR: inner Arnoldi + SpMV + Precond run 100% in FP32; outer residual & x-update in FP64
+            const double inner_tol = (std::max)(1e-4 * res_norm, tol_abs);
+            k_cast_scale_f64_to_f32<<<grid_c, kBlockSize>>>(nc, d_r, tb.d_res_norm, tb.d_V32);
+            float* d_w32 = dm.work_f32[0];
+            for (int j = 0; j < m_cycle; ++j) {
+                float *V_j = tb.d_V32 + static_cast<int64_t>(j) * nc, *Z_j = tb.d_Z32 + static_cast<int64_t>(j) * nc;
+                launch_precond<float>(precond_mode, dm, mat32, grid_c, tb.g_lu32, dm.work_f32[1], dm.work_f32[2],
+                    dm.work_f32[3], n_lines, tb.line_off, tb.line_cells, enable_thomas_lines, V_j, Z_j);
+                k_spmv_t<float><<<grid_c, kBlockSize>>>(mat32, Z_j, d_w32);
+                for (int i = 0; i <= j; ++i) {
+                    const float* V_i = tb.d_V32 + static_cast<int64_t>(i) * nc;
+                    double* h_ij = tb.d_H + i * kFgmresM + j;
+                    k_dot_partial_f32<<<grid_c, kBlockSize>>>(nc, d_w32, V_i, tb.d_part32);
+                    k_final_reduce_f32_dual<<<1, kBlockSize>>>(grid_c, tb.d_part32, tb.d_h32, h_ij, 0);
+                    k_axpy_neg_dev_f32<<<grid_c, kBlockSize>>>(nc, tb.d_h32, V_i, d_w32);
+                }
+                double* h_next = tb.d_H + (j + 1) * kFgmresM + j;
+                k_dot_partial_f32<<<grid_c, kBlockSize>>>(nc, d_w32, d_w32, tb.d_part32);
+                k_final_reduce_f32_dual<<<1, kBlockSize>>>(grid_c, tb.d_part32, tb.d_h32, h_next, 1);
+                k_scale_inv_dev_f32<<<grid_c, kBlockSize>>>(nc, d_w32, tb.d_h32, tb.d_V32 + static_cast<int64_t>(j + 1) * nc);
+                k_fgmres_givens_step<<<1, 1>>>(j, kFgmresM, tb.d_H, tb.d_cs, tb.d_sn, tb.d_g, inner_tol, tb.d_conv_step);
+            }
+            k_fgmres_backsolve<<<1, 1>>>(m_cycle, kFgmresM, tb.d_H, tb.d_g, tb.d_y, tb.d_conv_step, tb.d_used_iters);
+            k_gmres_ir_update_x64<<<grid_c, kBlockSize>>>(nc, tb.d_Z32, tb.d_y, tb.d_used_iters, tb.x64);
+        } else {
+            k_scale_inv_dev_f64<<<grid_c, kBlockSize>>>(nc, d_r, tb.d_res_norm, tb.d_V);
+            for (int j = 0; j < m_cycle; ++j) {
+                double *V_j = tb.d_V + static_cast<int64_t>(j) * nc, *Z_j = tb.d_Z + static_cast<int64_t>(j) * nc;
                 launch_precond<double>(precond_mode, dm, mat64, grid_c, tb.g_lu64, dm.work_f64[3], dm.work_f64[4],
                     dm.work_f64[5], n_lines, tb.line_off, tb.line_cells, enable_thomas_lines, V_j, Z_j);
+                k_spmv_t<double><<<grid_c, kBlockSize>>>(mat64, Z_j, d_w);
+                for (int i = 0; i <= j; ++i) {
+                    const double* V_i = tb.d_V + static_cast<int64_t>(i) * nc; double* h_ij = tb.d_H + i * kFgmresM + j;
+                    k_dot_partial_f64<<<grid_c, kBlockSize>>>(nc, d_w, V_i, tb.d_part);
+                    k_final_reduce_f64<<<1, kBlockSize>>>(grid_c, tb.d_part, h_ij, 0);
+                    k_axpy_neg_dev_f64<<<grid_c, kBlockSize>>>(nc, h_ij, V_i, d_w);
+                }
+                double* h_next = tb.d_H + (j + 1) * kFgmresM + j;
+                k_dot_partial_f64<<<grid_c, kBlockSize>>>(nc, d_w, d_w, tb.d_part);
+                k_final_reduce_f64<<<1, kBlockSize>>>(grid_c, tb.d_part, h_next, 1);
+                k_scale_inv_dev_f64<<<grid_c, kBlockSize>>>(nc, d_w, h_next, tb.d_V + static_cast<int64_t>(j + 1) * nc);
+                k_fgmres_givens_step<<<1, 1>>>(j, kFgmresM, tb.d_H, tb.d_cs, tb.d_sn, tb.d_g, tol_abs, tb.d_conv_step);
             }
-            k_spmv_t<double><<<grid_c, kBlockSize>>>(mat64, Z_j, d_w);
-            for (int i = 0; i <= j; ++i) {
-                const double* V_i = tb.d_V + static_cast<int64_t>(i) * nc; double* h_ij = tb.d_H + i * kFgmresM + j;
-                k_dot_partial_f64<<<grid_c, kBlockSize>>>(nc, d_w, V_i, tb.d_part);
-                k_final_reduce_f64<<<1, kBlockSize>>>(grid_c, tb.d_part, h_ij, 0);
-                k_axpy_neg_dev_f64<<<grid_c, kBlockSize>>>(nc, h_ij, V_i, d_w);
-            }
-            double* h_next = tb.d_H + (j + 1) * kFgmresM + j;
-            k_dot_partial_f64<<<grid_c, kBlockSize>>>(nc, d_w, d_w, tb.d_part);
-            k_final_reduce_f64<<<1, kBlockSize>>>(grid_c, tb.d_part, h_next, 1);
-            k_scale_inv_dev_f64<<<grid_c, kBlockSize>>>(nc, d_w, h_next, tb.d_V + static_cast<int64_t>(j + 1) * nc);
-            k_fgmres_givens_step<<<1, 1>>>(j, kFgmresM, tb.d_H, tb.d_cs, tb.d_sn, tb.d_g, tol_abs, tb.d_conv_step);
+            k_fgmres_backsolve<<<1, 1>>>(m_cycle, kFgmresM, tb.d_H, tb.d_g, tb.d_y, tb.d_conv_step, tb.d_used_iters);
+            k_fgmres_update_x<<<grid_c, kBlockSize>>>(nc, tb.d_Z, tb.d_y, tb.d_used_iters, tb.x64);
         }
-
-        k_fgmres_backsolve<<<1, 1>>>(m_cycle, kFgmresM, tb.d_H, tb.d_g, tb.d_y, tb.d_conv_step, tb.d_used_iters);
-        k_fgmres_update_x<<<grid_c, kBlockSize>>>(nc, tb.d_Z, tb.d_y, tb.d_used_iters, tb.x64);
         k_spmv_t<double><<<grid_c, kBlockSize>>>(mat64, tb.x64, d_ax);
         k_residual_f64<<<grid_c, kBlockSize>>>(nc, tb.rhs64, d_ax, d_r);
         k_dot_partial_f64<<<grid_c, kBlockSize>>>(nc, d_r, d_r, tb.d_part);

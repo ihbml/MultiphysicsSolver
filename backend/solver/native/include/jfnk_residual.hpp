@@ -92,7 +92,25 @@ inline WlsCellPrecomp build_wls_precomp(
             const int64_t p = mesh.faces.owner[sf], n = mesh.faces.neighbor[sf];
             const int64_t other = (p == i) ? n : p;
             if (other >= 0) {
-                if (region[static_cast<size_t>(other)] != 0) continue;
+                if (region[static_cast<size_t>(other)] != 0) {
+                    const Vec3 s = mesh.farea(f);
+                    const double s2 = std::max(norm2(s), 1e-30);
+                    const Vec3 df = mesh.fcenter(f) - xi;
+                    const Vec3 dm = s * (2.0 * dot(df, s) / s2);
+                    if (!body_force_active && norm2(dm) > 1e-30) {
+                        const double wp = 1.0 / norm2(dm);
+                        const double da[3]{dm.x, dm.y, dm.z};
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c < 3; ++c) ap[r][c] += wp * da[r] * da[c];
+                    }
+                    if (norm2(df) > 1e-30) {
+                        const double wu = 1.0 / norm2(df);
+                        const double da[3]{df.x, df.y, df.z};
+                        for (int r = 0; r < 3; ++r)
+                            for (int c = 0; c < 3; ++c) au[r][c] += wu * da[r] * da[c];
+                    }
+                    continue;
+                }
                 const Vec3 d = mesh.cell(other) - xi;
                 const double d2 = norm2(d);
                 if (d2 <= 1e-30) continue;
@@ -144,7 +162,9 @@ inline std::vector<ops::Vec3T<Scalar>> compute_wls_grad_t(
     const std::vector<WlsCellPrecomp::Mat3>& g_inv,
     const std::vector<Scalar>& field,
     const std::vector<int32_t>& region,
-    BcEval&& bc_eval
+    BcEval&& bc_eval,
+    ops::ScalarBcKind interface_bc = ops::ScalarBcKind::empty,
+    double interface_val = 0.0
 ) {
     std::vector<ops::Vec3T<Scalar>> grad(static_cast<size_t>(mesh.n_cells));
     std::atomic<bool> failed{false};
@@ -169,9 +189,23 @@ inline std::vector<ops::Vec3T<Scalar>> compute_wls_grad_t(
                 Vec3 delta{};
                 Scalar dv = Scalar(0.0);
                 if (other >= 0) {
-                    if (region[static_cast<size_t>(other)] != 0) continue;
-                    delta = mesh.cell(other) - xi;
-                    dv = field[static_cast<size_t>(other)] - phi_i;
+                    if (region[static_cast<size_t>(other)] != 0) {
+                        if (interface_bc == ops::ScalarBcKind::dirichlet) {
+                            delta = mesh.fcenter(f) - xi;
+                            dv = Scalar(interface_val) - phi_i;
+                        } else if (interface_bc == ops::ScalarBcKind::neumann_zero || interface_bc == ops::ScalarBcKind::symmetry) {
+                            const Vec3 s = mesh.farea(f);
+                            const double s2 = std::max(norm2(s), 1e-30);
+                            const Vec3 df = mesh.fcenter(f) - xi;
+                            delta = s * (2.0 * dot(df, s) / s2);
+                            dv = Scalar(0.0);
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        delta = mesh.cell(other) - xi;
+                        dv = field[static_cast<size_t>(other)] - phi_i;
+                    }
                 } else {
                     Scalar bc_v = phi_i;
                     const ops::ScalarBcKind kind = bc_eval(f, phi_i, bc_v);
@@ -278,10 +312,11 @@ inline void evaluate_coupled_residual_t(
         };
     };
 
-    const auto gp = compute_wls_grad_t<Scalar>(mesh, wls.g_inv_p, pv, region, p_bc);
-    const auto gux = compute_wls_grad_t<Scalar>(mesh, wls.g_inv_u, ux, region, u_bc(0));
-    const auto guy = compute_wls_grad_t<Scalar>(mesh, wls.g_inv_u, uy, region, u_bc(1));
-    const auto guz = compute_wls_grad_t<Scalar>(mesh, wls.g_inv_u, uz, region, u_bc(2));
+    const ops::ScalarBcKind p_iface_bc = body_force_active ? ops::ScalarBcKind::empty : ops::ScalarBcKind::neumann_zero;
+    const auto gp = compute_wls_grad_t<Scalar>(mesh, wls.g_inv_p, pv, region, p_bc, p_iface_bc);
+    const auto gux = compute_wls_grad_t<Scalar>(mesh, wls.g_inv_u, ux, region, u_bc(0), ops::ScalarBcKind::dirichlet, 0.0);
+    const auto guy = compute_wls_grad_t<Scalar>(mesh, wls.g_inv_u, uy, region, u_bc(1), ops::ScalarBcKind::dirichlet, 0.0);
+    const auto guz = compute_wls_grad_t<Scalar>(mesh, wls.g_inv_u, uz, region, u_bc(2), ops::ScalarBcKind::dirichlet, 0.0);
 
     residual_out.assign(static_cast<size_t>(n_cells) * 4, Scalar(0.0));
     std::atomic<bool> failed{false};

@@ -291,3 +291,27 @@ class RadiationChtSolver:
             out["radiosity"] = j_rad
             out["q_net"] = q_net
         return out
+
+
+def verify_gpu_radiation_parity(mode: int = -1) -> Tuple[float, float, float]:
+    """Run CUDA vs CPU parity verification for S2S BVH (0), Wavefront-fvDOM (1), P1 (2), CHT (3), or all (-1)."""
+    dll = get_solver_dll(strict_native=True)
+    assert dll is not None
+    dll.cfd_solver_verify_gpu_radiation_parity.restype = ctypes.c_int32
+    dll.cfd_solver_verify_gpu_radiation_parity.argtypes = [
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    max_err = ctypes.c_double(0.0)
+    cpu_ms = ctypes.c_double(0.0)
+    gpu_ms = ctypes.c_double(0.0)
+    rc = dll.cfd_solver_verify_gpu_radiation_parity(
+        ctypes.c_int32(int(mode)),
+        ctypes.byref(max_err),
+        ctypes.byref(cpu_ms),
+        ctypes.byref(gpu_ms),
+    )
+    _raise_on_status(dll, int(rc))
+    return float(max_err.value), float(cpu_ms.value), float(gpu_ms.value)

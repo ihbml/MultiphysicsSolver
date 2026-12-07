@@ -602,6 +602,13 @@ CFD_SOLVER_API int32_t cfd_solver_compute_s2s_viewfactors(
     double* q_net_out
 );
 
+CFD_SOLVER_API int32_t cfd_solver_verify_gpu_radiation_parity(
+    int32_t mode,
+    double* max_err_out,
+    double* cpu_ms_out,
+    double* gpu_ms_out
+);
+
 #ifdef __cplusplus
 }
 #endif

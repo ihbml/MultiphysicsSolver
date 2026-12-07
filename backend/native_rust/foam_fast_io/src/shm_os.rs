@@ -5,8 +5,10 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
 pub const SHM_MAGIC: [u8; 8] = *b"CFDFLD03";
-pub const SHM_VERSION: u32 = 2;
+pub const SHM_VERSION: u32 = 3;
 pub const SHM_MAX_FIELDS: usize = 16;
+pub const SHM_MAX_READERS: usize = 8;
+pub const SHM_LEASE_TIMEOUT_MS: u64 = 5_000;
 pub const SHM_DTYPE_F32: u32 = 0;
 pub const SHM_DTYPE_F64: u32 = 1;
 
@@ -68,6 +70,13 @@ pub struct ShmRingHeader {
     pub _pad: [u8; 8],
 }
 
+#[repr(C, align(16))]
+pub struct ShmReaderLease {
+    pub pid: AtomicU32,
+    pub slot_idx: AtomicU32,
+    pub lease_ms: AtomicU64,
+}
+
 #[repr(C, align(64))]
 pub struct ShmSlotHeader {
     pub seq: AtomicU64,
@@ -94,14 +103,32 @@ pub struct ShmFieldEntry {
 }
 
 pub const HEADER_SIZE: usize = std::mem::size_of::<ShmRingHeader>();
+pub const LEASE_SIZE: usize = std::mem::size_of::<ShmReaderLease>();
+pub const LEASE_TABLE_SIZE: usize = SHM_MAX_READERS * LEASE_SIZE;
+pub const RING_META_SIZE: usize = HEADER_SIZE + LEASE_TABLE_SIZE;
 pub const SLOT_HEADER_SIZE: usize = std::mem::size_of::<ShmSlotHeader>();
 pub const FIELD_ENTRY_SIZE: usize = std::mem::size_of::<ShmFieldEntry>();
 pub const SLOT_META_SIZE: usize = SLOT_HEADER_SIZE + SHM_MAX_FIELDS * FIELD_ENTRY_SIZE;
 
 const _: () = assert!(HEADER_SIZE == 64);
+const _: () = assert!(LEASE_SIZE == 16);
+const _: () = assert!(LEASE_TABLE_SIZE == 128);
+const _: () = assert!(RING_META_SIZE == 192);
+const _: () = assert!(RING_META_SIZE % 64 == 0);
 const _: () = assert!(SLOT_HEADER_SIZE == 64);
 const _: () = assert!(FIELD_ENTRY_SIZE == 48);
 const _: () = assert!(SLOT_META_SIZE % 64 == 0);
+
+pub fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn current_pid() -> u32 {
+    std::process::id()
+}
 
 pub fn sanitize_shm_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
@@ -154,6 +181,31 @@ pub mod os_shm {
         ) -> *mut c_void;
         fn UnmapViewOfFile(base_addr: *const c_void) -> i32;
         fn CloseHandle(obj: Handle) -> i32;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if pid == current_pid() {
+            return true;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE
+        }
     }
 
     pub struct Mapping {
@@ -246,6 +298,23 @@ pub mod os_shm {
         fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
         fn munmap(addr: *mut c_void, len: usize) -> i32;
         fn close(fd: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        if pid == current_pid() {
+            return true;
+        }
+        unsafe {
+            if kill(pid as i32, 0) == 0 {
+                true
+            } else {
+                std::io::Error::last_os_error().raw_os_error() == Some(1)
+            }
+        }
     }
 
     pub struct Mapping {

@@ -41,6 +41,7 @@ from backend.solver.radiation_cht import (
     RadiationModel,
     SolverChtConfigC,
     SolverRadiationConfigC,
+    verify_gpu_radiation_parity,
 )
 from backend.solver.solver_ex import (
     ContinuumConfig,
@@ -107,4 +108,5 @@ __all__ = [
     "save_hardware_profile",
     "trace_streamlines",
     "verify_cuda_parity",
+    "verify_gpu_radiation_parity",
 ]

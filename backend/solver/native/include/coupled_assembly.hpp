@@ -102,19 +102,22 @@ inline void assemble_coupled_defect_system(
         return ops::ScalarBcKind::neumann_zero;
     };
 
+    const ops::ScalarBcKind p_iface_bc = (enable_mrf || cfg.beta_thermal != 0.0)
+        ? ops::ScalarBcKind::empty
+        : ops::ScalarBcKind::neumann_zero;
     const std::vector<Vec3> gp = cfg.use_wls_grad
-        ? ops::compute_gradients_wls(mesh, p, p_bc_eval, region.data(), 0)
+        ? ops::compute_gradients_wls(mesh, p, p_bc_eval, region.data(), 0, p_iface_bc)
         : ops::compute_gradients_gg(mesh, p, [&](int64_t f, double pv) {
             double ov = pv;
             p_bc_eval(f, pv, ov);
             return ov;
         }, region.data(), 0);
-    const std::vector<Vec3> gux = ops::compute_gradients_wls(mesh, ux, u_bc_eval(0), region.data(), 0);
-    const std::vector<Vec3> guy = ops::compute_gradients_wls(mesh, uy, u_bc_eval(1), region.data(), 0);
-    const std::vector<Vec3> guz = ops::compute_gradients_wls(mesh, uz, u_bc_eval(2), region.data(), 0);
+    const std::vector<Vec3> gux = ops::compute_gradients_wls(mesh, ux, u_bc_eval(0), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
+    const std::vector<Vec3> guy = ops::compute_gradients_wls(mesh, uy, u_bc_eval(1), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
+    const std::vector<Vec3> guz = ops::compute_gradients_wls(mesh, uz, u_bc_eval(2), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
     std::vector<Vec3> gt;
     if constexpr (B == 5) {
-        gt = ops::compute_gradients_wls(mesh, temp, t_bc_eval);
+        gt = ops::compute_gradients_wls(mesh, temp, t_bc_eval, region.data(), -2, ops::ScalarBcKind::empty);
     }
 
     linear::BSR<B> bsr_steady = linear::BSR<B>::from_sparsity(sparsity);
@@ -521,7 +524,7 @@ inline void update_coupled_face_mass(
         if (body_force) return ops::ScalarBcKind::empty;
         ov = p_i;
         return ops::ScalarBcKind::neumann_zero;
-    }, region.data(), 0);
+    }, region.data(), 0, body_force ? ops::ScalarBcKind::empty : ops::ScalarBcKind::neumann_zero);
 
     const bool use_nonorth = (cfg.enable_nonorth_corr != 0);
     std::vector<Vec3> gux, guy, guz;
@@ -546,9 +549,9 @@ inline void update_coupled_face_mass(
                 return ops::ScalarBcKind::neumann_zero;
             };
         };
-        gux = ops::compute_gradients_wls(mesh, ux, u_bc_eval(0), region.data(), 0);
-        guy = ops::compute_gradients_wls(mesh, uy, u_bc_eval(1), region.data(), 0);
-        guz = ops::compute_gradients_wls(mesh, uz, u_bc_eval(2), region.data(), 0);
+        gux = ops::compute_gradients_wls(mesh, ux, u_bc_eval(0), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
+        guy = ops::compute_gradients_wls(mesh, uy, u_bc_eval(1), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
+        guz = ops::compute_gradients_wls(mesh, uz, u_bc_eval(2), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0);
     }
 
     for (int64_t f = 0; f < n_faces; ++f) {

@@ -225,7 +225,7 @@ int32_t run_flow_ex_impl(
                 return ov;
             };
             return (cfg.use_wls_grad != 0)
-                ? ops::compute_gradients_wls(mesh, fld, bc, region.data(), 0)
+                ? ops::compute_gradients_wls(mesh, fld, bc, region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0)
                 : ops::compute_gradients_gg(mesh, fld, gg_bc, region.data(), 0);
         };
         auto compute_p_grad = [&](const std::vector<double>& pf) {
@@ -248,7 +248,7 @@ int32_t run_flow_ex_impl(
                 return ov;
             };
             return (cfg.use_wls_grad != 0)
-                ? ops::compute_gradients_wls(mesh, pf, bc, region.data(), 0)
+                ? ops::compute_gradients_wls(mesh, pf, bc, region.data(), 0, ops::ScalarBcKind::neumann_zero)
                 : ops::compute_gradients_gg(mesh, pf, gg_bc, region.data(), 0);
         };
 

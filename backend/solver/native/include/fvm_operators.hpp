@@ -149,7 +149,9 @@ inline std::vector<Vec3> compute_gradients_wls(
     const std::vector<double>& field,
     BcEval&& bc_eval,
     const int32_t* cell_region = nullptr,
-    int32_t active_region = -1
+    int32_t active_region = -1,
+    ScalarBcKind interface_bc = ScalarBcKind::empty,
+    double interface_val = 0.0
 ) {
     std::vector<Vec3> grad(static_cast<size_t>(mesh.n_cells));
     std::atomic<bool> failed{false};
@@ -178,11 +180,27 @@ inline std::vector<Vec3> compute_gradients_wls(
                 Vec3 delta{};
                 double dv = 0.0;
                 if (other >= 0) {
-                    if (active_region >= 0 && cell_region && cell_region[other] != active_region) {
-                        continue;
+                    const bool cross_region = cell_region && (
+                        (active_region >= 0 && cell_region[other] != active_region) ||
+                        (active_region == -2 && cell_region[other] != cell_region[i])
+                    );
+                    if (cross_region) {
+                        if (interface_bc == ScalarBcKind::dirichlet) {
+                            delta = mesh.fcenter(f) - xi;
+                            dv = interface_val - phi_i;
+                        } else if (interface_bc == ScalarBcKind::symmetry || interface_bc == ScalarBcKind::neumann_zero) {
+                            const Vec3 s = mesh.farea(f);
+                            const double s2 = std::max(norm2(s), 1e-30);
+                            const Vec3 df = mesh.fcenter(f) - xi;
+                            delta = s * (2.0 * dot(df, s) / s2);
+                            dv = 0.0;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        delta = mesh.cell(other) - xi;
+                        dv = field[static_cast<size_t>(other)] - phi_i;
                     }
-                    delta = mesh.cell(other) - xi;
-                    dv = field[static_cast<size_t>(other)] - phi_i;
                 } else {
                     double bc_val = phi_i;
                     const ScalarBcKind kind = bc_eval(f, phi_i, bc_val);

@@ -1,9 +1,11 @@
 //! shm_ring.rs - Cross-Process OS Shared-Memory CFDFLD03 Multi-Field Triple-Buffer SPMC Ring.
 
 use crate::shm_os::{
-    align_up_64, align_up_8, crc32c, crc32c_update, os_shm, sanitize_shm_name, ShmFieldEntry,
-    ShmRingHeader, ShmSlotHeader, FIELD_ENTRY_SIZE, HEADER_SIZE, SHM_DTYPE_F32, SHM_DTYPE_F64,
-    SHM_MAGIC, SHM_MAX_FIELDS, SHM_VERSION, SLOT_HEADER_SIZE, SLOT_META_SIZE,
+    align_up_64, align_up_8, crc32c, crc32c_update, current_pid, now_epoch_ms, os_shm,
+    sanitize_shm_name, ShmFieldEntry, ShmReaderLease, ShmRingHeader, ShmSlotHeader,
+    FIELD_ENTRY_SIZE, HEADER_SIZE, RING_META_SIZE, SHM_DTYPE_F32, SHM_DTYPE_F64,
+    SHM_LEASE_TIMEOUT_MS, SHM_MAGIC, SHM_MAX_FIELDS, SHM_MAX_READERS, SHM_VERSION,
+    SLOT_HEADER_SIZE, SLOT_META_SIZE,
 };
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
@@ -23,6 +25,33 @@ fn decode_field_name(buf: &[u8; 16]) -> &str {
     std::str::from_utf8(&buf[..end]).unwrap_or("")
 }
 
+struct LeaseGuard<'a> {
+    ring: &'a ShmFieldRing,
+    lease_idx: Option<usize>,
+    slot_idx: usize,
+    my_pid: u32,
+}
+
+impl<'a> Drop for LeaseGuard<'a> {
+    fn drop(&mut self) {
+        if let Some(li) = self.lease_idx {
+            let lease = &unsafe { self.ring.lease_table() }[li];
+            lease.slot_idx.store(u32::MAX, Ordering::Release);
+            lease.lease_ms.store(0, Ordering::Release);
+            let _ = lease.pid.compare_exchange(
+                self.my_pid,
+                0,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        } else {
+            unsafe { self.ring.slot_header(self.slot_idx) }
+                .readers
+                .fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
 pub struct ShmFieldRing {
     mapping: os_shm::Mapping,
     is_owner: bool,
@@ -36,7 +65,7 @@ impl ShmFieldRing {
         }
         let aligned_payload = align_up_64(slot_payload_bytes);
         let slot_stride = align_up_64(SLOT_META_SIZE + aligned_payload);
-        let total_bytes = HEADER_SIZE + 3 * slot_stride;
+        let total_bytes = RING_META_SIZE + 3 * slot_stride;
         let mapping = os_shm::create(&clean, total_bytes)?;
 
         unsafe {
@@ -50,6 +79,15 @@ impl ShmFieldRing {
             hdr.latest_slot = AtomicU64::new(0);
             hdr.has_published = AtomicU64::new(0);
             hdr.total_bytes = total_bytes as u64;
+            let leases = std::slice::from_raw_parts(
+                mapping.ptr.as_ptr().add(HEADER_SIZE) as *const ShmReaderLease,
+                SHM_MAX_READERS,
+            );
+            for lease in leases {
+                lease.pid.store(0, Ordering::Relaxed);
+                lease.slot_idx.store(u32::MAX, Ordering::Relaxed);
+                lease.lease_ms.store(0, Ordering::Relaxed);
+            }
         }
         fence(Ordering::SeqCst);
         Ok(Self { mapping, is_owner: true })
@@ -71,9 +109,61 @@ impl ShmFieldRing {
     }
 
     #[inline]
+    unsafe fn lease_table(&self) -> &[ShmReaderLease] {
+        std::slice::from_raw_parts(
+            self.mapping.ptr.as_ptr().add(HEADER_SIZE) as *const ShmReaderLease,
+            SHM_MAX_READERS,
+        )
+    }
+
+    fn acquire_reader_lease(&self, slot_idx: usize) -> LeaseGuard<'_> {
+        let my_pid = current_pid();
+        let now = now_epoch_ms();
+        let leases = unsafe { self.lease_table() };
+        for (li, lease) in leases.iter().enumerate() {
+            if lease.pid.compare_exchange(0, my_pid, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                lease.lease_ms.store(now, Ordering::Release);
+                lease.slot_idx.store(slot_idx as u32, Ordering::Release);
+                fence(Ordering::SeqCst);
+                return LeaseGuard { ring: self, lease_idx: Some(li), slot_idx, my_pid };
+            }
+        }
+        // Fallback when all SHM_MAX_READERS lease entries are concurrently occupied
+        unsafe { self.slot_header(slot_idx) }.readers.fetch_add(1, Ordering::AcqRel);
+        fence(Ordering::SeqCst);
+        LeaseGuard { ring: self, lease_idx: None, slot_idx, my_pid }
+    }
+
+    fn reclaim_stale_and_count_readers(&self, target_slot: usize) -> u32 {
+        let now = now_epoch_ms();
+        let mut active = unsafe { self.slot_header(target_slot) }.readers.load(Ordering::Acquire);
+        let leases = unsafe { self.lease_table() };
+        for lease in leases {
+            let pid = lease.pid.load(Ordering::Acquire);
+            if pid == 0 {
+                continue;
+            }
+            let lslot = lease.slot_idx.load(Ordering::Acquire);
+            let lms = lease.lease_ms.load(Ordering::Acquire);
+            let expired = lms > 0 && now.saturating_sub(lms) > SHM_LEASE_TIMEOUT_MS;
+            if expired || !os_shm::is_pid_alive(pid) {
+                if lease.pid.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    lease.slot_idx.store(u32::MAX, Ordering::Release);
+                    lease.lease_ms.store(0, Ordering::Release);
+                }
+                continue;
+            }
+            if lslot == target_slot as u32 {
+                active += 1;
+            }
+        }
+        active
+    }
+
+    #[inline]
     unsafe fn slot_base(&self, slot_idx: usize) -> *mut u8 {
         let stride = self.header().slot_stride_bytes as usize;
-        self.mapping.ptr.as_ptr().add(HEADER_SIZE + slot_idx * stride)
+        self.mapping.ptr.as_ptr().add(RING_META_SIZE + slot_idx * stride)
     }
 
     #[inline]
@@ -122,7 +212,7 @@ impl ShmFieldRing {
                 if published && idx == latest {
                     continue;
                 }
-                if unsafe { self.slot_header(idx) }.readers.load(Ordering::Acquire) == 0 {
+                if self.reclaim_stale_and_count_readers(idx) == 0 {
                     chosen = Some(idx);
                     break;
                 }
@@ -137,7 +227,7 @@ impl ShmFieldRing {
         let slot_idx = match chosen {
             Some(i) => i,
             None => (0..3)
-                .find(|&i| unsafe { self.slot_header(i) }.readers.load(Ordering::Acquire) == 0)
+                .find(|&i| self.reclaim_stale_and_count_readers(i) == 0)
                 .ok_or_else(|| "All 3 SHM slots pinned by readers".to_string())?,
         };
 
@@ -233,12 +323,10 @@ impl ShmFieldRing {
                 continue;
             }
             let sh = unsafe { self.slot_header(idx) };
-            sh.readers.fetch_add(1, Ordering::AcqRel);
-            fence(Ordering::SeqCst);
+            let _lease = self.acquire_reader_lease(idx);
 
             let seq1 = sh.seq.load(Ordering::Acquire);
             if seq1 == 0 || seq1 % 2 != 0 {
-                sh.readers.fetch_sub(1, Ordering::Release);
                 std::hint::spin_loop();
                 continue;
             }
@@ -277,7 +365,7 @@ impl ShmFieldRing {
 
             fence(Ordering::SeqCst);
             let seq2 = sh.seq.load(Ordering::Acquire);
-            sh.readers.fetch_sub(1, Ordering::Release);
+            drop(_lease);
             if seq1 == seq2 && meta_crc == expected_crc {
                 return read_res;
             }
@@ -296,11 +384,9 @@ impl ShmFieldRing {
                 continue;
             }
             let sh = unsafe { self.slot_header(idx) };
-            sh.readers.fetch_add(1, Ordering::AcqRel);
-            fence(Ordering::SeqCst);
+            let _lease = self.acquire_reader_lease(idx);
             let seq1 = sh.seq.load(Ordering::Acquire);
             if seq1 == 0 || seq1 % 2 != 0 {
-                sh.readers.fetch_sub(1, Ordering::Release);
                 continue;
             }
             let entries = unsafe { self.slot_entries(idx) };
@@ -312,7 +398,7 @@ impl ShmFieldRing {
             let (step, time) = (sh.step_id, sh.sim_time);
             fence(Ordering::SeqCst);
             let seq2 = sh.seq.load(Ordering::Acquire);
-            sh.readers.fetch_sub(1, Ordering::Release);
+            drop(_lease);
             if seq1 == seq2 {
                 return Some((step, time, list));
             }
@@ -532,5 +618,41 @@ mod tests {
         let (_st2, _tm2, len2, comps2) = reader.read_field_typed("U", SHM_DTYPE_F64, &mut out).unwrap().expect("read U");
         assert_eq!((len2, comps2), (6, 3));
         assert_eq!(out, u_bytes);
+    }
+
+    #[test]
+    fn test_shm_crash_lease_reclaims_dead_pid() {
+        let shm_name = format!("unit_test_crash_lease_{}", std::process::id());
+        let mut writer = ShmFieldRing::create(&shm_name, 4096).expect("create shm");
+
+        // Simulate 3 crashed readers pinning all 3 slots with a non-existent PID
+        let dead_pid: u32 = 999_999_991;
+        let now = now_epoch_ms();
+        {
+            let leases = unsafe { writer.lease_table() };
+            for s in 0..3 {
+                leases[s].pid.store(dead_pid, Ordering::Release);
+                leases[s].slot_idx.store(s as u32, Ordering::Release);
+                leases[s].lease_ms.store(now, Ordering::Release);
+            }
+        }
+
+        // Writer must reclaim the dead PID leases and publish without wedging
+        let slot = writer.begin_publish(1, 0.1).expect("reclaim dead PID leases");
+        let vals = [42.0_f64, 43.0_f64];
+        let raw = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 8) };
+        writer.append_field_bytes(slot, "T", SHM_DTYPE_F64, 1, 2, raw).expect("append T");
+        writer.commit_publish(slot).expect("commit");
+
+        // Verify all 3 dead leases are cleared after a few publishes
+        for step in 2..=6 {
+            let s = writer.begin_publish(step, step as f64 * 0.1).expect("publish after reclaim");
+            writer.append_field_bytes(s, "T", SHM_DTYPE_F64, 1, 2, raw).expect("append");
+            writer.commit_publish(s).expect("commit");
+        }
+        let leases = unsafe { writer.lease_table() };
+        for s in 0..3 {
+            assert_eq!(leases[s].pid.load(Ordering::Acquire), 0);
+        }
     }
 }

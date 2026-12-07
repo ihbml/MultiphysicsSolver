@@ -1,6 +1,7 @@
 #include "cfd_solver_abi.h"
 #include "fvm_operators.hpp"
 #include "gpu_linear_solver.hpp"
+#include "gpu_radiation.hpp"
 #include "insitu_postproc.hpp"
 #include "solver_backend.hpp"
 
@@ -723,6 +724,17 @@ CFD_SOLVER_API int32_t cfd_solver_compute_s2s_viewfactors(
             n_surfaces, vert_offsets, verts_xyz, inward_normals, areas,
             emissivities, temperatures, enable_sinkhorn, vf_out, radiosity_out, q_net_out
         );
+    } catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
+      catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
+      catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_verify_gpu_radiation_parity(
+    int32_t mode, double* max_err_out, double* cpu_ms_out, double* gpu_ms_out
+) {
+    try {
+        g_last_solver_error.clear();
+        return cfd_solver::verify_gpu_radiation_parity_impl(mode, max_err_out, cpu_ms_out, gpu_ms_out);
     } catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
       catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }
       catch (...) { g_last_solver_error = "unknown native exception"; return CFD_SOLVER_EXCEPTION_OR_OOM; }
