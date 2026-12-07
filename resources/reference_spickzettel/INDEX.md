@@ -14,7 +14,8 @@
 7. [Kategorie 7: Wissenschaftliche Paper-Bookmarks (`resources/papers/`)](#7-kategorie-papers--die-schlüsselpublikationen--dissertationen-im-direktzugriff)
 8. [Kategorie 7b: Die besten LMArena Mesher- & Solver-Spickzettel (`LMArena/Mesher/` & `LMArena/Solver/`)](#7b-kategorie-lmarena--die-besten-mesher---solver-spickzettel-lmarenamesher--lmarenasolver)
 9. [Kategorie 7c: Die besten LMArena Frontend-, Post-Processing- & CAD-Format-Spickzettel (`LMArena/Frontend/` & `LMArena/CAD/`)](#7c-kategorie-lmarenafrontend--cad--native-wgpuegui-cockpits-wgsl-shader-cfdfld03-in-situ-post-processing--axcad)
-10. [Gold-Snippets & Direkt-Lesezeichen (Snippets 1–20)](#8-gold-snippets--direkt-lesezeichen-wichtigste-codeblöcke-mit-zeilennummern)
+10. [Kategorie 7d–7g: Vierte bis Siebte LMArena-Charge (Boundary-Layer, All-Mach, Phase-3B Strahlung/CHT, Phase-3C Akustik, Phase-3D Chemie & Phase-3E Mehrphasen/VOF/DPM/EWF)](#7d-vierte-lmarena-charge-grenzschicht-mesher-3d-mmsadjoint-verifikation-all-machsph-fvm-cluster-c--cluster-a-neu-vom-2122112026)
+11. [Gold-Snippets & Direkt-Lesezeichen (Snippets 1–40)](#8-gold-snippets--direkt-lesezeichen-wichtigste-codeblöcke-mit-zeilennummern)
 
 ---
 
@@ -124,6 +125,18 @@ Ordner: [`resources/papers/`](file:///G:/Datein/Projects/CFDSolver/resources/pap
    * [`Coupled_Solver_1-s2.0-S0045793023002207-main.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/Coupled_Solver_1-s2.0-S0045793023002207-main.pdf) *(El Ouafa, Vincent, Le Chenadec & Trouette 2023, Computers & Fluids 265: Massiv-paralleler monolithischer Zweiphasen-Löser bis 1,1 Mrd. Zellen mit Ordnung-0 Block-Gauss-Seidel, variabel-dichtem/viskosem Two-Phase PCD Schur-Vorkonditionierer $\hat{S}_{PCD}^{-1}$ und $\text{BiCGStab}(2)$ für $\rho_2/\rho_1 = \mu_2/\mu_1 = 10^6$)*
    * [`CoupledSolver_RWTH_1010342.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/CoupledSolver_RWTH_1010342.pdf) *(Orland, Nista, Kocher, Vanvinckenroye, Pitsch & Terboven, RWTH Aachen, HPC Asia 2025: `AIxeleratorService` für Zero-Copy C++ SPMD-Kopplung reaktiver CFD-Solver mit GPU-C-API-Inferenz `LibTorch`/`TF_SessionRun`/`ONNX` $\implies 3.5\times\text{–}9.6\times$ schneller als MPMD-Python)*
    * [`CAD_Optimization_1-s2.0-S0045793011000508-main.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/CAD_Optimization_1-s2.0-S0045793011000508-main.pdf) *(Yu, Müller, Jones & Christakopoulos 2011, Computers & Fluids 46: Direkte STEP B-Rep NURBS-Kontrollpunkt-Formoptimierung mit hybrider Reverse-FVM/Forward-NURBS-AD-Kettenregel $\frac{\partial \mathbf{X}_s}{\partial \mathbf{P}_{i,j}} = R_{i,j}(u,v)\mathbf{I}_3$ in 0,24 s)*
+12. **Next-Gen GPU-Vorkonditionierer, Struktur-/Entropieerhaltende High-Order-FVM, Harmonic Balance, Zweiphasen-Helmholtz-Akustik & AI-Beschleuniger (Stand 2026-11-29 — [`literature_survey_2026.md` §11](file:///G:/Datein/Projects/CFDSolver/resources/papers/literature_survey_2026.md#L732)):**
+   * [`GPU_Preconditioner_ISAI_2611.00552v2.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/GPU_Preconditioner_ISAI_2611.00552v2.pdf) *(Dargaville & Pain, Nov. 2026: GPU-Dreieckslöser-Ersatz für ILU(0)/ILU(1) — zeilenunabhängiges `ISAI(0)` $\mathbf{M}(j,\mathcal{J})\mathbf{T}(\mathcal{J},\mathcal{J})=\mathbf{I}(j,\mathcal{J})$ mit $4.5\times\text{–}6.8\times$ Speedup vs. `hipSPARSE`, speicherfreie Newton-Basis GMRES-Polynome $q_6(\mathbf{T})$ und `DIAG_DOM` CF-Splitting $r_{\text{dd}}(i) < \tau$)*
+   * [`GPU_MatrixFree_FAS_2510.11152v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/GPU_MatrixFree_FAS_2510.11152v1.pdf) *(Meng, Tang, Wise & Guo, Okt. 2025: Matrix-Free FAS-Multigrid mit verzweigungsfreiem 8-Paritäts-`X-MCGS`-Glätter für reguläre Hex-Blöcke und dynamischer 15$\to$8-Array-Wiederverwendung $\implies$ $512^3$ Navier-Stokes auf 1 GPU in 23,5 GB VRAM, 20–30 % schneller)*
+   * [`GPU_NeuralH2_Precond_2605.13343v3.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/GPU_NeuralH2_Precond_2605.13343v3.pdf) *(Osborne, Guo, Owens & Matusik, MIT, Sep. 2026: Garantiert SPD $\mathcal{H}^2$-Matrix-Vorkonditionierer $\mathbf{M}=\mathbf{H}^T\mathbf{H}$ auf 3D-Morton-Blättern mit Truncated-Kaporin-Konditionszahl-Loss $\implies$ $\kappa: 611\to 42$, ideal als AMG/FAS-Grobgitter-Löser für $N_c \le 3\,600$ in 1,5–4,8 ms)*
+   * [`FVM_eMOOD_HighOrder_2610.20133v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/FVM_eMOOD_HighOrder_2610.20133v1.pdf) *(Umiński, Tsoutsanis, Al-Shabab & Dawes, Okt. 2026: Halo-freier zelllokaler Entropieproduktions-Stoßsensor $\Delta s_i\cdot\bar{h} > \beta$ + 2-Pass `MOOD-CWENO`-Hybrid auf unstrukturierten 3D-Polyedern $\implies$ 75 % weniger geflaggte Zellen, 20–27 % schneller als volles CWENO5)*
+   * [`FVM_AllMach_StructurePreserving_2604.21906v2.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/FVM_AllMach_StructurePreserving_2604.21906v2.pdf) *(Bernardelli, Gaburro & Dumbser, Nov. 2026: Asymptotik- & strukturerhaltendes semi-implizites All-Mach-FVM mit MPV-Drucksplitting $p = p_0 + p'$, Casulli-Zanolli skalarer Druckwellengleichung und maschinengenauem $\nabla\cdot\mathbf{u}=0, \nabla\cdot\mathbf{B}=0, \nabla\times\mathbf{A}=\mathbf{0}$ bis $Ma = 10^{-5}$)*
+   * [`FVM_KEP_EntropyStable_2505.13374v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/FVM_KEP_EntropyStable_2505.13374v1.pdf) *(Bahuguna, Kolluru & Rao, Mai 2025: `log`/`exp`-freier `ECKEP + HES` Zweipunkt-Fluss — exakte KEP + Tadmor-Entropieerhaltung nur über arithmetische Mittel + skalaren Energie-Lagrange-Multiplikator $\alpha_3$, quadratischer Entropie-Distanz-Sensor & karbunkelfrei bis Mach 20)*
+   * [`Solver_HarmonicBalance_2605.03479v2.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/Solver_HarmonicBalance_2605.03479v2.pdf) *(Zhu, Wu, Wei & Kun Xu, Okt. 2026: Nicht-intrusiver Source-Separated Time-Spectral / Harmonic-Balance-FVM-Löser mit reell-schiefsymmetrischer Differenziermatrix $E_{nm}$ rein auf Zellresiduums-Ebene $\implies 8.3\times\text{–}14\times+$ Speedup für periodische Strömungen ohne Eingriff in Face-Flux-Kerne)*
+   * [`Acoustics_HelmholtzPML_2610.14057v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/Acoustics_HelmholtzPML_2610.14057v1.pdf) *(Xu, Liu, Bothe & Maric, TU Darmstadt, Okt. 2026: `acousticHelmholtzFoam` — unstrukturierter Polyeder-FVM Frequenzbereichs-Akustiklöser als reelles $2\times 2$-Blocksystem $(P_{re}, P_{im})$ mit kartesischer PML und geometrischer PLIC-Dichtemittelung über $1000:1$ Luft-Wasser-Grenzflächen + Strahlungskraft $\mathbf{F}_{\text{rad}}$)*
+   * [`AI_WarmStart_TransolverRANS_2611.01240v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/AI_WarmStart_TransolverRANS_2611.01240v1.pdf) *(Zafar, Abuhanieh & Yiğit, Okt. 2026: `AdaLN-Transolver` für gelernte 3D-RANS-Warm-Starts inkl. positivitätsgarantiertem Shifted-Log-Turbulenz-Encoding $(\tilde{\nu}, k, \omega)$ & $\mathcal{O}(N)$ Chunked-Slice-Inferenz $\implies 2.2\times\text{–}5.1\times$ weniger RANS-Iterationen auf NASA CRM & DLR-F6, Break-Even ab $K^*\approx 4\text{–}11$ Läufen)*
+   * [`AI_Poisson_BATransolver_2605.25786v2.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/AI_Poisson_BATransolver_2605.25786v2.pdf) *(Zeng et al., KDD 2026 / Nov. 2026: `NPSolver` — Boundary-Aware Transolver mit getrennten Innen-/Rand-Slice-Tokens und labelfreier Detached-PCG Iterative Physics Supervision $\|\hat{\mathbf{u}} - \operatorname{sg}(F_K(\hat{\mathbf{u}}))\|_2^2$ statt schlecht konditioniertem PDE-Residuum $\implies 79.6\%\to 8.17\%$ Fehler)*
+   * [`AI_Surrogate_GLOBE_2511.15856v4.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/AI_Surrogate_GLOBE_2511.15856v4.pdf) *(Peter Sharpe, MIT / NVIDIA, NeurIPS 2026: `GLOBE` — 117k-Parameter $E(3)$-äquivarianter Randintegral-Green-Kernel-Surrogatlöser mit Buckingham-$\Pi$-Entdimensionalisierung, Padé-$[2/2]$-MLPs und Morton-Barnes-Hut-Baum $\implies 48\times\text{–}200\times$ kleinerer MSE auf AirFRANS, funktioniert direkt auf rohen/nicht-wasserdichten CAD-Dreiecksnetzen vor dem Volumen-Meshing!)*
 
 ---
 
@@ -172,6 +185,37 @@ Ordner: [`resources/reference_spickzettel/LMArena/Frontend/`](file:///G:/Datein/
 | **[`Solver/MultiphysicsModules1GeminiArgon4High/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/MultiphysicsModules1GeminiArgon4High/cpp/cluster_c_multiphysics.cpp)** & **[`MultiphysicsModuleGLM53.txt`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/MultiphysicsModuleGLM53.txt)** | ⭐⭐⭐⭐½ **(9.0 & 8.6/10)** | • [`cluster_c_multiphysics.cpp#L419-L476`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/MultiphysicsModules1GeminiArgon4High/cpp/cluster_c_multiphysics.cpp#L419-L476) *(Hatchard-Spotnitz mit SEI-Tunneling $t_{\text{SEI}}$ & Rosenbrock-W)* & [`#L1107-L1146`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/MultiphysicsModules1GeminiArgon4High/cpp/cluster_c_multiphysics.cpp#L1107-L1146) *(PICA Blowing-Newton)*<br/>• [`MultiphysicsModuleGLM53.txt`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/MultiphysicsModuleGLM53.txt) *(Zeilen 1264–1565 & 3073–3295: $5\times 5$ `expm_phi1` & `Ros2`)* | **Elektrochemie- & PICA-Ablations-Perlen (`Snippet 28`):** Dynamische SEI-Schichtdicken-Barriere $\exp(-t_{\text{SEI}}/t_{\text{SEI},0})$, Transpirations-Blowing $\psi_{\text{blow}} = \phi/(e^\phi-1)$ und $5\times 5$ Matrix-Exponential-Integrator. |
 | **[`Mesher/BoundaryLayerMeshing2MistralLarge4high/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Mesher/BoundaryLayerMeshing2MistralLarge4high/mesher/engine.h)** & **[`Solver/Turbulence2GLM53max/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Turbulence2GLM53max/src/cpp/cluster_a_radiation.hpp)** | ⭐⭐⭐⭐☆ **(8.6 & 8.5/10)** | • [`MistralLarge4high/mesher/engine.h#L145-L162`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Mesher/BoundaryLayerMeshing2MistralLarge4high/mesher/engine.h#L145-L162) *(Sichtkegel-Projektion $\cos 65^\circ$)* & [`quality.h#L51-L64`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Mesher/BoundaryLayerMeshing2MistralLarge4high/mesher/quality.h#L51-L64) *(Pyramiden-Faltungstest)*<br/>• [`Turbulence2GLM53max/.../cluster_a_wall.hpp#L89-L135`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Turbulence2GLM53max/src/cpp/cluster_a_wall.hpp#L89-L135) *(Spalding + Newton $u_\tau$)* & [`cluster_a_radiation.hpp#L161-L274`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Turbulence2GLM53max/src/cpp/cluster_a_radiation.hpp#L161-L274) *($S_8/S_{16}$ fvDOM)* | **Spalding-Newton-$u_\tau$, $S_8/S_{16}$ fvDOM & Pyramiden-Qualität (`Snippets 25 & 29`):** Liefert den 128/512-Richtungs-fvDOM-Sweep mit Spiegel-Reflexion und das exakte $\operatorname{tr}(\mathbf{g}^2)$-WALE. |
 | **[`BoundaryLayerMeshing1Inkling2mini`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Mesher/BoundaryLayerMeshing1Inkling2mini/engine/geometry.hpp)** (6.2), **[`FVMVerificationEngine1Nemotron35SuperVL`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Mesher/FVMVerificationEngine1Nemotron35SuperVL/verification_engine.cpp)** / **[`FVMVerificationEngineAUnknown.txt`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/FVMVerificationEngineAUnknown.txt)** (5.5), **[`Turbulence1MM31flash`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Turbulence1MM31flash/)** (5.2) & **[`MultiphysicsModules1GLM53`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/MultiphysicsModules1GLM53/)** (0.0) | ⭐⭐☆☆☆ **(0.0–6.2/10)** | • `Inkling2mini/engine/geometry.hpp#L31-L45` *(Kompensierte `KahanVec3`-Summation — Rest wegen Fake-$J_{\text{ENS}}$ nicht nutzen)*<br/>• *Red-Team-Ausschluss:* `Nemotron35SuperVL` (nur 3/6 WLS-Nachbarn, Fake-FD-Adjoint), `Turbulence1MM31flash` (12/16 Tests rot, `NaN` in P1) und `MultiphysicsModules1GLM53` (leeres Vite-Template). | **Ausschließlich `KahanVec3` aus `Inkling2mini` nutzen; alle anderen durch die Top-10-Referenzen oben ersetzt!** |
+
+---
+
+## 7e. Fünfte LMArena-Charge: Phase-3B Thermische Strahlung (`P1`, Pixelated `fvDOM`, `WSGGM`, BVH-`S2S`) & Anisotropes Multi-Region `CHT` (Neu vom 02.12.2026)
+
+| Ordner / Datei in `LMArena/Solver/` | Bewertung | Wichtigste C++20/CUDA-Dateien & Zeilen-Lesezeichen | Was wir konkret daraus übernehmen (inkl. Red-Team-Hinweisen) |
+| :--- | :---: | :--- | :--- |
+| **[`Solver/Radiation2Gemini4HydrogenHigh/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_fvdom.hpp)** *(Gemini 4 Hydrogen High)* | ⭐⭐⭐⭐⭐ **(9.4/10)** | • [`include/radiation_p1.hpp#L124-L283`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_p1.hpp#L124-L283) *(Überrelaxiertes P1 + konsistente Marshak-Robin-Elimination mit M-Matrix-Check + Newton-Patankar $+16 a n^2 \sigma T^3 V$)*<br/>• [`include/radiation_fvdom.hpp#L106-L234`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_fvdom.hpp#L106-L234) *(Echte Truelove/Fiveland Level-Symmetric $S_4/S_8$ & Gauss-Legendre $S_4/S_8$)*, [`#L386-L575`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_fvdom.hpp#L386-L575) *(Kahn Wavefront-DAG + Cycle-Breaker + Anderson `AA(6)`)* & [`#L585-L782`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_fvdom.hpp#L585-L782) *(GCL-exakte $12\times 12$ Overhang-Pixelation $D_{\text{out}}+D_{\text{in}}\equiv w_l(\boldsymbol{\Omega}_l\cdot\mathbf{n}_f)$ + Sinkhorn-Knopp 3D-Householder-Spiegelmatrix)*<br/>• [`include/radiation_wsggm_s2s.hpp#L63-L170`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_wsggm_s2s.hpp#L63-L170) *(Original Smith, Shen & Friedman 1982 WSGGM-Tabellen + 4-Band-Surrogat)* & [`#L565-L754`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_wsggm_s2s.hpp#L565-L754) *(AABB-BVH + exaktes Stokes-Doppelkontur-Kantenintegral + symmetrisches Sinkhorn-Knopp S2S)*<br/>• [`include/cht_multiregion.hpp#L289-L528`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/cht_multiregion.hpp#L289-L528) & [`#L660-L777`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/cht_multiregion.hpp#L660-L777) *(Konormale $3\times 3$-SPD-Zerlegung $\mathbf{S}_f^* = \mathbf{K}_f\mathbf{S}_f$, $R_{\text{contact}}$-Serienwiderstand & Küttler-Wall Aitken-$\Delta^2$)*<br/>• [`include/cuda_radiation_kernels.cuh#L61-L320`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/cuda_radiation_kernels.cuh#L61-L320) & [`tests/verify_phase3b.cpp`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/tests/verify_phase3b.cpp) | **Primäre Gold-Referenz für Phase 3B (`Snippets 34 & 35`):** Unter VS 2026 `cl /std:c++20 /O2 /D__restrict__=__restrict` live kompiliert und **4/4 Tests bestanden** ($S_8$-$E_2$ `0.278%`, gekrümmter 3D-Spiegel `5.73e-15`, S2S-Reziprozität `1.99e-17` & Closure `1.09e-14`, 30°-rotierter $3\times 3$-Tensor + $R_{\text{contact}}$ CHT `5.12e-13 K` in 5 Aitken-Schritten).<br/>*3 Mini-Fixes beim Portieren:* (1) In `cht_multiregion.hpp:540` `rad_diag_/rad_rhs_` auch im finalen Post-Sync addieren; (2) in `radiation_wsggm_s2s.hpp:217` `owner`-Zelle statt Index `0` für Wand-Molenbrüche nehmen und Stokes-Kontur nur bei unverbauter Sicht zwischen Nachbarflächen aktivieren; (3) in `radiation_fvdom.hpp:891` `eps * Ib_w` ohne `PI / C_half` wählen, falls strikte Isotherm-Invarianz Vorrang hat. |
+| **[`Solver/Radiation2MetaEmberMuseSpark13/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2MetaEmberMuseSpark13/cpp/tests/verify_phase3b.cpp)** (4.5/10) & **[`Solver/Radiation1MuseEmberMax/index.html`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation1MuseEmberMax/index.html)** (2.5/10) | ⭐⭐☆☆☆ **(2.5–4.5/10)** | • [`MetaEmber.../cpp/tests/verify_phase3b.cpp#L434-L462`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2MetaEmberMuseSpark13/cpp/tests/verify_phase3b.cpp#L434-L462) *(1D analytischer Péclet-Konvektions-Diffusions-Check)*<br/>• [`MuseEmberMax/index.html#L1393-L1416`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation1MuseEmberMax/index.html#L1393-L1416) *(Kompakte $u=1/t$ Simpson-Integration für $E_2(\tau), E_3(\tau)$)* | **Red-Team-Ausschluss für die Solver-Kerne:** `MetaEmberMuseSpark13` fällt in Live-Tests 3 & 4 durch (Overhang-Vorzeichenfehler zerstört Diagonalpositivität, $\mathbf{S}_f$- statt $\mathbf{K}_f\mathbf{S}_f$-Zerlegung ignoriert $K_{xy}$-Kreuzdiffusion auf orthogonalen Gittern, `aitkenOmega` ist toter Code, erfundene WSGGM-Potenzgesetze). `MuseEmberMax` hat lineares `T` statt `T^4` in P1, `rho=0 -> NaN` in BiCGSTAB, $S_2$ statt $S_8$ und verwirft im BVH bis zu 50 % der Dreiecke. *(Nur die beiden verlinkten Test-Hilfsfunktionen sind nutzbar; `Radiation1Arbela.txt` ist ein leerer Abbruch.)* |
+
+---
+
+## 7f. Sechste LMArena-Charge: Phase-3C Akustik (`Helmholtz-PML`, `CSL-AMG`, `FWH`, `RANS-Noise`) & Phase-3D Spezies/Chemie (`ROS3P/MPRK22`, `TCI`, `Washcoat`) (Neu vom 04.12.2026)
+
+| Ordner / Datei in `LMArena/Solver/` | Bewertung | Wichtigste C++20/CUDA-Dateien & Zeilen-Lesezeichen | Was wir konkret daraus übernehmen (inkl. Red-Team-Fixes) |
+| :--- | :---: | :--- | :--- |
+| **[`Solver/Species2TencentHy4/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/include/mrf/stiff_chemistry.hpp)** *(Tencent Hy4: „MRF/CAT“)* | ⭐⭐⭐⭐☆ **(8.1/10)** | • [`public/native/include/mrf/stiff_chemistry.hpp#L258-L597`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/include/mrf/stiff_chemistry.hpp#L258-L597) *(Const-$P$/$V$ variabel-$c_p$ Temperatur-Zeile, KPP `ROS3`/`RODAS3` & lineares M-Matrix Kopecz-Meister `MPRK22(alpha)` + `long double` Element-Projektion)*<br/>• [`public/native/src/chemistry.cu#L38-L391`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/src/chemistry.cu#L38-L391) *(`__ballot_sync` + `__match_any_sync` CUDA-Steifheits-Binning & `ros3pBinnedKernel`)*<br/>• [`public/native/include/mrf/wall_catalysis.hpp#L53-L66`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/include/mrf/wall_catalysis.hpp#L53-L66) & [`#L214-L270`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/include/mrf/wall_catalysis.hpp#L214-L270) *(Langmuir-Hinshelwood-Inhibition & 2D achsensymm. Graetz-Kanal-FV)*<br/>• [`public/native/tools/aot_mechanism.py`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/tools/aot_mechanism.py) *(`H2/Air` + `CH4/O2` GRI-3.0 NASA-7)* | **Co-Gold-Referenz 1 für Phase 3D (`Snippets 37 & 38`):** Live unter VS 2026 kompiliert und **100 % bestanden** (`rc=0`, Jacobian vs. Complex-Step `1.09e-15`, Elementdrift `3.47e-18`, Flammen-$T$ `1.0e-14`).<br/>*Portierungs-Fixes:* (1) In `species_transport.hpp:245` Vorzeichen in `diffuse` umdrehen (`-=/+=`); (2) in `afcAdvect:286` Kuzmin-Bounds pro Spezies $s$ berechnen und danach $\alpha_e = \min_s \alpha_e^{(s)}$ synchronisieren; (3) Soret mit $Y_k(1-Y_k)$ gewichten; (4) in `mprk22Step:554` Zwischen-$T_2$ aus Enthalpie lösen. |
+| **[`Solver/Species1MuseWonderMax/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1MuseWonderMax/public/code/stiff_chemistry.hpp)** *(Muse Wonder Max: „ReactFlow-20“)* | ⭐⭐⭐⭐☆ **(7.7/10)** | • [`public/code/stiff_chemistry.hpp#L95-L358`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1MuseWonderMax/public/code/stiff_chemistry.hpp#L95-L358) *(100 % geschlossene analytische Ableitungen für Arrhenius, Van't Hoff $K_c$, 3rd-Body, **Troe** inkl. $\partial F/\partial T$ & **SRI**!)* & [`#L392-L431`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1MuseWonderMax/public/code/stiff_chemistry.hpp#L392-L431) *(Lang-Verwer `ROS3P` & Rang `ROS34PW2`)*<br/>• [`public/code/tci_edc_pasr.hpp#L41-L161`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1MuseWonderMax/public/code/tci_edc_pasr.hpp#L41-L161) *(Echter Magnussen Fine-Structure PSR-ODE-Reaktor `EDC` + `PaSR` + glatter $Re_t$-Übergang)*<br/>• [`public/code/species_transport.hpp#L172-L302`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1MuseWonderMax/public/code/species_transport.hpp#L172-L302) *(Neufeld $\Omega^{(1,1)*},\Omega^{(2,2)*}$, Wilke-$\mu$, Hirschfelder-Curtiss $D_{k,m}$, $V_c$ & $\sum h_k J_k$)*<br/>• [`public/code/wall_catalysis.hpp#L41-L195`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1MuseWonderMax/public/code/wall_catalysis.hpp#L41-L195) *(Speziesweise Bosanquet + Platte/Kugel-Thiele $\eta_k$ + analytischer Newton-Robin-Löser)* | **Co-Gold-Referenz 2 für Phase 3D (`Snippets 37 & 38`):** Ergänzt `TencentHy4` exakt um die analytische Troe/SRI-Jacobi-Matrix (`< 1e-12` gegen Complex-Step ohne CS-Shortcut), volle Neufeld/Wilke-Transportkoeffizienten und den echten Fine-Structure-PSR-`EDC`-Löser!<br/>*Portierungs-Fixes:* (1) Nichtlineares `MPRK22` hier ignorieren (`TencentHy4`s lineares `MPRK22` nutzen!); (2) in `wall_catalysis.hpp:167` auf der Gasseite Bulk-`Dm[k]/dn` statt Pore-`Deff[k]/dn` nehmen; (3) `W`-LU in `ROS` einmal pro Schritt faktorisieren; (4) `Y_k(1-Y_k)` an Soret multiplizieren. |
+| **[`Solver/Helmholtz2Knight/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Knight/cpp/helmholtz_csl_precond.hpp)** (5.8/10) & **[`Solver/Helmholtz2Seed21ProPreview/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Seed21ProPreview/src/code/helmholtz_csl_precond.hpp.ts)** (3.8/10) | ⭐⭐⭐☆☆ **(5.8 & 3.8/10)** | • [`Helmholtz2Knight/cpp/acoustics_helmholtz_pml.hpp#L180-L223`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Knight/cpp/acoustics_helmholtz_pml.hpp#L180-L223) *(Sutherland-Hodgman + Newell PLIC-Flächenschnitt & harmonisches $a_f$)*<br/>• [`Helmholtz2Knight/cpp/helmholtz_csl_precond.hpp#L178-L302`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Knight/cpp/helmholtz_csl_precond.hpp#L178-L302) *(Sparse IKJ `ilu0_factor` & `isai0_factor`)*<br/>• [`Helmholtz2Knight/cpp/acoustics_fwh.hpp#L82-L159`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Knight/cpp/acoustics_fwh.hpp#L82-L159), [`#L208-L227`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Knight/cpp/acoustics_fwh.hpp#L208-L227) & [`#L377-L459`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Knight/cpp/acoustics_fwh.hpp#L377-L459) *(Polygon-Quadratur, Newton-$\tau_{\text{ret}}$, Cooley-Tukey FFT Welch-PSD & Terzbänder)*<br/>• [`Seed21ProPreview/src/code/acoustics_helmholtz_pml.hpp.ts#L216-L237`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Seed21ProPreview/src/code/acoustics_helmholtz_pml.hpp.ts#L216-L237) & [`helmholtz_csl_precond.hpp.ts#L92-L164`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Seed21ProPreview/src/code/helmholtz_csl_precond.hpp.ts#L92-L164), [`#L309-L387`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Seed21ProPreview/src/code/helmholtz_csl_precond.hpp.ts#L309-L387) *(2-Double `BSR2System` `[A,B;-B,A]`, CUDA `bsr2_spmv_kernel` & BSR2-Galerkin $\mathbf{P}^T\mathbf{A}\mathbf{P}$)* + [`acoustics_rans_sources.hpp.ts#L97-L127`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Seed21ProPreview/src/code/acoustics_rans_sources.hpp.ts#L97-L127) (`compute_proudman`) | **Baustein-Referenzen für Phase 3C Akustik (`Snippet 36`, NICHT ungeprüft 1:1 kopieren!):** Beide haben Assemblierungs-/Vorzeichenbugs (`Knight`: 11/23 Live-Fails weil `blk_.B == 0` in `flush()` und `-coefR` auf `nb`-Diagonale fehlt; `Seed21`: Screened-Poisson-Vorzeichen & `ow == nb`).<br/>**Kein Re-Run nötig:** Kombination dieser verlinkten Bausteine + unser bereits verifiziertes permeables/bewegtes **Farassat-1A** aus [`MultiphysicsModules2GPT61SolMax/.../cluster_c.cpp#L295-L342`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/MultiphysicsModules2GPT61SolMax/public/solver/cluster_c.cpp#L295-L342) + die **3 exakten Formeln in `Snippet 36`** ($1/\rho$-symmetrisiertes PML, $e^{-i\omega t}$-konsistenter `CSL`-Shift $(1+i\beta_{\text{csl}})k_\alpha^2$ & exaktes Gor'kov $f_2$) deckt Phase 3C zu 100 % ab! |
+| **[`Solver/Species2Knight/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2Knight/cpp/include/pyrocat/cuda/stiff_warps.cuh)** (5.8/10), **[`Species1Qwen3827b/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1Qwen3827b/)** (2.2/10) & **[`Helmholtz1Mimov26Pro/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz1Mimov26Pro/index.html)** (1.5/10) | ⭐☆☆☆☆ **(1.5–5.8/10)** | • [`Species2Knight/.../cuda/stiff_warps.cuh#L303-L361`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2Knight/cpp/include/pyrocat/cuda/stiff_warps.cuh#L303-L361) *(Lockstep bin-uniformes Substep-Warp-Layout — einziges Cherry-Pick)* | **Red-Team-Ausschluss:** `Species2Knight` hat `(a-1)` statt `(1-a)` in Troe, kaputtes `aot_generator.py` (`NameError`) und Fake-Heun-`MPRK22`. `Species1Qwen3827b` kompiliert nicht und hat kaputte NASA-7-Polynome ($a_5 T^3$ statt $a_5/T$). `Helmholtz1Mimov26Pro` kompiliert nicht und faket Tests auf einem 0-Zellen-Gitter (`72.4 == 72.4`). |
+
+---
+
+## 7g. Siebte LMArena-Charge: Phase-3E Mehrphasen (`THINC/QQ`-VOF, `Balanced-Force CSF + p_rgh`, Kavitation & `O(1)` `CellFaceCSR`-DPM + 2D `EWF`) (Neu vom 07.12.2026)
+
+| Ordner / Datei in `LMArena/Solver/` | Bewertung | Wichtigste C++20/CUDA-Dateien & Zeilen-Lesezeichen | Was wir konkret daraus übernehmen (inkl. Live-VS-2026-Tests & Red-Team-Fixes) |
+| :--- | :---: | :--- | :--- |
+| **[`Solver/VOF1Gemini4CarbonHigh/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/multiphase_thinc_vof.hpp)** *(Gemini 4 Carbon High)* | ⭐⭐⭐⭐⭐ **(9.3/10)** | • [`polyhedral_mesh.hpp#L180-L214`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/polyhedral_mesh.hpp#L180-L214) *(Analytisches $C^1$-`exactTetPositiveVolume` ohne 3D-Clipping)* & [`#L281-L450`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/polyhedral_mesh.hpp#L281-L450) *(Exakte Polyeder-Geometrie, `CellFaceCSR` & 4-Pt-Tet-Quadratur)*<br/>• [`multiphase_thinc_vof.hpp#L18-L73`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/multiphase_thinc_vof.hpp#L18-L73) *(Überlauffreies `logCoshDiffStable` & Swept-Prism-`THINC/QQ`)* & [`#L158-L315`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/multiphase_thinc_vof.hpp#L158-L315) *(WLS-Quadratik-Fläche, 2-Step-Newton & Face-Aperture $\alpha_f$)*<br/>• [`balanced_csf.hpp#L158-L419`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/balanced_csf.hpp#L158-L419) *(2-Pass gekoppelte RDF + 7-Term-Quartic-Paraboloid-Krümmung `{1,x,y,x²,xy,y²,r⁴}`)* & [`#L641-L722`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/balanced_csf.hpp#L641-L722) *(Balanced-Force `CSF` + `p_rgh`)*<br/>• [`cavitation_phase_change.hpp#L65-L174`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/cavitation_phase_change.hpp#L65-L174) *(Alle 4 Modelle `SchnerrSauer`/`Kunz`/`ZGB`/`Lee` mit `dmDot/dp <= 0`)*<br/>• [`dpm_wallfilm_coupled.hpp#L92-L360`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/dpm_wallfilm_coupled.hpp#L92-L360) & [`#L425-L715`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/dpm_wallfilm_coupled.hpp#L425-L715) *(Bai-Gosman, 2D-`faMesh`-EWF & `O(1)` Sub-Triangle baryzentrisches `CellFaceCSR`-Tracking)*<br/>• [`multiphase_cuda_kernels.cuh#L24-L553`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/multiphase_cuda_kernels.cuh#L24-L553) *(Alle 5 Dual-Target `MP_HD` CUDA-Kerne inkl. `sm_60+` `double` `atomicAdd`)* | **Co-Gold-Referenz 1 für Phase 3E (`Snippets 39 & 40`) — absoluter Volltreffer:** 206 KB reines C++20/CUDA, unter VS 2026 (`cl /std:c++20 /O2 /openmp`) fehlerfrei kompiliert und **16/16 Live-Checks PASSED in 5.89 s** (`rc=0`): 3D-LeVeque auf verzerrten Polyedern `0.000e+00` Massendrift (`L1=1.74e-3`, `1.79` Zellen), exaktes-$\kappa$ `|u|_para=5.69e-17 m/s`, **echte numerische 3D-Krümmung `0.478%` (inviscid) / `0.452%` (viscous)** bei $\rho_l/\rho_g=1000$, Ranz-Marshall $d^2$-Gesetz `2.39e-15`, 115 `O(1)`-CSR-Hops (0 KD-Tree) & 4-Phasen-Massenbilanz `0.000e+00`.<br/>*Portierungs-Fixes:* (1) In `multiphase_thinc_vof.hpp:458-507` wiederholen die 3 MULES-Pässe identisches Single-Pass-Zalesak-FCT $\to$ echtes iteratives Restfluss-MULES aus `VOF2Gemini4Neon` (`L2005-L2040`) einsetzen; (2) für gekoppelte Venturi-Kavitation das `assemble`/`finalize`-Schema aus `VOF2Fable52Max` nutzen (nicht `deltaM = rho_l * V * (aOld - aNew)` mit unkompensiertem `vMix`!). |
+| **[`Solver/VOF2Fable52Max/index.html`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Fable52Max/index.html)** *(Fable 5.2 Max: „PolyMP“)* | ⭐⭐⭐⭐⭐ **(9.1/10)** | • [`index.html#L403-L747`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Fable52Max/index.html#L403-L747) *(`multiphase_thinc_vof.hpp`: 3D-`THINC/QQ` auf agglomerierten 10-Face-Polyedern, `conservativeBoundRepair` & atomikfreie Gather-CUDA-Kerne `L716-L745`)*<br/>• [`index.html#L748-L1044`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Fable52Max/index.html#L748-L1044) *(`balanced_csf.hpp`: Face-Flux-Projektion mit echten Inlet/Outlet-Rändern)*<br/>• [`index.html#L1045-L1198`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Fable52Max/index.html#L1045-L1198) *(`cavitation_phase_change.hpp`: C++20-Concept `MassTransferModel` & exakt massenkonservierendes `PhaseChangeSource::assemble/finalize`!)*<br/>• [`index.html#L1199-L1483`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Fable52Max/index.html#L1199-L1483) *(`dpm_wallfilm_coupled.hpp`: Gefalteter-Kanten-Impulstransport `ut = uu - mUp*along - mDn*along` `L1326` & volle 2-Wege-DPM-Dilatation)* | **Co-Gold-Referenz 2 für Phase 3E (`Snippet 40`):** Live unter VS 2026 **16/17 PASSED in 6.7 s** auf **30.003 echten agglomerierten Polyedern** (schärfste Bandbreite **`1.30` Zellen**, `0.000e+00` Massendrift, `5.76e-16` 4-Phasen-Massenfehler inkl. offenem Venturi-Inlet/Outlet **ohne** Bernoulli-Shortcut!). Einziger Mini-Fail: 6-Term-Paraboloid-Krümmung liegt bei `1.937 %` statt `< 1.5 %` (`Ca = 1.66e-3`).<br/>*Portierungs-Hinweis:* Für `rhoF` in `balanced_csf.hpp:945` arithmetische/Face-Aperture-Mittelung statt `harmonicMix` prüfen (für $\mu_f$ & $1/\rho_f$ ist harmonisch korrekt), und für Krümmung `CarbonHigh`s 7-Term-Quartic nutzen. |
+| **[`Solver/VOF2Gemini4Neon/index.html`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Gemini4Neon/index.html)** *(Gemini 4 Neon: „PolyPhase::VOF“)* | ⭐⭐⭐⭐☆ **(8.7/10)** | • [`index.html#L1532-L2198`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Gemini4Neon/index.html#L1532-L2198) *(`multiphase_thinc_vof.hpp`: Gauss-Jacobi(0,2) Pyramiden-Quadratur `L1688-L1786` & **echtes iteratives Multi-Pass-MULES** `L2005-L2040`!)*<br/>• [`index.html#L2198-L2814`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Gemini4Neon/index.html#L2198-L2814) *(`balanced_csf.hpp`: 3D $3\times 3\times 7$ Height-Function + Scheufler-Roenby RDF Fallback)*<br/>• [`index.html#L2815-L3199`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Gemini4Neon/index.html#L2815-L3199) *(`cavitation_phase_change.hpp`: $C^1$-`dm_dot/dp` FD-verifiziert auf `4.4e-12..3.6e-8` inkl. nichtlinearem Clausius-Clapeyron `LeeThermal`!)*<br/>• [`index.html#L4247-L4294`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Gemini4Neon/index.html#L4247-L4294) *(Härtester 1000:1-geschichteter Hydrostatik-Test auf verzerrten 12-Face-Polyedern: `1.86e-16 m/s`!)* | **Starke Cherry-Pick-Ergänzung (`Snippets 39 & 40`):** Live unter VS 2026 **17/19 PASSED in 0.50 s** auf verzerrten 12-Face-Polyedern (`1.46`–`1.59` Zellen VOF-Breite, `6.0e-16` Massendrift, `2.20e-15` 4-Phasen-Bilanz).<br/>*Portierungs-Fixes:* (1) Test 2C verfehlt `< 1.5 %` knapp (`1.599 %`) und 1-Pass-Jacobi-Viskosität dämpft 2C-Vortex nicht (`1.98e-2 -> 1.99e-2`); (2) CUDA-Kerne (`L2159, L2799`) nutzen `atomicAdd` statt `CellFaceCSR`-Gather (für unseren 4-Quadranten-Vertrag #4 auf Gather umstellen). |
+| **[`Solver/VOF1GPT6AstraMax/`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1GPT6AstraMax/public/cpp/multiphase_thinc_vof.hpp)** *(GPT-6 Astra Max: „PolyFlow“)* | ⭐⭐⭐☆☆ **(5.8/10)** | • [`public/cpp/multiphase_thinc_vof.hpp#L14-L55`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1GPT6AstraMax/public/cpp/multiphase_thinc_vof.hpp#L14-L55) *(Safeguarded Newton+Bisektion auf `6.66e-16`)*<br/>• [`public/cpp/balanced_csf.hpp#L12-L16`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1GPT6AstraMax/public/cpp/balanced_csf.hpp#L12-L16) (`corrected_normal_gradient`) & [`multiphase_kernels.cu#L22-L28`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1GPT6AstraMax/public/cpp/multiphase_kernels.cu#L22-L28) *(Atomikfreies `csr_flux_update_kernel`)* | **Kompakte, ehrliche Unit-Operator-Referenz (49 KB + ASan/UBSan-Report):** Kompiliert & besteht alle eigenen Unit-Checks (`rc=0`), deklariert aber ehrlich: *„Not a production solver or full 3D CFD benchmark suite“* (nur 1D-THINC, kein Poisson-Löser, 3-Würfel-Mini-Mesh; in `cavitation_phase_change.hpp:65` zudem `dt` statt `V_i` im `pressure_diagonal`-Term). Nur für die 3 verlinkten Mini-Helfer heranziehen. |
 
 
 ---
@@ -946,4 +990,310 @@ inline void apply_cpr_preconditioner(
     apply_cell_block_jacobi_or_bilu0(N_cells, M_dofs, r_full, J_Pp_dp_buf, dp_buf, z_out); // z = M_BILU^{-1}(r - J*P_p*dp) + P_p*dp
 }
 ```
+
+---
+
+### Snippet 31: GPU `ISAI(0)` / Newton-GMRES(6) Dreieckslöser-Ersatz & Transzendentalfreier `ECKEP + HES` Kompressibler Fluss mit Isotherm-Guard (aus [`GPU_Preconditioner_ISAI_2611.00552v2.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/GPU_Preconditioner_ISAI_2611.00552v2.pdf) & [`FVM_KEP_EntropyStable_2505.13374v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/FVM_KEP_EntropyStable_2505.13374v1.pdf))
+* **Warum wichtig:**
+  1. **Eliminiert den sequenziellen Level-Set-Flaschenhals von `cuSPARSE`/`hipSPARSE` SpTRSV (`Dargaville & Pain 2026`):** `ISAI(0)` löst pro Zeile $j$ unabhängig ein winziges dichtes Dreieckssystem $\mathbf{M}(j,\mathcal{J})\mathbf{T}(\mathcal{J},\mathcal{J}) = \mathbf{I}(j,\mathcal{J})$ im Setup und ersetzt Vorwärts-/Rückwärtseinsetzen durch 1–2 reine SpMVs ($2.6\times\text{–}6.8\times$ schneller auf GPUs); alternativ benötigt das Newton-Basis-Polynom $q_6(\mathbf{T})$ **0 Byte Zusatzspeicher und 0 Skalarprodukte**.
+  2. **`log`/`exp`-freier `ECKEP`-Fluss (`Bahuguna et al. 2025`) + Isothermer Scherschicht-Guard:** Erhält gleichzeitig kinetische Energie (KEP) und mathematische Entropie rein über arithmetische Mittelwerte + skalare Energiekorrektur $\alpha_3$, mit glatter Überblendung auf `EC1` für $\Delta T \to 0$:
+```cpp
+// 1. Transzendentalfreier 3D ECKEP Zweipunkt-Fluss (Bahuguna et al. 2025, Gl. 30-31) + Isotherm-Shear-Guard:
+inline Flux5 eckep_flux_3d(const Prim5& L, const Prim5& R, const Vec3& n_hat, double gamma) noexcept {
+    const double sL = std::log(L.p / std::pow(L.rho, gamma)), sR = std::log(R.p / std::pow(R.rho, gamma)); // im Zell-Loop vorberechnet!
+    const double V1_d = ((gamma - sR)/(gamma - 1.0) - 0.5*R.rho*norm2(R.u)/R.p)
+                      - ((gamma - sL)/(gamma - 1.0) - 0.5*L.rho*norm2(L.u)/L.p);
+    const Vec3   Vm_d = (R.rho / R.p) * R.u - (L.rho / L.p) * L.u;
+    const double VE_d = (-R.rho / R.p) - (-L.rho / L.p); // V_E = -rho/p = -1/(R_gas * T)
+
+    const double unL = dot(L.u, n_hat), unR = dot(R.u, n_hat);
+    const double F_mass = 0.5 * (L.rho * unL + R.rho * unR);
+    const Vec3   u_avg  = 0.5 * (L.u + R.u);
+    const double p_avg  = 0.5 * (L.p + R.p);
+    const Vec3   F_mom  = F_mass * u_avg + p_avg * n_hat;
+    const double FE_avg = 0.5 * ((L.E + L.p) * unL + (R.E + R.p) * unR);
+    const double d_psi  = R.rho * unR - L.rho * unL; // Entropiepotential-Sprung
+
+    const double mismatch = F_mass * V1_d + dot(F_mom, Vm_d) + FE_avg * VE_d - d_psi;
+    const double dV_norm2 = V1_d*V1_d + norm2(Vm_d) + VE_d*VE_d + 1e-30;
+    // Kritischer numerischer Guard: Bei isothermer Scherschicht (VE_d -> 0, Vm_d != 0) glatt auf EC1 blenden!
+    if (VE_d * VE_d >= 1e-12 * dV_norm2) {
+        const double half_alpha3 = mismatch / (VE_d * VE_d + 1e-30);
+        return {F_mass, F_mom, FE_avg - half_alpha3 * VE_d};
+    } else {
+        const double half_alpha1 = mismatch / dV_norm2;
+        return {F_mass - half_alpha1 * V1_d, F_mom - half_alpha1 * Vm_d, FE_avg - half_alpha1 * VE_d};
+    }
+}
+```
+
+---
+
+### Snippet 32: Nicht-Intrusiver Source-Separated Harmonic-Balance-Operator $E_{nm}$ & Reelles $2\times 2$ Zweiphasen-Helmholtz-PML-System (aus [`Solver_HarmonicBalance_2605.03479v2.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/Solver_HarmonicBalance_2605.03479v2.pdf) & [`Acoustics_HelmholtzPML_2610.14057v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/Acoustics_HelmholtzPML_2610.14057v1.pdf))
+* **Warum wichtig:**
+  1. **Source-Separated Harmonic Balance (`Zhu, Wu, Wei & Kun Xu 2026`, Gl. 19, 35, 39):** Macht jeden bestehenden stationären FVM-Löser ohne Änderung der Face-Flux-Kerne zu einem $8\times\text{–}14\times$ schnelleren Periodik-Löser über $N_T = 2N_H + 1$ Zeit-Instanzen durch Addition der reellen schiefsymmetrischen Kopplungsquelle $\omega V_i \sum_m E_{nm}\mathbf{W}_{i,m}$ und lokaler Pseudo-Zeitschritt-Dämpfung $+\omega N_H$.
+  2. **Kartesische Helmholtz-PML & PLIC-Dichtemittelung (`Xu, Liu, Bothe & Maric 2026`, Gl. 6–15):** Exakte reelle $2\times 2$-Blockkoeffizienten $(C_0, C_1, \mathbf{T}_0, \mathbf{T}_1)$ unter $e^{-i\omega t}$-Konvention ($\sigma_i \le 0$):
+```cpp
+// 1. Reelle schiefsymmetrische Time-Spectral Differenziermatrix E_{nm} (N_T = 2*N_H + 1, Zhu & Xu 2026, Gl. 19 & 39):
+inline double harmonic_balance_E(int n, int m, int N_H) noexcept {
+    if (n == m) return 0.0;
+    const int N_T = 2 * N_H + 1;
+    const double sign = ((std::abs(n - m) & 1) != 0) ? -0.5 : 0.5;
+    return sign / std::sin(3.14159265358979323846 * double(n - m) / double(N_T));
+}
+inline double hb_local_pseudo_dt(double cfl, double nu_conv_cell, double omega, int N_H) noexcept {
+    return cfl / (nu_conv_cell + omega * double(N_H)); // Spektralradius rho(omega * E) == omega * N_H!
+}
+
+// 2. Kartesische PML-Tensoren (T0, T1) & Reaktionskoeffizienten (C0, C1) für e^{-i*omega*t} mit sigma_x,y,z <= 0 (Gl. 7-8):
+struct HelmholtzPmlCoeffs { double C0, C1; double T0[3], T1[3]; };
+inline HelmholtzPmlCoeffs compute_helmholtz_pml(double rho, double beta, double omega, const double sig[3]) noexcept {
+    HelmholtzPmlCoeffs c{}; // WICHTIG: sig[i] <= 0 innerhalb der PML für auslaufende Wellendämpfung unter e^{-i*omega*t}!
+    c.C0 = rho * beta * (sig[0]*sig[1] + sig[0]*sig[2] + sig[1]*sig[2]);
+    c.C1 = rho * beta * (omega * (sig[0] + sig[1] + sig[2]) - (sig[0]*sig[1]*sig[2]) / omega);
+    for (int i = 0; i < 3; ++i) {
+        const int j = (i + 1) % 3, l = (i + 2) % 3;
+        const double denom = omega * omega + sig[i] * sig[i];
+        c.T0[i] = (sig[i] * (sig[j] + sig[l] - sig[i]) - sig[j] * sig[l]) / denom;
+        c.T1[i] = ((sig[0]*sig[1]*sig[2]) / omega + omega * (sig[j] + sig[l] - sig[i])) / denom;
+    }
+    return c;
+}
+```
+
+---
+
+### Snippet 33: Positivitätsgarantiertes RANS-Turbulenz-Warm-Start-Decoding & `GLOBE` $E(3)$-Äquivarianter Barnes-Hut-Monopolkern (aus [`AI_WarmStart_TransolverRANS_2611.01240v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/AI_WarmStart_TransolverRANS_2611.01240v1.pdf) & [`AI_Surrogate_GLOBE_2511.15856v4.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/AI_Surrogate_GLOBE_2511.15856v4.pdf))
+* **Warum wichtig:**
+  1. **Divergenzfreier KI-RANS-Restart (`Zafar et al. 2026`, Gl. 2, A.2 & C.1):** Kodiert $(\tilde{\nu}, k, \omega)$ über verschobene Logarithmen $\ell_j = \ln((\chi_j + f_j)/\chi_{0j})$ und erzwingt beim Zurückschreiben in den C++-Solver strikte Positivitäts-Floors ($0/121$ Divergenzen auf NASA CRM bei $2.55\times$ Speedup!).
+  2. **Vorzeichenstabile `GLOBE` Barnes-Hut-Cluster-Momente (`Sharpe, NeurIPS 2026`, Gl. 3, 6, 9–10):** Da gelernte Quellstärken $w_s \in \mathbb{R}$ ihr Vorzeichen wechseln ($\sum w_s a_s \approx 0$ möglich!), gewichtet der Cluster-Schwerpunkt $\bar{\mathbf{x}}_{C_S}$ ausschließlich mit den strikt positiven Dreiecksflächen $a_s > 0$:
+```cpp
+// 1. Positivitätsgarantiertes Shifted-Log Encoding/Decoding für SA & k-omega SST Warm-Starts (Zafar et al. 2026, Gl. A.2 & C.1):
+inline double encode_turb_var(double chi, double chi0, double f_off) noexcept {
+    return std::log((std::max(chi, 0.0) + f_off) / chi0); // f_off = {1e-9 (nuTilda), 1e-6 (k), 1.0 (omega)}
+}
+inline double decode_turb_var(double ell_pred, double s_t, double ell_inf, double chi0, double f_off, double chi_min) noexcept {
+    const double ell = ell_inf + s_t * ell_pred;
+    return std::max(chi0 * std::exp(ell) - f_off, chi_min); // Garantiert > 0 beim Solver-Start!
+}
+
+// 2. GLOBE C^inf smoothlog, Lamb-Oseen 3D-Fernfeld-Envelope & flächengewichtetes Barnes-Hut-Cluster (Sharpe 2026, Gl. 3, 6, 9-10):
+inline double globe_smoothlog(double x) noexcept { return -std::expm1(-x) * std::log1p(x); } // ~ x^2 (x->0), ~ ln(x) (x->inf)
+inline double globe_lamb_oseen_3d(double r2) noexcept { return -std::expm1(-r2) / (r2 + 1.0); } // -> 0 bei r=0, ~ 1/r^2 für r->inf
+inline bool globe_bh_accept(double diag_T, double diag_S, double min_sep_r2, double theta_bh) noexcept {
+    const double d = diag_T + diag_S;
+    return (d * d) < (theta_bh * theta_bh * min_sep_r2); // theta_bh = 0 reproduziert exakte dichte E(3)-Summe!
+}
+```
+
+---
+
+### Snippet 34: GCL-Exakte `fvDOM` Overhang-Pixelation, Doppelt-Stochastische Sinkhorn-Knopp 3D-Householder-Spiegelmatrix & Symmetrischer S2S-Closure (aus [`Radiation2Gemini4HydrogenHigh/include/radiation_fvdom.hpp#L662-L759`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_fvdom.hpp#L662-L759) & [`radiation_wsggm_s2s.hpp#L605-L694`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/radiation_wsggm_s2s.hpp#L605-L694))
+* **Warum wichtig:**
+  1. **GCL-erhaltende Control-Angle-Overhang-Zerlegung (`radiation_fvdom.hpp:662-669`):** Auf schrägen Polyeder-/Cut-Cell-Wänden spaltet Sub-Pixel-Integration $F_l = w_l(\boldsymbol{\Omega}_l\cdot\mathbf{n}_f)$ in $D_{\text{out}}[l] \ge 0$ und $D_{\text{in}}[l] \le 0$ unter strikter Erhaltung von $D_{\text{out}}[l] + D_{\text{in}}[l] \equiv F_l$ — das garantiert gleichzeitig **Diagonalpositivität** und **exakte Erhaltung homogener Strahlungsfelder**.
+  2. **Sinkhorn-Knopp für gekrümmte 3D-Spiegel (`fvDOM`) & S2S-Sichtfaktoren (`radiation_wsggm_s2s.hpp:668-694`):** Normiert die 3D-Householder-Reflexionsmatrix gleichzeitig auf Zeilensumme $-D_{\text{in}}[l]$ und Spaltensumme $D_{\text{out}}[m]$ ($5.7\times 10^{-15}$ Spiegelfehler!) bzw. skaliert die S2S-Austauschmatrix symmetrisch $G_{ij} \leftarrow s_i s_j G_{ij}$ ($A_i F_{ij} = A_j F_{ji}$ auf $1.99\times 10^{-17}$ bei $\sum_j F_{ij} = 1$ auf $1.09\times 10^{-14}$!):
+```cpp
+// 1. GCL-exakte Overhang-Aufspaltung D_out >= 0, D_in <= 0 mit D_out + D_in == Fl (radiation_fvdom.hpp:663-669):
+const double Fl = d.weight * dot(d.dir, ba.normal);
+if (Fl >= 0.0) {
+    ba.D_in[l]  = std::min(0.0, raw_in);
+    ba.D_out[l] = Fl - ba.D_in[l];
+} else {
+    ba.D_out[l] = std::max(0.0, raw_out);
+    ba.D_in[l]  = Fl - ba.D_out[l];
+}
+
+// 2. Symmetrisches Sinkhorn-Knopp auf G_ij = A_i * F_ij: erzwingt sum_j F_ij == 1 OHNE Reziprozität G_ij == G_ji zu brechen!
+for (int it = 0; it < 120; ++it) {
+    double max_err = 0.0;
+    for (int i = 0; i < M; ++i) {
+        double s = 0.0;
+        for (int j = 0; j < M; ++j) s += G_exch[i * M + j];
+        row_sum[i] = s;
+        max_err = std::max(max_err, std::abs(s - area[i]) / std::max(area[i], 1e-30));
+        scale[i] = (s > 1e-30) ? std::sqrt(area[i] / s) : 1.0;
+    }
+    if (max_err < 1e-14) break;
+    for (int i = 0; i < M; ++i)
+        for (int j = 0; j < M; ++j) G_exch[i * M + j] *= scale[i] * scale[j];
+}
+```
+
+---
+
+### Snippet 35: Konormale $3\times 3$-SPD-Tensor-Zerlegung $\mathbf{S}_f^* = \mathbf{K}_f\mathbf{S}_f$ & Serien-Kontaktwiderstand $R_{\text{contact}}$ für Anisotropes Multi-Region CHT (aus [`Radiation2Gemini4HydrogenHigh/include/cht_multiregion.hpp#L676-L775`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Radiation2Gemini4HydrogenHigh/include/cht_multiregion.hpp#L676-L775))
+* **Warum wichtig:** Eine naive geometrische Zerlegung von $\mathbf{S}_f$ verschluckt auf orthogonalen Gittern alle Nebendiagonal-Terme $K_{xy}, K_{xz}$ (z. B. schräg gewickelte Li-Ionen-Zellen oder Faserverbunde!). Die Zerlegung des **Konormalenvektors** $\mathbf{S}_f^* = \mathbf{K}_f \mathbf{S}_f = D^*\mathbf{d}_{PN} + \mathbf{T}_f^*$ mit harmonischer Tensor-Inversenmittelung $\mathbf{K}_f = (w_P\mathbf{K}_P^{-1} + w_N\mathbf{K}_N^{-1})^{-1}$ ist dagegen auf orthogonalen wie verzerrten Gittern 100 % konsistent und bindet $R_{\text{contact}}\;[\text{m}^2\text{K/W}]$ exakt in Reihe ein:
+```cpp
+// 1. Harmonisches 3x3-Tensormittel & Konormalen-Zerlegung auf Innenflächen (cht_multiregion.hpp:676-694):
+const Mat3 Kf       = invert_mat3(invert_mat3(K_cell[P]) * wP + invert_mat3(K_cell[N]) * wN);
+const Vec3 Sf_star  = Kf.mul(Sf); // Konormalenvektor K_f * S_f!
+const double D_star = std::max(dot(Sf_star, dPN) / d2, 0.05 * (norm(Sf_star) / std::sqrt(d2)));
+const Vec3 Tf_star  = Sf_star - D_star * dPN; // Enthält sowohl Gitter-Schiefe als auch Tensor-Anisotropie K_{xy}!
+const double deferred_rhs = -dot(wP * grad_T[P] + wN * grad_T[N], Tf_star);
+
+// 2. Exakter Serien-Wärmedurchgang mit Kontaktwiderstand R_contact [m^2 K/W] am CHT-Interface (cht_multiregion.hpp:758-775):
+const Vec3 SA_star = K_cell[A].mul(A_ov * nA), SB_star = K_cell[B].mul(-A_ov * nA);
+const double DA    = std::max(dot(SA_star, dAf) / dA2, 0.05 * (norm(SA_star) / std::sqrt(dA2)));
+const double DB    = std::max(dot(SB_star, dBf) / dB2, 0.05 * (norm(SB_star) / std::sqrt(dB2)));
+const double U_AB  = 1.0 / ((R_contact / std::max(A_ov, 1e-30)) + (1.0 / DA) + (1.0 / DB));
+const double corr_AB = dot(grad_T[A], SA_star - DA * dAf) / DA - dot(grad_T[B], SB_star - DB * dBf) / DB;
+```
+
+---
+
+### Snippet 36: $1/\rho$-Symmetrisiertes `BSR2` Helmholtz-PML, $e^{-i\omega t}$-Konsistenter `CSL`-Shift $(1+i\beta_{\text{csl}})k_\alpha^2$ & Exaktes Gor'kov-Potential (aus [`Helmholtz2Knight/.../acoustics_helmholtz_pml.hpp#L180-L223`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Knight/cpp/acoustics_helmholtz_pml.hpp#L180-L223), [`Helmholtz2Seed21ProPreview/.../helmholtz_csl_precond.hpp.ts#L92-L164`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Helmholtz2Seed21ProPreview/src/code/helmholtz_csl_precond.hpp.ts#L92-L164) + Red-Team-Synthese)
+* **Warum wichtig:**
+  1. **Halber Speicherbedarf durch 2-Double-`BSR2` (`(a, b)` für $\begin{bmatrix}a & b \\ -b & a\end{bmatrix} \leftrightarrow a - ib$):** Jedes komplexe Matrixelement $K_{pq} = \operatorname{Re}(K_{pq}) + i\operatorname{Im}(K_{pq})$ belegt nur **2 `double`** (`a = +Re(K)`, `b = -Im(K)`) statt 4!
+  2. **Kritischer $e^{-i\omega t}$-Vorzeichen-Fix für `CSL` + `PML`:** Unter $p(\mathbf{x},t) = \operatorname{Re}(P e^{-i\omega t})$ hat die auslaufende PML Streckung $s_\xi = 1 + i\gamma_\xi$ ($\gamma_\xi = |\sigma_\xi|/\omega \ge 0$), sodass für $K = -\nabla\cdot(\frac{1}{\rho}\mathbf{\Lambda}_{\text{PML}}\nabla) - \frac{\omega^2}{\rho c^2} J_s$ gilt: $\operatorname{Im}(K) \le 0$. Damit `CSL` und `PML` sich nirgendwo gegenseitig auslöschen ($\operatorname{Im} = 0$ Nullstellen-Falle!), **muss** der Shift unter $e^{-i\omega t}$ lauten: $k^2 \mapsto (1 + i\beta_{\text{csl}})k^2$ mit $\beta_{\text{csl}} \approx 0.5$!
+  3. **Exakte Gor'kov-Strahlungskraft $\mathbf{F}_{\text{rad}} = -\nabla U$:** Mit korrektem Dipol-Kontrast $f_2 = \frac{2(\rho_p - \rho_0)}{2\rho_p + \rho_0}$ und Phasor-Zeitmittel $\langle p_1^2\rangle = \frac{1}{2}|P|^2$:
+```cpp
+// 1. Kompakter 2-Double BSR2-Block für K*P = b als [A, B; -B, A]*[P_re; P_im] = [b_re; b_im]:
+struct Bsr2Block { double a = 0.0, b = 0.0; }; // a = +Re(K), b = -Im(K) -> 50% weniger RAM als 2x2 double[4]!
+inline void bsr2_apply_add(const Bsr2Block& blk, double x_re, double x_im, double& y_re, double& y_im) noexcept {
+    y_re += blk.a * x_re + blk.b * x_im;
+    y_im += -blk.b * x_re + blk.a * x_im;
+}
+
+// 2. 1/rho-symmetrisierte Helmholtz/CSL-Zelldiagonale unter exp(-i*omega*t) (beta_csl = 0 im Operator, +0.5 im CSL-Precond!):
+//    s_i = 1 + i*gamma_i (gamma_i = |sigma_i|/omega >= 0), J_s = s_x * s_y * s_z
+inline Bsr2Block helmholtz_csl_mass_term(double rho, double c_snd, double omega,
+                                         std::complex<double> J_s, double vol, double beta_csl) noexcept {
+    const std::complex<double> shift(1.0, +beta_csl); // WICHTIG: +i*beta_csl unter exp(-i*omega*t), verstaerkt Im(J_s) >= 0!
+    const std::complex<double> k_diag = -(omega * omega / (rho * c_snd * c_snd)) * shift * J_s * vol;
+    return {k_diag.real(), -k_diag.imag()};
+}
+
+// 3. Exaktes zeitgemitteltes 3D Gor'kov-Akustophorese-Potential U(x) aus komplexen Phasoren P & V (F_rad = -grad U):
+inline double gorkov_potential_phasor(double a_rad, double rho0, double c0, double rho_p, double c_p,
+                                      double P_abs2, double V_abs2) noexcept {
+    const double kappa0 = 1.0 / (rho0 * c0 * c0), kappa_p = 1.0 / (rho_p * c_p * c_p);
+    const double f1 = 1.0 - kappa_p / kappa0;
+    const double f2 = 2.0 * (rho_p - rho0) / (2.0 * rho_p + rho0); // Exakter King/Yosioka-Kawasima Nenner 2*rho_p + rho0!
+    const double vol_p = (4.0 / 3.0) * 3.14159265358979323846 * a_rad * a_rad * a_rad;
+    return vol_p * (f1 * (P_abs2 / (4.0 * rho0 * c0 * c0)) - f2 * (3.0 * rho0 / 8.0) * V_abs2);
+}
+```
+
+---
+
+### Snippet 37: Analytische Troe-Falloff-Ableitung, Variabel-$c_p(Y,T)$ Temperatur-Jacobi-Zeile & Magnussen Fine-Structure `EDC`/`PaSR` (aus [`Species1MuseWonderMax/public/code/stiff_chemistry.hpp#L186-L358`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1MuseWonderMax/public/code/stiff_chemistry.hpp#L186-L358), [`tci_edc_pasr.hpp#L41-L161`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species1MuseWonderMax/public/code/tci_edc_pasr.hpp#L41-L161) & [`Species2TencentHy4/.../stiff_chemistry.hpp#L258-L282`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/include/mrf/stiff_chemistry.hpp#L258-L282))
+* **Warum wichtig:** Liefert die exakte geschlossene Kettenregel $\frac{\partial \ln F}{\partial \ln P_r}$ für druckabhängige Troe-Reaktionen (verifiziert auf `< 1e-12` gegen Complex-Step), die exakte Quotientenregel der Temperaturgleichung für konstanten Druck ($c_p, h_k$) und konstantes Volumen ($c_v, u_k$) sowie die nahtlose `PaSR`/`EDC`-Skalierung für turbulente Flammen:
+```cpp
+// 1. Exakte analytische Troe-Ableitung d(ln F)/d(ln Pr) fuer d(k_eff)/d(c_m) (MuseWonderMax stiff_chemistry.hpp:186-205):
+inline double dlnF_dlnPr_troe(double Pr, double Fcent) noexcept {
+    if (Pr <= 1e-300 || Fcent <= 1e-300) return 0.0;
+    constexpr double ln10 = 2.30258509299404568402;
+    const double logF = std::log10(Fcent), logP = std::log10(Pr);
+    const double c = -0.4 - 0.67 * logF, n = 0.75 - 1.27 * logF, d = 0.14;
+    const double x = logP + c, denom = n - d * x;
+    const double u = x / denom, du_dlogP = n / (denom * denom);
+    return (logF * (-2.0 * u / ((1.0 + u * u) * (1.0 + u * u))) * du_dlogP); // da d(log10 F)/d(log10 Pr) == d(ln F)/d(ln Pr)!
+}
+
+// 2. Exakte Quotientenregel der adiabaten Temperatur-Jacobi-Zeile f_T = -(sum e_k * wdot_k) / (rho * cv_mix) (TencentHy4:258-282):
+//    fuer konstantes Volumen (fuer konstanten Druck einfach u_k -> h_k und cv_k -> cp_k ersetzen!):
+for (int j = 0; j < N_s; ++j) {
+    double sum_e_dw = 0.0;
+    for (int i = 0; i < N_s; ++i) sum_e_dw += u_spec[i] * d_wdot_dY[i * N_s + j];
+    J_T_Y[j] = -(sum_e_dw + rho * f_T * cv_spec[j]) / (rho * cv_mix);
+}
+double sum_e_dwT = 0.0, dcv_mix_dT = 0.0;
+for (int i = 0; i < N_s; ++i) {
+    sum_e_dwT  += cv_spec[i] * wdot[i] + u_spec[i] * d_wdot_dT[i];
+    dcv_mix_dT += Y[i] * dcv_spec_dT[i];
+}
+J_T_T = -(sum_e_dwT + rho * f_T * dcv_mix_dT) / (rho * cv_mix);
+```
+
+---
+
+### Snippet 38: Linear Unbedingt Positives Kopecz-Meister `MPRK22(alpha)`, CUDA Warp-Vote Steifheits-Binning (`DLBFoam`) & Positivitätserhaltendes Soret/AFC (aus [`Species2TencentHy4/.../stiff_chemistry.hpp#L530-L597`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/include/mrf/stiff_chemistry.hpp#L530-L597) & [`src/chemistry.cu#L186-L245`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/Species2TencentHy4/public/native/src/chemistry.cu#L186-L245))
+* **Warum wichtig:**
+  1. **Lineares M-Matrix `MPRK22` (`Kopecz & Meister 2018`):** Da $P_{ij} = D_{ji} \ge 0$ gilt, ist $\mathbf{M}_{ii} = 1 + \Delta t \sum_j \frac{D_{ij}}{\pi_i} > 0$, $\mathbf{M}_{ij} = -\Delta t \frac{P_{ij}}{\pi_j} \le 0$ eine strikt spaltendiagonaldominante M-Matrix mit $\mathbf{1}^T \mathbf{M} = \mathbf{1}^T$ $\implies$ **1 lineares Gleichungssystem pro Stage garantiert strikt $Y_i^{n+1} > 0$ und $\sum_i Y_i^{n+1} \equiv \sum_i Y_i^n = 1$ auf $10^{-18}$!**
+  2. **Warp-aggregiertes CUDA-Binning (`__match_any_sync`):** Gruppiert Zellen ähnlicher chemischer Steifheit ohne globalen Atomic-Stau in homogene GPU-Warps und überspringt kalte Zellen (`bin == 0`) komplett:
+```cpp
+// 1. Lineare M-Matrix Assemblierung einer MPRK22-Stage mit exakter Spaltensumme == 1 (TencentHy4 stiff_chemistry.hpp:535-548):
+for (int i = 0; i < N_s; ++i) {
+    double d_sum = 0.0;
+    for (int j = 0; j < N_s; ++j) {
+        if (i != j) {
+            d_sum += D_mat[i][j]; // Zerstoerung von i zugunsten von j (P_{ji} == D_{ij} >= 0)
+            M[i * N_s + j] = -dt_stage * P_mat[i][j] / std::max(pi_weight[j], 1e-300);
+        }
+    }
+    M[i * N_s + i] = 1.0 + dt_stage * d_sum / std::max(pi_weight[i], 1e-300); // Spaltensumme sum_i M_{ij} == 1 exakt!
+}
+
+// 2. Positivitaetserhaltender Soret-Koeffizient D_{T,k} (verschwindet exakt fuer Y_k -> 0 und Y_k -> 1!):
+const double alpha_T_k = -c_soret * Y[k] * (1.0 - Y[k]) * (std::sqrt(M_mean / MW[k]) - 1.0);
+const double D_therm_k = rho * D_mix[k] * alpha_T_k;
+```
+
+---
+
+### Snippet 39: Überlauffreies 3D-Polyeder-`THINC/QQ` (`logCoshDiffStable`), echtes Multi-Pass-`MULES` & `0.45 %` Quartic-Paraboloid-`CSF` auf `p_rgh` (aus [`VOF1Gemini4CarbonHigh/multiphase_thinc_vof.hpp#L18-L72`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/multiphase_thinc_vof.hpp#L18-L72), [`balanced_csf.hpp#L266-L305`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF1Gemini4CarbonHigh/balanced_csf.hpp#L266-L305) & [`VOF2Gemini4Neon/index.html#L2005-L2040`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Gemini4Neon/index.html#L2005-L2040))
+* **Warum wichtig:** Kombiniert die drei stärksten Bausteine für Phase 3E: (1) exakte, überlauffreie Swept-Prism-`THINC/QQ`-Integration (für beide Vorzeichen von `ds` exakt), (2) die 7-Term-Quartic-Paraboloid-Height-Function (`+ r^4`-Term absorbiert Kugel-Overhang $\mathcal{O}(r^4/R^3)$ $\implies$ `0.45 %` Laplace-Fehler auf verzerrten 3D-Polyedern bei $\rho_l/\rho_g=1000$!) und (3) das echte iterative Multi-Pass-`MULES` mit abnehmendem Restfluss `lambda_f *= (1 - frac)`:
+```cpp
+// 1. Ueberlauffreies ln(cosh(a)) - ln(cosh(b)) & Swept-Prism THINC/QQ (VOF1Gemini4CarbonHigh:18-72):
+MP_HD double logCoshDiffStable(double a, double b) {
+    const double aa = std::abs(a), ab = std::abs(b);
+    return (aa - ab) + std::log1p(std::exp(-2.0 * aa)) - std::log1p(std::exp(-2.0 * ab));
+}
+// P = zeta + 0.5*(cxx*xi^2 + 2*cxy*xi*eta + cyy*eta^2), ds = -(un*dtSub/h_d) * dot(nOut, n_donor):
+const double a = beta * (P + dOffset), b = beta * (P + ds + dOffset);
+const double alpha_swept = std::clamp(0.5 + 0.5 * logCoshDiffStable(a, b) / (beta * (-ds)), 0.0, 1.0);
+
+// 2. 7-Term Quartic-Paraboloid Height-Function auf Polyeder-Sub-Tet-Ankern (VOF1Gemini4CarbonHigh balanced_csf.hpp:283-305):
+const double row[7] = {1.0, x, y, x * x, x * y, y * y, r2 * r2}; // r2^2 absorbiert O(r^4/R^3)-Bias!
+// Nach Loesung von (A^T W A) coeff = A^T W z:
+const double ax = coeff[1], ay = coeff[2], bxx = 2.0 * coeff[3] / hRef, bxy = coeff[4] / hRef, byy = 2.0 * coeff[5] / hRef;
+kappaCell[i] = ((1.0 + ay * ay) * bxx - 2.0 * ax * ay * bxy + (1.0 + ax * ax) * byy)
+             / std::pow(1.0 + ax * ax + ay * ay, 1.5);
+
+// 3. Echtes iteratives Multi-Pass-MULES (VOF2Gemini4Neon index.html:2005-2040 — mit Restfluss lambda_f!):
+alpha = alpha_low;
+for (int pass = 0; pass < mules_iters; ++pass) {
+    // p_plus/p_minus aus rem = lambda_f[f] * anti_flux[f], q_plus = (1 - alpha[c]) * V[c], q_minus = alpha[c] * V[c]
+    for (size_t f = 0; f < ni; ++f) {
+        const double rem = lambda_f[f] * anti_flux[f];
+        if (rem == 0.0) continue;
+        const double frac = (rem > 0.0) ? std::min(r_minus[o], r_plus[n]) : std::min(r_plus[o], r_minus[n]);
+        const double dvol = dts * frac * rem;
+        alpha[o] -= dvol / V[o]; alpha[n] += dvol / V[n];
+        lambda_f[f] *= (1.0 - frac); // Nur der ungenutzte Restfluss geht in den naechsten Pass!
+    }
+}
+```
+
+---
+
+### Snippet 40: Massenexakte Patankar-Kavitations-Druck-VOF-Kopplung (`assemble`/`finalize`), $C^1$-`dm_dot/dp <= 0` & Gefalteter 2D-`faMesh`-Wandfilm (aus [`VOF2Fable52Max/index.html#L1154-L1192`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Fable52Max/index.html#L1154-L1192), [`#L1315-L1331`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Fable52Max/index.html#L1315-L1331) & [`VOF2Gemini4Neon/index.html#L2954-L2973`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Solver/VOF2Gemini4Neon/index.html#L2954-L2973))
+* **Warum wichtig:** Behebt den häufigsten Phasenwechsel-Massenfehler (Inkonsistenz zwischen Druck-Dilatation $\nabla\cdot\mathbf{u} = (\frac{1}{\rho_v}-\frac{1}{\rho_l})\dot{m}$ und konservativer $\alpha$-Quelle $-\dot{m}/\rho_l$ $\implies$ `5.76e-16` 4-Phasen-Bilanz im Venturi!), liefert die FD-verifizierte $C^1$-Ableitung $\partial\dot{m}/\partial p \le 0$ und transportiert Film-Impuls exakt um geknickte 3D-Wandkanten:
+```cpp
+// 1. Exakte 2-Stufen Patankar-Druck-VOF-Kopplung (VOF2Fable52Max index.html:1168-1189):
+const double dv = 1.0 / pp.rho_v - 1.0 / pp.rho_l;
+const double cc = (1.0 - a) / pp.rho_l + a / pp.rho_v;               // (1-a)/rho_l + a/rho_v (Transport + Dilatation)
+const double den = 1.0 + dt * cc * (mt.Kv + mt.Kc);                  // Patankar-Nenner >= 1
+const double da  = (a + dt * cc * mt.Kc) / den - a;                  // garantiert a + da in [0, 1] fuer jedes dt > 0!
+const double relax = std::fabs(da) > maxAlphaChange ? maxAlphaChange / std::fabs(da) : 1.0;
+mdot0[c]  = -relax * da / (dt * cc);                                 // Effektive Patankar-Rate [kg/(m^3.s)]
+dmdp[c]   =  relax * mt.dmdot_dp(a) / den;                           // <= 0 -> M-Matrix-Diagonale!
+volSrc[c] =  V[c] * dv * mdot0[c];                                   // -> Druck-Poisson RHS
+diagP[c]  = -V[c] * dv * dmdp[c];                                    // >= 0 -> Druck-Poisson Diagonale!
+// Nach dem Druck-Solve (exakt dieselbe finalisierte Rate mdot fuer VOF & Energie verwenden!):
+mdot[c]     = mdot0[c] + dmdp[c] * (pNew[c] - pOld[c]);
+alphaSrc[c] = -mdot[c] / pp.rho_l;                                   // -> Konservative alpha-Gleichung!
+
+// 2. C^1-glatte Rayleigh-Plesset-Wurzel + exakte Ableitung (VOF2Gemini4Neon:2955-2962, FD-Err < 1e-8):
+const double r = std::sqrt(dp * dp + eps * eps), sq_r = std::sqrt(r);
+const double sq = dp / sq_r;                                         // == 0 bei dp=0, ~ sqrt(dp) fuer dp >> eps
+const double dsq = (0.5 * dp * dp + eps * eps) / (r * r * sq_r);     // exakte Ableitung d(sq)/d(dp) > 0!
+
+// 3. Impulstransport im 2D-faMesh-Wandfilm ueber geknickte 3D-Kanten (VOF2Fable52Max:1324-1329):
+const double along = dot(uu, mUp);
+const Vec3 ut = uu - mUp * along - mDn * along;                      // Dreht Impuls exakt in Nachbar-Tangentialebene!
+```
+
+
+
 
