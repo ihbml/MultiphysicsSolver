@@ -242,3 +242,5 @@ CFD_SOLVER_API int32_t cfd_solver_step_dpm_wallfilm(
     int32_t* total_hops_out,          /* optional scalar: total CellFaceCSR hops */
     double* mass_summary_out          /* optional [4]: [m_part_after, m_film_added, m_evap_added, m_balance_err] */
 );
+
+#include "cfd_solver_phase3f_abi.h"

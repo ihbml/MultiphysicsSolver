@@ -322,3 +322,58 @@ fields = [
   ["p_ref", "f64", 128],
   ["alpha_nuc", "f64", 136],
 ]
+
+[solver_struct.SolverSolidConfigC]
+size = 80
+fields = [
+  ["material_model", "i32", 0],
+  ["transient_mode", "i32", 4],
+  ["max_newton_iters", "i32", 8],
+  ["max_linear_iters", "i32", 12],
+  ["young_modulus", "f64", 16],
+  ["poisson_ratio", "f64", 24],
+  ["rho_solid", "f64", 32],
+  ["alpha_thermal", "f64", 40],
+  ["t_ref", "f64", 48],
+  ["rhie_chow_alpha", "f64", 56],
+  ["dt", "f64", 64],
+  ["tol_rel", "f64", 72],
+]
+
+[solver_struct.SolverFsiConfigC]
+size = 80
+fields = [
+  ["coupling_mode", "i32", 0],
+  ["max_fsi_iters", "i32", 4],
+  ["q_reuse", "i32", 8],
+  ["pad0", "i32", 12],
+  ["omega_init", "f64", 16],
+  ["qr_tol", "f64", 24],
+  ["rbf_radius", "f64", 32],
+  ["ale_eps", "f64", 40],
+  ["dt", "f64", 48],
+  ["shear_modulus", "f64", 56],
+  ["tol_rel", "f64", 64],
+  ["pad1", "f64", 72],
+]
+
+[solver_struct.SolverBatteryMhdConfigC]
+size = 112
+fields = [
+  ["module_mode", "i32", 0],
+  ["substeps", "i32", 4],
+  ["max_linear_iters", "i32", 8],
+  ["dim", "i32", 12],
+  ["dt", "f64", 16],
+  ["current_a", "f64", 24],
+  ["capacity_ah", "f64", 32],
+  ["rho_cp", "f64", 40],
+  ["h_coolant", "f64", 48],
+  ["t_coolant", "f64", 56],
+  ["sigma_elec", "f64", 64],
+  ["q_aero_cold", "f64", 72],
+  ["p_stag_pa", "f64", 80],
+  ["sph_support_h", "f64", 88],
+  ["tol_rel", "f64", 96],
+  ["pad0", "f64", 104],
+]

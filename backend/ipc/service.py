@@ -79,6 +79,7 @@ from .binary_buffers import (
     unpack_mesh_quality_buffer,
 )
 from .async_jobs import AsyncJobManager, JobRecord, JobStatus
+from .multiphysics_ipc import get_physics_capabilities, run_multiphysics_job
 from .telemetry import TelemetryStreamer
 
 
@@ -259,6 +260,7 @@ class IPCService:
         self._geometry_cache: Dict[str, Dict[str, Any]] = {}
         self._mesh_cache: Dict[str, Dict[str, Any]] = {}
         self._active_solvers: Dict[str, Dict[str, Any]] = {}
+        self._shm_orchestrators: Dict[str, Any] = {}
 
         # Register endpoint dispatcher
         self._handlers: Dict[str, Callable[[Any], Any]] = {
@@ -272,6 +274,8 @@ class IPCService:
             "case.validate": self.endpoint_case_validate,
             "case.generate": self.endpoint_case_generate,
             "solver.start": self.endpoint_solver_start,
+            "solver.run_multiphysics": self.endpoint_solver_run_multiphysics,
+            "physics.capabilities": self.endpoint_physics_capabilities,
             "solver.write_now": self.endpoint_solver_write_now,
             "solver.stop_graceful": self.endpoint_solver_stop_graceful,
             "solver.abort": self.endpoint_solver_abort,
@@ -733,6 +737,28 @@ class IPCService:
     # -------------------------------------------------------------------------
     # 10. solver.start
     # -------------------------------------------------------------------------
+    def endpoint_physics_capabilities(self, params: Any) -> Dict[str, Any]:
+        """Returns native Phase 3A-3G capabilities, hardware profile & Dirac ports."""
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("physics.capabilities parameters must be an object")
+        return get_physics_capabilities()
+
+    def endpoint_solver_run_multiphysics(self, params: Any) -> Dict[str, Any]:
+        """Runs a coupled Phase 3A-3G multiphysics job with optional OS-SHM v3 streaming."""
+        if not isinstance(params, dict):
+            raise ValueError("solver.run_multiphysics parameters must be an object")
+        res = run_multiphysics_job(params, keep_shm_registry=self._shm_orchestrators)
+        self._active_solvers[res["run_id"]] = {
+            "run_id": res["run_id"],
+            "case_dir": str(params.get("case_dir", "")),
+            "solver": "multiphysics_cpp20",
+            "status": res["status"],
+            "solver_mode": "multiphysics_cpp20",
+            "active_modules": res["active_modules"],
+            "start_time": time.time(),
+        }
+        return res
+
     def endpoint_solver_start(self, params: Any) -> Dict[str, Any]:
         if not isinstance(params, dict):
             raise ValueError("solver.start parameters must be an object")
@@ -747,6 +773,21 @@ class IPCService:
         mpi_ranks = int(params.get("mpi_ranks", 16))
         execute_binary = bool(params.get("execute_binary", False))
         solver_cmd = params.get("solver_cmd")
+
+        if solver_mode == "multiphysics_cpp20":
+            mp_res = run_multiphysics_job(params, keep_shm_registry=self._shm_orchestrators)
+            mp_run_id = mp_res["run_id"]
+            self._active_solvers[mp_run_id] = {
+                "run_id": mp_run_id,
+                "case_dir": str(case_dir),
+                "solver": solver,
+                "mpi_ranks": mpi_ranks,
+                "status": mp_res["status"],
+                "solver_mode": "multiphysics_cpp20",
+                "active_modules": mp_res["active_modules"],
+                "start_time": time.time(),
+            }
+            return mp_res
 
         if solver_mode == "native_cpp20":
             mphys_path = params.get("mphys_path")
@@ -986,6 +1027,9 @@ class IPCService:
                 ctrl_path.write_text(text, encoding="utf-8")
                 ctrl_path.write_text(text, encoding="utf-8")
 
+        if run_id and run_id in self._shm_orchestrators:
+            self._shm_orchestrators.pop(run_id).close()
+
         return {
             "status": "stopping",
             "case_dir": str(target_path) if target_path else "",
@@ -1010,6 +1054,9 @@ class IPCService:
                 except subprocess.TimeoutExpired:
                     proc.kill()
             self.job_manager.cancel_job(run_id)
+
+        if run_id and run_id in self._shm_orchestrators:
+            self._shm_orchestrators.pop(run_id).close()
 
         return {
             "run_id": run_id,

@@ -1,9 +1,17 @@
-"""Unified Multiphysics Pipeline Orchestrator (Phases 3A-3E + Live OS-SHM CFDFLD03 v3 Streaming)."""
+"""Unified Multiphysics Pipeline Orchestrator (Phases 3A-3G + OS-SHM v3).
+
+Couples Flow/Turbulence (3A), Radiation/CHT (3B), Acoustics (3C), Stiff
+Chemistry (3D), Multiphase VOF/CSF/Cavitation (3E), Solid-FVM/FSI (3F), and
+Cluster C Specialty Physics (3G: Battery, MHD, TPS, OPMIS) with a
+Port-Hamiltonian Dirac SI/passivity auditor and live CFDFLD03 v3 OS-SHM
+streaming.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+import logging
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -11,9 +19,11 @@ from backend.meshing.models import UnstructuredMesh
 from backend.native_rust.shm_field_ring import ShmFieldRingWriter
 from backend.solver.acoustics import AcousticsConfig, AcousticsModel, AcousticsSolver
 from backend.solver.chemistry import ChemistryConfig, ChemistrySolver
+from backend.solver.cluster_c import ClusterCConfig, ClusterCMode, ClusterCSolver
 from backend.solver.multiphase_vof import MultiphaseVofSolver, VofConfig
 from backend.solver.native_driver import NativeSolverConfig, PatchBC
 from backend.solver.radiation_cht import ChtConfig, RadiationChtSolver, RadiationConfig
+from backend.solver.solid_fsi import FsiConfig, SolidConfig, SolidFsiSolver
 from backend.solver.solver_ex import (
     ContinuumConfig,
     ExecConfig,
@@ -22,10 +32,115 @@ from backend.solver.solver_ex import (
     TurbulenceConfig,
 )
 
+logger = logging.getLogger(__name__)
+
+# SI base-unit exponent tuple: [kg, m, s, K, A, mol, cd].
+SI_WATT_EXPONENTS: Tuple[int, int, int, int, int, int, int] = (1, 2, -3, 0, 0, 0, 0)
+
+# Canonical Port-Hamiltonian Dirac interface power-conjugate pairs (e, f).
+# Every pair MUST satisfy dim(e) + dim(f) == [1, 2, -3, 0, 0, 0, 0] ([W]).
+PORT_HAMILTONIAN_INTERFACES: Dict[str, Dict[str, Any]] = {
+    "cht_thermal": {
+        "effort_name": "temperature_K",
+        "effort_dim": (0, 0, 0, 1, 0, 0, 0),
+        "flow_name": "entropy_rate_W_per_K",
+        "flow_dim": (1, 2, -3, -1, 0, 0, 0),
+    },
+    "fsi_mechanical": {
+        "effort_name": "interface_force_N",
+        "effort_dim": (1, 1, -2, 0, 0, 0, 0),
+        "flow_name": "interface_velocity_m_per_s",
+        "flow_dim": (0, 1, -1, 0, 0, 0, 0),
+    },
+    "battery_electrothermal": {
+        "effort_name": "terminal_voltage_V",
+        "effort_dim": (1, 2, -3, 0, -1, 0, 0),
+        "flow_name": "electric_current_A",
+        "flow_dim": (0, 0, 0, 0, 1, 0, 0),
+    },
+    "mhd_electromagnetic": {
+        "effort_name": "electric_potential_V",
+        "effort_dim": (1, 2, -3, 0, -1, 0, 0),
+        "flow_name": "face_current_A",
+        "flow_dim": (0, 0, 0, 0, 1, 0, 0),
+    },
+    "tps_ablation": {
+        "effort_name": "specific_enthalpy_J_per_kg",
+        "effort_dim": (0, 2, -2, 0, 0, 0, 0),
+        "flow_name": "mass_flux_kg_per_s",
+        "flow_dim": (1, 0, -1, 0, 0, 0, 0),
+    },
+}
+
+
+def verify_port_hamiltonian_power_pair(
+    dim_effort: Sequence[int],
+    dim_flow: Sequence[int],
+) -> bool:
+    """Verifies that effort * flow has exact SI dimension Watt [kg*m^2/s^3].
+
+    Args:
+      dim_effort: Length-7 SI base-unit exponent tuple for effort variable e.
+      dim_flow: Length-7 SI base-unit exponent tuple for flow variable f.
+
+    Returns:
+      True if dim_effort + dim_flow == (1, 2, -3, 0, 0, 0, 0), else False.
+
+    Raises:
+      ValueError: If either exponent sequence does not have length 7.
+    """
+    if len(dim_effort) != 7 or len(dim_flow) != 7:
+        raise ValueError("SI exponent tuples must have length 7: [kg, m, s, K, A, mol, cd].")
+    return tuple(int(e) + int(f) for e, f in zip(dim_effort, dim_flow)) == SI_WATT_EXPONENTS
+
+
+def audit_dirac_power_balance(
+    power_a_w: float,
+    power_b_w: float,
+    rel_tol: float = 1e-10,
+) -> Dict[str, Any]:
+    """Audits runtime Dirac interface power conservation / passivity.
+
+    A lossless Dirac coupling satisfies power_a + power_b == 0; a dissipative
+    passive coupling satisfies power_a + power_b <= rel_tol * scale.
+
+    Args:
+      power_a_w: Power leaving subsystem A [W].
+      power_b_w: Power leaving subsystem B [W].
+      rel_tol: Relative conservation/passivity tolerance.
+
+    Returns:
+      Dictionary containing net power imbalance [W], relative imbalance,
+      and boolean lossless/passive pass flags.
+    """
+    scale = max(abs(float(power_a_w)), abs(float(power_b_w)), 1.0)
+    net_w = float(power_a_w) + float(power_b_w)
+    rel_err = abs(net_w) / scale
+    return {
+        "power_a_w": float(power_a_w),
+        "power_b_w": float(power_b_w),
+        "net_power_w": net_w,
+        "rel_imbalance": rel_err,
+        "lossless_ok": rel_err <= rel_tol,
+        "passive_ok": net_w <= rel_tol * scale,
+    }
+
+
+def audit_all_port_hamiltonian_contracts() -> Dict[str, bool]:
+    """Verifies all registered Port-Hamiltonian SI interface contracts.
+
+    Returns:
+      Mapping from interface name to boolean Watt-dimension compliance.
+    """
+    return {
+        name: verify_port_hamiltonian_power_pair(spec["effort_dim"], spec["flow_dim"])
+        for name, spec in PORT_HAMILTONIAN_INTERFACES.items()
+    }
+
 
 @dataclass
 class MultiphysicsCouplingPlan:
-    """Declarative configuration for a coupled Phase 3A-3E multiphysics step."""
+    """Declarative configuration for a coupled Phase 3A-3G multiphysics run."""
 
     flow_cfg: NativeSolverConfig
     exec_cfg: Optional[ExecConfig] = None
@@ -37,13 +152,16 @@ class MultiphysicsCouplingPlan:
     rad_cfg: Optional[RadiationConfig] = None
     cht_cfg: Optional[ChtConfig] = None
     acoustics_cfg: Optional[AcousticsConfig] = None
+    solid_cfg: Optional[SolidConfig] = None
+    fsi_cfg: Optional[FsiConfig] = None
+    cluster_c_cfg: Optional[ClusterCConfig] = None
     shm_ring_name: Optional[str] = None
     shm_payload_bytes: int = 262_144
 
 
 @dataclass
 class MultiphysicsStepReport:
-    """Structured conservation & finiteness audit for a coupled multiphysics step (IPC-ready)."""
+    """Structured conservation & finiteness audit for a coupled step."""
 
     step_id: int
     sim_time: float
@@ -58,9 +176,15 @@ class MultiphysicsStepReport:
     t_min_k: Optional[float] = None
     t_max_k: Optional[float] = None
     acoustics_converged: Optional[bool] = None
+    solid_converged: Optional[bool] = None
+    solid_max_disp_m: Optional[float] = None
+    mhd_charge_residual: Optional[float] = None
+    battery_t_max_k: Optional[float] = None
+    port_hamiltonian_valid: bool = True
     shm_published_slot: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        """Serializes the step report to a JSON-compatible dictionary."""
         return {
             "step_id": self.step_id,
             "sim_time": self.sim_time,
@@ -75,21 +199,35 @@ class MultiphysicsStepReport:
             "t_min_k": self.t_min_k,
             "t_max_k": self.t_max_k,
             "acoustics_converged": self.acoustics_converged,
+            "solid_converged": self.solid_converged,
+            "solid_max_disp_m": self.solid_max_disp_m,
+            "mhd_charge_residual": self.mhd_charge_residual,
+            "battery_t_max_k": self.battery_t_max_k,
+            "port_hamiltonian_valid": self.port_hamiltonian_valid,
             "shm_published_slot": self.shm_published_slot,
         }
 
 
 class MultiphysicsOrchestrator:
-    """Operator-splitting orchestrator coupling Flow/Turb (3A), Radiation/CHT (3B), Acoustics (3C),
-    Stiff Chemistry (3D), Multiphase VOF/CSF/Cavitation (3E), and crash-safe OS-SHM v3 streaming."""
+    """Operator-splitting orchestrator coupling Phases 3A-3G and OS-SHM v3."""
 
     def __init__(self, plan: MultiphysicsCouplingPlan) -> None:
         self.plan = plan
         self._flow = ExtendedFVMSolver()
         self._vof = MultiphaseVofSolver() if plan.vof_cfg is not None else None
         self._chem = ChemistrySolver() if plan.chem_cfg is not None else None
-        self._rad = RadiationChtSolver() if (plan.rad_cfg is not None or plan.cht_cfg is not None) else None
+        self._rad = (
+            RadiationChtSolver()
+            if (plan.rad_cfg is not None or plan.cht_cfg is not None)
+            else None
+        )
         self._ac = AcousticsSolver() if plan.acoustics_cfg is not None else None
+        self._solid_fsi = (
+            SolidFsiSolver()
+            if (plan.solid_cfg is not None or plan.fsi_cfg is not None)
+            else None
+        )
+        self._cluster_c = ClusterCSolver() if plan.cluster_c_cfg is not None else None
         self._shm: Optional[ShmFieldRingWriter] = (
             ShmFieldRingWriter(plan.shm_ring_name, plan.shm_payload_bytes)
             if plan.shm_ring_name
@@ -97,6 +235,7 @@ class MultiphysicsOrchestrator:
         )
 
     def close(self) -> None:
+        """Releases any open OS-SHM ring writer handle."""
         if self._shm is not None:
             self._shm.close()
             self._shm = None
@@ -121,9 +260,37 @@ class MultiphysicsOrchestrator:
         t_init: Optional[np.ndarray] = None,
         acoustics_bc_type: Optional[np.ndarray] = None,
         acoustics_bc_val: Optional[np.ndarray] = None,
+        solid_bc_type: Optional[np.ndarray] = None,
+        solid_bc_val: Optional[np.ndarray] = None,
+        b_field: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
+        """Executes one coupled operator-splitting step across active modules.
+
+        Args:
+          mesh: Unstructured polyhedral FVM mesh.
+          patch_bcs: Boundary condition specifications for the flow solver.
+          step_id: Monotonic step index.
+          sim_time: Physical simulation time [s].
+          cell_region: Optional region IDs per cell (0=fluid, 1=solid).
+          cell_kappa: Optional thermal conductivity per cell [W/(m*K)].
+          alpha_init: Optional initial VOF liquid fraction in [0, 1].
+          y_init: Optional initial species mass fractions [n_cells, n_species].
+          t_init: Optional initial cell temperature [K].
+          acoustics_bc_type: Optional boundary condition types for Helmholtz.
+          acoustics_bc_val: Optional boundary values for Helmholtz.
+          solid_bc_type: Optional boundary condition types for Solid-FVM.
+          solid_bc_val: Optional boundary values for Solid-FVM [n_faces, 3].
+          b_field: Optional magnetic flux density [n_cells, 3] [T] for MHD.
+
+        Returns:
+          Dictionary of output field arrays and the `MultiphysicsStepReport`.
+        """
         nc = int(mesh.num_cells)
-        report = MultiphysicsStepReport(step_id=step_id, sim_time=sim_time)
+        report = MultiphysicsStepReport(
+            step_id=step_id,
+            sim_time=sim_time,
+            port_hamiltonian_valid=all(audit_all_port_hamiltonian_contracts().values()),
+        )
         fields_out: Dict[str, Any] = {}
         shm_payload: Dict[str, np.ndarray] = {}
 
@@ -149,12 +316,14 @@ class MultiphysicsOrchestrator:
         fm_field = flow_res["face_mass"]
 
         report.flow_converged = bool(flow_res["report"].converged)
-        fields_out.update({"u": u_field, "p": p_field, "t": t_field, "rho": rho_field, "turb": turb_field})
+        fields_out.update(
+            {"u": u_field, "p": p_field, "t": t_field, "rho": rho_field, "turb": turb_field}
+        )
         shm_payload["U"] = np.ascontiguousarray(u_field, dtype=np.float64)
         shm_payload["p"] = np.ascontiguousarray(p_field, dtype=np.float64)
         shm_payload["T"] = np.ascontiguousarray(t_field, dtype=np.float64)
 
-        # 2. Optional Multiphase VOF + Balanced-Force CSF + Patankar Cavitation (Phase 3E)
+        # 2. Optional Multiphase VOF + Balanced-Force CSF + Cavitation (Phase 3E)
         if self._vof is not None and self.plan.vof_cfg is not None and alpha_init is not None:
             report.active_modules.append("multiphase_vof_3e")
             rho_mean = float(np.mean(rho_field)) if len(rho_field) > 0 else self.plan.flow_cfg.rho
@@ -179,11 +348,22 @@ class MultiphysicsOrchestrator:
         if self._chem is not None and self.plan.chem_cfg is not None and y_init is not None:
             report.active_modules.append("stiff_chemistry_3d")
             k_t = np.maximum(turb_field[:, 0], 1e-12) if turb_field is not None else None
-            eps_t = np.maximum(0.09 * turb_field[:, 0] * turb_field[:, 1], 1e-12) if turb_field is not None else None
-            nu_l = np.full(nc, self.plan.flow_cfg.mu / max(self.plan.flow_cfg.rho, 1e-12), dtype=np.float64)
+            eps_t = (
+                np.maximum(0.09 * turb_field[:, 0] * turb_field[:, 1], 1e-12)
+                if turb_field is not None
+                else None
+            )
+            nu_l = np.full(
+                nc, self.plan.flow_cfg.mu / max(self.plan.flow_cfg.rho, 1e-12), dtype=np.float64
+            )
             chem_res = self._chem.step_chemistry(
-                y_init, t_field, rho_field, self.plan.chem_cfg,
-                k_turb=k_t, eps_turb=eps_t, nu_lam=nu_l,
+                y_init,
+                t_field,
+                rho_field,
+                self.plan.chem_cfg,
+                k_turb=k_t,
+                eps_turb=eps_t,
+                nu_lam=nu_l,
             )
             y_out = chem_res["y"]
             t_field = chem_res["t"]
@@ -218,8 +398,16 @@ class MultiphysicsOrchestrator:
         # 5. Optional Acoustics: Helmholtz-PML + Proudman RANS Noise (Phase 3C)
         if self._ac is not None and self.plan.acoustics_cfg is not None:
             report.active_modules.append("acoustics_3c")
-            k_t = np.maximum(turb_field[:, 0], 0.0) if turb_field is not None else np.zeros(nc, dtype=np.float64)
-            eps_t = np.maximum(0.09 * turb_field[:, 0] * turb_field[:, 1], 0.0) if turb_field is not None else np.zeros(nc, dtype=np.float64)
+            k_t = (
+                np.maximum(turb_field[:, 0], 0.0)
+                if turb_field is not None
+                else np.zeros(nc, dtype=np.float64)
+            )
+            eps_t = (
+                np.maximum(0.09 * turb_field[:, 0] * turb_field[:, 1], 0.0)
+                if turb_field is not None
+                else np.zeros(nc, dtype=np.float64)
+            )
             ac_res = self._ac.solve_helmholtz(
                 mesh,
                 self.plan.acoustics_cfg,
@@ -235,7 +423,92 @@ class MultiphysicsOrchestrator:
             if ac_res["proudman_pa"] is not None:
                 shm_payload["P_ac"] = np.ascontiguousarray(ac_res["proudman_pa"], dtype=np.float64)
 
-        # 6. Conservation & Finiteness Audit + Live OS-SHM v3 Publish
+        # 6. Optional Solid-FVM Thermo-Elasticity (Phase 3F)
+        if self._solid_fsi is not None and self.plan.solid_cfg is not None:
+            report.active_modules.append("solid_fvm_3f")
+            nf = int(mesh.num_faces)
+            s_bct = (
+                solid_bc_type
+                if solid_bc_type is not None
+                else np.zeros(nf, dtype=np.int32)
+            )
+            s_bcv = (
+                solid_bc_val
+                if solid_bc_val is not None
+                else np.zeros((nf, 3), dtype=np.float64)
+            )
+            if solid_bc_type is None:
+                # Default: clamp boundary faces on min-x face to avoid rigid-body mode.
+                x_min = float(np.min(mesh.face_centres[:, 0]))
+                bnd = mesh.neighbour < 0
+                s_bct[bnd & (mesh.face_centres[:, 0] <= x_min + 1e-9)] = 1
+            s_res = self._solid_fsi.solve_solid_fvm(
+                mesh,
+                self.plan.solid_cfg,
+                bc_type_face=s_bct,
+                bc_val_face=s_bcv,
+                t_cell=t_field,
+            )
+            fields_out["u_solid"] = s_res["u"]
+            fields_out["sigma_solid"] = s_res["sigma"]
+            report.solid_converged = bool(s_res["report"].converged)
+            report.solid_max_disp_m = float(np.max(np.linalg.norm(s_res["u"], axis=1)))
+            shm_payload["D_s"] = np.ascontiguousarray(s_res["u"], dtype=np.float64)
+
+        # 7. Optional Cluster C Specialty Module (Phase 3G: MHD / Battery)
+        if self._cluster_c is not None and self.plan.cluster_c_cfg is not None:
+            cc_cfg = self.plan.cluster_c_cfg
+            if cc_cfg.module_mode == ClusterCMode.MHD_4STEP:
+                report.active_modules.append("mhd_4step_3g")
+                b_use = (
+                    b_field
+                    if b_field is not None
+                    else np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float64), (nc, 1))
+                )
+                mhd_res = self._cluster_c.step_mhd_electric_potential(
+                    mesh.owner,
+                    mesh.neighbour,
+                    mesh.cell_centres,
+                    mesh.cell_volumes,
+                    mesh.face_centres,
+                    mesh.face_areas,
+                    u_field,
+                    b_use,
+                    cc_cfg,
+                )
+                fields_out["phi_elec"] = mhd_res["phi"]
+                fields_out["j_elec"] = mhd_res["j_cell"]
+                fields_out["lorentz"] = mhd_res["lorentz"]
+                fields_out["joule_heat"] = mhd_res["joule"]
+                report.mhd_charge_residual = float(mhd_res["report"].mass_imbalance)
+                shm_payload["J_mhd"] = np.ascontiguousarray(mhd_res["joule"], dtype=np.float64)
+            elif cc_cfg.module_mode == ClusterCMode.BATTERY_ECM_ABUSE:
+                report.active_modules.append("battery_runaway_3g")
+                bat_res = self._cluster_c.step_battery_thermal_runaway(
+                    mesh.owner,
+                    mesh.neighbour,
+                    mesh.cell_centres,
+                    mesh.cell_volumes,
+                    mesh.face_centres,
+                    mesh.face_areas,
+                    t_field.copy(),
+                    np.full(nc, 0.8, dtype=np.float64),
+                    np.zeros(nc, dtype=np.float64),
+                    np.zeros(nc, dtype=np.float64),
+                    np.full(nc, 0.15, dtype=np.float64),
+                    np.full(nc, 0.75, dtype=np.float64),
+                    np.full(nc, 0.04, dtype=np.float64),
+                    np.full(nc, 1.0, dtype=np.float64),
+                    np.full(nc, 0.033, dtype=np.float64),
+                    cc_cfg,
+                )
+                t_field = bat_res["t"]
+                fields_out["t"] = t_field
+                fields_out["battery_telemetry"] = bat_res["telemetry"]
+                report.battery_t_max_k = float(np.max(t_field))
+                shm_payload["T"] = np.ascontiguousarray(t_field, dtype=np.float64)
+
+        # 8. Conservation & Finiteness Audit + Live OS-SHM v3 Publish
         report.t_min_k = float(np.min(t_field))
         report.t_max_k = float(np.max(t_field))
         for arr in shm_payload.values():
@@ -248,3 +521,60 @@ class MultiphysicsOrchestrator:
 
         fields_out["report"] = report
         return fields_out
+
+    def run_coupled_sequence(
+        self,
+        mesh: UnstructuredMesh,
+        patch_bcs: List[PatchBC],
+        *,
+        n_steps: int = 1,
+        dt: float = 1e-3,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Runs a multi-step warm-started coupled sequence with NaN circuit breaker.
+
+        Args:
+          mesh: Unstructured polyhedral FVM mesh.
+          patch_bcs: Boundary condition specifications for the flow solver.
+          n_steps: Number of coupled steps to execute (>= 1).
+          dt: Physical time increment between steps [s].
+          **kwargs: Initial fields forwarded to `run_coupled_step`.
+
+        Returns:
+          Dictionary with final `fields`, list of `step_reports`, and `aborted`.
+        """
+        if n_steps < 1:
+            raise ValueError("n_steps must be >= 1.")
+        step_reports: List[Dict[str, Any]] = []
+        state = dict(kwargs)
+        last_out: Dict[str, Any] = {}
+        aborted = False
+
+        for step in range(1, n_steps + 1):
+            last_out = self.run_coupled_step(
+                mesh,
+                patch_bcs,
+                step_id=step,
+                sim_time=step * float(dt),
+                **state,
+            )
+            rep: MultiphysicsStepReport = last_out["report"]
+            step_reports.append(rep.to_dict())
+            if not rep.all_finite:
+                logger.error("Non-finite field detected at coupled step %d; aborting sequence.", step)
+                aborted = True
+                break
+            # Chain updated fields into the next warm-started step.
+            if "t" in last_out:
+                state["t_init"] = last_out["t"]
+            if "alpha" in last_out:
+                state["alpha_init"] = last_out["alpha"]
+            if "y" in last_out:
+                state["y_init"] = last_out["y"]
+
+        return {
+            "fields": last_out,
+            "step_reports": step_reports,
+            "steps_completed": len(step_reports),
+            "aborted": aborted,
+        }

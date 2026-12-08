@@ -11,7 +11,7 @@
 flowchart LR
     P1["Phase 1: Fundament, CAD &<br/>Prototyp-Kern (Erledigt)"] --> P20["Phase 2.0: Architektur-Härtung,<br/>Pass-Pipeline & High-Scale Mesher<br/>(Sprints 1–3, Erledigt)"]
     P20 --> P25["Phase 2.5: Dual-Mode Coupled/PISO<br/>C++20/CUDA Solver & .mphys Streaming (AKTUELL)"]
-    P25 --> P3["Phase 3: Die 13 Physik-Module &<br/>Natives Rust wgpu/egui Cockpit"]
+    P25 --> P3["Phase 3: Multiphysik-Module 3A-3G (Erledigt) &<br/>Natives Rust wgpu/egui Cockpit (Offen)"]
     P3 --> P4["Phase 4: Hybrider Enzyme/NURBS-Adjoint,<br/>SIMP/FOSM TopOpt & ASME V&V 20"]
     P4 --> P5["Phase 5 (Future Horizon): MPI-Cluster<br/>(100M+ Zellen) & Quantum-Ready CFD"]
 ```
@@ -93,17 +93,18 @@ flowchart LR
 
 *(Deklarativ spezifiziert über `ModuleSpec` + Port-Hamiltonsche Dirac-Leistungs-Ports $(e_\alpha, f_\alpha)$ mit $\dim(e\cdot f) = [\text{W}]$, `Snippet 23`)*
 
-* [ ] **Cluster A — Thermal, Turbulence, Porous, Radiation & Reacting Flows (`Snippets 16, 24, 29`):**
-  * **Turbulence & All-$y^+$ Walls:** $k\text{-}\omega$ SST (Patankar-positiv), `SA-noft2`, WALE-LES ($\operatorname{tr}(\mathbf{g}^2)$), Spalding-Newton-$u_\tau$ & Jayatilleke-$P(Pr,Pr_t)$ inkl. Krümmungskorrektur (CCBC).
-  * **Multi-Region CHT:** Monolithische harmonische Grenzflächenkopplung + 3-Schritt Aitken-$\Delta^2$ Robin-Robin-Kopplung.
-  * **Species & Stiff Chemistry:** AoT Sparse-Chemie-Codegen (`generate_mechanism.py` mit strikter Massenerhaltung $\sum_i W_i\nu_{ir}=0$), Modified Patankar (MPRK) & 32-Zellen GPU-Shared-Memory Work-Stealing.
-  * **Porous Media & Radiation:** Anisotropes Darcy-Forchheimer mit exakter analytischer Rang-1-Tangentenmatrix + P1-Marshak & $S_8/S_{16}$ Gauss-Legendre `fvDOM` mit Spiegel-Reflexion.
-* [ ] **Cluster B — Compressible Real-Gas, Cavitation, OPMIS SPH-FVM & Wall-Film (`Snippet 27`):**
-  * **All-Mach & Real-Gas:** Newton-freie quadratische Peng-Robinson-EOS in $w = \sqrt{T}$, All-Mach HLLC / AUSM+-up & Schnerr-Sauer-Kavitation.
-  * **Hybrid SPH-FVM (`OPMIS`) & Thin Film (`faMesh`):** Wendland-$C^2$ MLS-Renormierung mit gekrümmter Geisterwand-Vervollständigung, Lagrange-Spray & 2D-Wandfilm mit Bai-Gosman 4-Regime-Tropfenaufprall (`Stick/Rebound/Spread/Splash`).
-* [ ] **Cluster C — Battery Runaway, FWH Aeroacoustics, MHD, TPS Ablation & Monolithic FSI (`Snippets 23, 28`):**
-  * **Battery Abuse:** 2-RC-Thevenin-ECM + 4-Stufen Hatchard-Spotnitz Thermal Runaway mit SEI-Tunnelbarriere $\exp(-t_{\text{SEI}}/t_{\text{SEI},0})$ und $5\times 5$ `expm_phi1`/`Ros2`-Integrator.
-  * **Aeroacoustics, MHD & TPS:** Farassat 1A mit bewegten/permeablen Flächen ($\tau^*$-Bisektion), Ni et al. stromerhaltende 4-Schritt-MHD ($Ha = 1\dots 100+$), poröse PICA-Pyrolyse/Ablation sowie exakte **3D Swept-Volume Simpson-BDF2-DGCL-ALE** (`triangle_sweep` + `enforce_dgcl`, `AUD-024`).
+* [x] **Cluster A — Thermal, Turbulence (Phase 3A), Porous, Radiation/CHT (Phase 3B) & Reacting Flows (Phase 3D) (`Snippets 16, 24, 29, 34, 35, 37, 38`):**
+  * **Turbulence & All-$y^+$ Walls (`flow_solver_ex.cpp`):** 23 Turbulenzmodelle (inkl. $k\text{-}\omega$ SST, `SA-noft2`, `GEKO`, `QCR`/`EARSM`/`RSM`, 3-/4-Gleichungs-Transition, WALE-LES, IDDES) + Spalding-Newton-$u_\tau$ & Jayatilleke-$P(Pr,Pr_t)$.
+  * **Multi-Region CHT & GPU/CPU Radiation (`radiation_cht_solver.cpp`, `fvm_radiation_cuda.cu`):** Konormale $3\times 3$-SPD-Tensor-CHT + $R_{\text{contact}}$ + Aitken-$\Delta^2$ Robin-Robin + P1-Marshak, GCL-pixeliertes $S_8$-`fvDOM` mit Sinkhorn-Knopp-Spiegelreflexion, Smith-(1982)-WSGGM und BVH-`S2S` (inkl. GTX-1070-CUDA-Kernen).
+  * **Species & Stiff Chemistry (`chemistry_solver.cpp`):** GRI-3.0 `H2/O2/Ar` & `CH4/Air`, exakte analytische Troe/SRI/variable-$c_p$-Jacobi-Matrix, `ROS3P` & lineares M-Matrix-`MPRK22(alpha)`, `EDC`/`PaSR`-TCI, Wilke/Hirschfelder-Curtiss + positivitätserhaltendes Soret & Bosanquet/Thiele-Wandkatalyse.
+* [x] **Cluster B — Compressible Real-Gas, Multiphase VOF/CSF/Cavitation/DPM/Wall-Film (Phase 3E) & OPMIS SPH-FVM (`Snippets 27, 39, 40`):**
+  * **All-Mach & Real-Gas (`compressible_solver.cpp`):** Newton-freie quadratische Peng-Robinson-EOS in $w = \sqrt{T}$, All-Mach HLLC / `ECKEP+HES` & 2-Pass-`eMOOD`.
+  * **Multiphase VOF, Cavitation & DPM/EWF (`multiphase_vof_solver.cpp`):** 3D-Polyeder-`THINC/QQ` (`log_cosh_diff_stable`), iteratives Multi-Pass-`MULES`, 7-Term-Quartic-Krümmung + Balanced-Force-`CSF` (`p_rgh` mit Gas-Anchor + Face-Differenz-Defektkorrektur-PCG), alle 4 $C^1$-Patankar-Kavitationsmodelle (`Schnerr-Sauer`/`Kunz`/`ZGB`/`Lee`), $O(1)$-`CellFaceCSR`-DPM + Ranz-Marshall + Bai-Gosman + 2D-Wandfilm.
+* [x] **Cluster C & Phase 3F — Acoustics (3C), Solid-FVM/FSI/ALE/AMI (3F), Battery Runaway, MHD, TPS Ablation, OPMIS SPH-FVM (3G) & IPC Multiphysics Bridge (`Snippets 23, 28, 36, 41, 42`):**
+  * **Acoustics (`acoustics_solver.cpp`):** $2\times 2$-Block-`BSR2` Helmholtz-PML + $e^{-i\omega t}$-`CSL` (`ILU0`/`ISAI0`), Gor'kov-Strahlungskraft, Proudman-RANS-Rauschen & permeables/bewegtes Farassat-1A-FWH + Welch-PSD/Terzbänder.
+  * **3D Solid-FVM, FSI & Turbomachinery (`solid_fsi_solver.cpp`):** Thermo-Elastizität + Total-Lagrangian SVK/Neo-Hookean PK1, Householder-Symmetrie, Newmark-$\beta$, Twice-MGS `IQN-ILS` + Dual-konservatives Wendland-$C^2$-RBF + Simpson-BDF2-DGCL, Fattal-Kupferman SPD Log-Conformation Euler'sche FSI & $4\times 4$-Rodrigues / $2\pi$-AMI / schiefsymmetrisches HB.
+  * **Battery, MHD, TPS & OPMIS (`cluster_c_solver.cpp`):** 2-RC-Thevenin-ECM + 4-Stufen Hatchard-Spotnitz Thermal Runaway mit dynamischer SEI-Tunnelbarriere, Ni et al. stromerhaltende 4-Schritt-MHD, poröse PICA-Pyrolyse/Ablation mit Transpirations-Blowing $\psi_{\text{blow}}$ & Wendland-$C^2$ OPMIS MLS + Ghost-Wall-Vervollständigung.
+  * **IPC-Brücke & Port-Hamiltonian-Dirac-Auditor (`multiphysics_pipeline.py`, `multiphysics_ipc.py`):** JSON-RPC-Endpunkte `physics.capabilities`, `solver.run_multiphysics` & `solver.start(solver_mode="multiphysics_cpp20")` inkl. Hardware-Discovery, Multi-Step-Chaining, Port-Hamiltonian SI/Passivitäts-Prüfung & Live-Rust-OS-SHM (`CFDFLD03` v3).
 * [ ] **Natives Rust Desktop-Cockpit (`frontend/`, `wgpu + egui`, [`SUGGESTIONS_FRONTEND.md`](SUGGESTIONS_FRONTEND.md)):**
   * Zero-Sync Optimistic State Store, 7-Exponenten-SI-Einheitenprüfung im UI, topologie-unabhängige räumliche BC-Selektor-DSL, GPU-Clipping/Isoflächen/LIC-Shader und Git-freundliche Trennung von Projekt-Intent (`project.toml`) und Binär-Cache (`cache/*.mphys`).
 

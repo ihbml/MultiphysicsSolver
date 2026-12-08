@@ -47,6 +47,8 @@ set(SOLVER_SOURCES
     src/acoustics_solver.cpp
     src/chemistry_solver.cpp
     src/multiphase_vof_solver.cpp
+    src/solid_fsi_solver.cpp
+    src/cluster_c_solver.cpp
 )
 
 if(CFD_ENABLE_CUDA)
