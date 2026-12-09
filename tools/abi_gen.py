@@ -102,6 +102,11 @@ def verify_solver_abi_against_schema(require_dll: bool = True) -> Dict[str, Any]
     )
     from backend.solver.acoustics import SolverAcousticsConfigC
     from backend.solver.chemistry import SolverChemistryConfigC
+    from backend.optimization.native_opt import (
+        SolverOptBrinkmanConfigC,
+        SolverOptHelmholtzConfigC,
+        SolverOptReportC,
+    )
     from backend.solver.cluster_c import SolverBatteryMhdConfigC
     from backend.solver.multiphase_vof import SolverVofConfigC
     from backend.solver.radiation_cht import SolverChtConfigC, SolverRadiationConfigC
@@ -135,6 +140,9 @@ def verify_solver_abi_against_schema(require_dll: bool = True) -> Dict[str, Any]
         "SolverSolidConfigC": SolverSolidConfigC,
         "SolverFsiConfigC": SolverFsiConfigC,
         "SolverBatteryMhdConfigC": SolverBatteryMhdConfigC,
+        "SolverOptBrinkmanConfigC": SolverOptBrinkmanConfigC,
+        "SolverOptHelmholtzConfigC": SolverOptHelmholtzConfigC,
+        "SolverOptReportC": SolverOptReportC,
     }
 
     for sname, sdef in schema["solver_struct"].items():

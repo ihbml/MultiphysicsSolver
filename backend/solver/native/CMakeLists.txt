@@ -49,6 +49,7 @@ set(SOLVER_SOURCES
     src/multiphase_vof_solver.cpp
     src/solid_fsi_solver.cpp
     src/cluster_c_solver.cpp
+    src/opt_adjoint_solver.cpp
 )
 
 if(CFD_ENABLE_CUDA)

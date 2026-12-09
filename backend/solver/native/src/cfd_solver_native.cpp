@@ -1,5 +1,6 @@
 #include "cfd_solver_abi.h"
 #include "phase3_abi_layout.hpp"
+#include "phase4_abi_layout.hpp"
 #include "fvm_operators.hpp"
 #include "gpu_linear_solver.hpp"
 #include "gpu_radiation.hpp"
@@ -250,6 +251,7 @@ CFD_SOLVER_API const char* cfd_solver_abi_layout_json(void) {
         "\"coupling_mode\":0,\"max_cht_iters\":4,\"enable_radiation_coupling\":8,\"pad0\":12,"
         "\"r_contact\":16,\"aitken_omega_init\":24,\"cht_tol\":32,\"h_robin\":40}}"
         CFD_SOLVER_PHASE3_ABI_LAYOUT_JSON
+        CFD_SOLVER_PHASE4_ABI_LAYOUT_JSON
         "}}";
     return kLayoutJson;
 }

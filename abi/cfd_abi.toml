@@ -377,3 +377,67 @@ fields = [
   ["tol_rel", "f64", 96],
   ["pad0", "f64", 104],
 ]
+
+[solver_struct.SolverOptBrinkmanConfigC]
+size = 192
+fields = [
+  ["max_newton_iters", "i32", 0],
+  ["max_gmres_iters", "i32", 4],
+  ["gmres_restart", "i32", 8],
+  ["include_rhie_chow_d_gamma", "i32", 12],
+  ["solve_adjoint", "i32", 16],
+  ["pad0", "i32", 20],
+  ["rho", "f64", 24],
+  ["mu", "f64", 32],
+  ["cp", "f64", 40],
+  ["k_fluid", "f64", 48],
+  ["k_solid", "f64", 56],
+  ["alpha_min", "f64", 64],
+  ["alpha_max", "f64", 72],
+  ["q_alpha", "f64", 80],
+  ["q_k", "f64", 88],
+  ["q_vol_fluid", "f64", 96],
+  ["q_vol_solid", "f64", 104],
+  ["tol_primal", "f64", 112],
+  ["tol_adjoint", "f64", 120],
+  ["w_dp", "f64", 128],
+  ["w_t_mean", "f64", 136],
+  ["w_t_comp", "f64", 144],
+  ["w_ks", "f64", 152],
+  ["ks_rho", "f64", 160],
+  ["t_ref", "f64", 168],
+  ["eps_upw", "f64", 176],
+  ["eps_conv", "f64", 184],
+]
+
+[solver_struct.SolverOptHelmholtzConfigC]
+size = 48
+fields = [
+  ["max_cg_iters", "i32", 0],
+  ["use_heaviside", "i32", 4],
+  ["r_filter", "f64", 8],
+  ["beta", "f64", 16],
+  ["eta", "f64", 24],
+  ["cg_tol", "f64", 32],
+  ["pad0", "f64", 40],
+]
+
+[solver_struct.SolverOptReportC]
+size = 96
+fields = [
+  ["status", "i32", 0],
+  ["primal_converged", "i32", 4],
+  ["adjoint_converged", "i32", 8],
+  ["newton_iters", "i32", 12],
+  ["gmres_iters_total", "i32", 16],
+  ["pad0", "i32", 20],
+  ["objective", "f64", 24],
+  ["primal_res_rel", "f64", 32],
+  ["adjoint_res_rel", "f64", 40],
+  ["pressure_drop_pa", "f64", 48],
+  ["t_mean_k", "f64", 56],
+  ["t_ks_k", "f64", 64],
+  ["max_solid_vel_ratio", "f64", 72],
+  ["elapsed_ms", "f64", 80],
+  ["pad1", "f64", 88],
+]
