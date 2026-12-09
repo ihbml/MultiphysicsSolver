@@ -1,6 +1,6 @@
 # CFDSolver — Master Architecture & Engineering Blueprint
 > **Leitdokument für alle Entwicklungs-, Backend-, Frontend- und Validierungs-Instanzen**  
-> **Paradigma:** *Eigenständige, In-Memory „Optimization-First“ Multiphysics Engine (C++ / Modern Fortran / Rust) mit OpenFOAM als mathematischer Blaupause & Validierungs-Referenz sowie Quantum-Ready Erweiterungsschicht.*  
+> **Paradigma:** *Eigenständige, In-Memory „Optimization-First“ Multiphysics Engine (**Google-Style C++20/OpenMP + CUDA**, **Rust** für `.mphys`/`CFDFLD03` Zero-Copy-I/O & `wgpu + egui`-Cockpit, **Python** für Orchestrierung/IPC/CAD) mit OpenFOAM als mathematischer Blaupause & Validierungs-Referenz sowie Quantum-Ready Erweiterungsschicht.*  
 > **Wissenschaftliche Referenzbasis:** Siehe **[resources/papers/literature_survey_2026.md](file:///G:/Datein/Projects/CFDSolver/resources/papers/literature_survey_2026.md)**.
 
 ---
@@ -13,12 +13,12 @@ Dieses Projekt baut **keinen** bloßen Wrapper um OpenFOAM, sondern einen **eige
 1. **Kein Dateisystem-Flaschenhals (Zero-Disk In-Memory Loop):**  
    OpenFOAM erzwingt für jeden Lauf Dateisystem-Operationen (`0/`, `constant/`, `system/`). Bei **Particle Swarm Optimization (PSO)**, **MIGA** oder **Monte-Carlo-Simulationen** mit tausenden Varianten vernichtet dieser I/O-Overhead die Performance. Unsere Engine hält Gitter, Felder und Matrizen **permanent im RAM**.
 2. **Volle Differenzierbarkeit für SIMP, Level-Set, FOSM & Gradient Descent:**  
-   Für Topologieoptimierung (**SIMP / RAMP / Level-Set**), **Robust Design Optimization (FOSM)** und **Gradient Descent** (über Millionen Zellen) werden exakte Ableitungen ($\frac{\partial J}{\partial \gamma_i}$) mittels *Adjoint-Methoden*, *Implicit Function Theorem* und *Automatic Differentiation (AD)* benötigt. OpenFOAMs tief verschachtelte C++-Makros verhindern dies. Unsere flachen, graph-vektorisierten C++- und Fortran-Rechenkerne sind von Grund auf **100 % AD- und Adjoint-kompatibel**.
+   Für Topologieoptimierung (**SIMP / RAMP / Level-Set**), **Robust Design Optimization (FOSM)** und **Gradient Descent** (über Millionen Zellen) werden exakte Ableitungen ($\frac{\partial J}{\partial \gamma_i}$) mittels *Adjoint-Methoden*, *Implicit Function Theorem* und *Automatic Differentiation (AD)* benötigt. OpenFOAMs tief verschachtelte C++-Makros verhindern dies. Unsere flachen, graph-vektorisierten C++20/CUDA-Rechenkerne sind von Grund auf **100 % AD- und Adjoint-kompatibel**.
 3. **Rolle von `OpenFOAM_base/openfoam/` & externen Referenzen (`resources/reference_spickzettel/`):**
    * **Zero-Dependency / Eigener Code statt Bibliotheks-Flickenteppich:**  
-     Wir binden **keine** schweren, fremden Black-Box-Bibliotheken ein, die eigene Speicherformate erzwingen oder die automatische Differenzierbarkeit (Adjoint/AD) unterbrechen. Stattdessen nutzen wir `OpenFOAM_base` (insbesondere `src/fused/` und `src/optimisation/adjointOptimisation/`) sowie die Algorithmen aus `SU2`, `SPHinXsys` und `AMGCL` als **reinen Spickzettel ([`resources/reference_spickzettel/INDEX.md`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/INDEX.md))** und übersetzen die besten mathematischen Kerne direkt und makrolos in unser eigenes, einheitliches C++/Fortran/Rust-Datenlayout.
+     Wir binden **keine** schweren, fremden Black-Box-Bibliotheken ein, die eigene Speicherformate erzwingen oder die automatische Differenzierbarkeit (Adjoint/AD) unterbrechen. Stattdessen nutzen wir `OpenFOAM_base` (insbesondere `src/fused/` und `src/optimisation/adjointOptimisation/`) sowie die Algorithmen aus `SU2`, `SPHinXsys` und `AMGCL` als **reinen Spickzettel ([`resources/reference_spickzettel/INDEX.md`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/INDEX.md))** und übersetzen die besten mathematischen Kerne direkt und makrolos in unser eigenes, einheitliches C++20/CUDA/Rust-Datenlayout.
    * **Entwicklung in vertikalen Scheiben (Vertical Slicing):**  
-     Statt monatelang horizontal 12 ungetestete Module auf Vorrat zu schreiben, wird jede Baustufe als **komplett durchgängige, lauffähige Scheibe** (Geometrie/Octree-Cut-Cell-Mesh $\rightarrow$ Graph-FVM/Fortran-Kern $\rightarrow$ Adjoint/SIMP $\rightarrow$ Live-Cockpit & Benchmark gegen `OpenFOAM_base`) gebaut.
+     Statt monatelang horizontal 12 ungetestete Module auf Vorrat zu schreiben, wird jede Baustufe als **komplett durchgängige, lauffähige Scheibe** (Geometrie/Octree-Cut-Cell-Mesh $\rightarrow$ C++20/CUDA Graph-FVM-Kern $\rightarrow$ Adjoint/SIMP $\rightarrow$ Live-Cockpit & Benchmark gegen `OpenFOAM_base`) gebaut.
    * **Kreuzvalidierungs-Referenz (ASME V&V 20):** Goldstandard-Vergleichslöser (analog zum Drop-in-Validierungsprinzip aus [`Meshing_FVM_DiFVM_2603.15920v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/Meshing_FVM_DiFVM_2603.15920v1.pdf)), um zu beweisen, dass unsere eigene Engine physikalisch identische Ergebnisse liefert – aber um Größenordnungen schneller optimiert.
 
 ---
@@ -27,24 +27,24 @@ Dieses Projekt baut **keinen** bloßen Wrapper um OpenFOAM, sondern einen **eige
 
 ```mermaid
 flowchart TD
-    subgraph UI["Schicht 1: Interaktives 3D-Cockpit (Python / Trame + PyVista)"]
-        Viewport["WebGL / VTK.js 60-FPS Viewport<br/>(Felder, Schnitte, Stromlinien, Live-Topologie γ & Level-Set ψ)"]
-        ModelPanel["Fluent-Style Physics & Optimization Control Panel"]
+    subgraph UI["Schicht 1: Natives 3D-Cockpit (Rust wgpu + egui, geplant) & IPC (backend/ipc)"]
+        Viewport["wgpu Reverse-Z 60-FPS Viewport<br/>(Felder, Schnitte, Stromlinien, Surface-LIC, Live-Topologie γ & Level-Set ψ)"]
+        ModelPanel["Deklaratives ModuleSpec Physics & Optimization Control Panel"]
     end
 
     subgraph Opt["Schicht 2: Optimization & Stochastic Engine (backend/optimization)"]
-        SIMP["SIMP / RAMP & Level-Set Topologieoptimierung<br/>(Heaviside-Filter, KS-Aggregation, MMA)"]
-        Grad["Gradient Descent / L-BFGS & FOSM Robust Opt<br/>(Implicit Adjoint Solver, Binomial Checkpointing)"]
+        SIMP["SIMP / RAMP & Level-Set Topologieoptimierung<br/>(FVM-Helmholtz-Filter, Heaviside, KS-Aggregation, GCMMA)"]
+        Grad["Diskreter IFT-Adjoint, STEP-NURBS & FOSM Robust Opt<br/>(Rhie-Chow dD_f/dγ, Binomial-Revolve, Farin G1/C2)"]
         Swarm["PSO, MIGA & Downhill Simplex<br/>(Parallele In-Memory Batch-Evaluation mit Warm-Start)"]
     end
 
     subgraph HPC["Schicht 3: Eigenständiger HPC Multiphysics Core (In-Memory)"]
-        RustCore["Rust I/O, Memory Pool & Network Engine<br/>(memmap2, rayon, Zero-Copy FFI, WebSocket-Streams)"]
-        CppCore["Google-Style C++ Graph-FVM & Adaptive SPH-FVM Backbone<br/>(Statische Gather/Scatter-Graphen, OPMIS Partikel-Gitter-Kopplung)"]
-        FortranCore["Modern Fortran Numerik- & Physik-Kerne (iso_c_binding)<br/>(FVM/Riemann-Flüsse, Steife Chemie-ODEs, Strahlung, Gleichungslöser)"]
+        RustCore["Rust I/O, OS-SHM v3 & Streaming Engine (backend/native_rust/foam_fast_io)<br/>(memmap2, MPHYS002, CFDFLD03 Crash-Safe SPMC-Ring, Zero-Copy FFI)"]
+        CppCore["Google-Style C++20/OpenMP Graph-FVM & Mesher Backbone<br/>(backend/meshing/native & backend/solver/native, 4-Quadranten-SoA, Phasen 3A–3G)"]
+        CudaCore["CUDA 12.9 GPU-Kerne (backend/solver/native/cuda)<br/>(GPU-FGMRES/ISAI0/X-MCGS, GMRES-IR FP32/FP64, BVH/fvDOM/P1/CHT)"]
 
-        RustCore <== "Zero-Copy C-ABI" ==> CppCore
-        CppCore <== "iso_c_binding (0 ms Overhead)" ==> FortranCore
+        RustCore <== "Zero-Copy C-ABI (17 Structs)" ==> CppCore
+        CppCore <== "In-Memory SoA-Spans" ==> CudaCore
     end
 
     subgraph QPU["Schicht 4 (Future Horizon): Quantum-Ready Co-Processor Layer"]
@@ -71,8 +71,8 @@ flowchart TD
 
 Als Sprach-Referenz dienen die Richtlinien aus [`resources/papers/ProgrammingLanguage/`](file:///G:/Datein/Projects/CFDSolver/resources/papers/ProgrammingLanguage) sowie die Fachpublikationen in [`resources/papers/`](file:///G:/Datein/Projects/CFDSolver/resources/papers):
 
-### A. C++ — Graph-FVM Topologie, Adaptive SPH-FVM & Modul-Steuerung (`backend/native_cpp/`)
-* **Verbindlicher Standard:** **Google C++ Style Guide** (kombiniert mit modernem C++20/23).
+### A. C++20/OpenMP & CUDA — Mesher, Graph-FVM, Multiphysik & Adjoint (`backend/meshing/native/`, `backend/solver/native/`)
+* **Verbindlicher Standard:** **Google C++ Style Guide** (kombiniert mit modernem C++20/OpenMP und CUDA 12.9).
 * **Architektur-Regeln:**
   * **Klare Einfachheit statt Makro-Magie:** Keine kryptischen OpenFOAM-Makros, keine tiefen Vererbungsbäume, keine versteckten Operator-Überladungen, die heimlich Speicher auf dem Heap allokieren.
   * **Statischer Graph-FVM Aufbau (nach *DiFVM*, [`Meshing_FVM_DiFVM_2603.15920v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/Meshing_FVM_DiFVM_2603.15920v1.pdf)):**
@@ -86,27 +86,21 @@ Als Sprach-Referenz dienen die Richtlinien aus [`resources/papers/ProgrammingLan
   * **Adaptive SPH-FVM Kopplung für extreme Grenzflächen (nach *Wang et al.* [`MeshingFVM_SPH_2312.03542v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/MeshingFVM_SPH_2312.03542v1.pdf) & *Zhang et al.* [`MeshingPaperBubble1-s2.0-S030193222500134X-main.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/MeshingPaperBubble1-s2.0-S030193222500134X-main.pdf)):**
     * Für heftige Mehrphasen-Phänomene (Kavitationsblasen-Kollaps, Strahlaufbruch, Schmelzbad-Ablation) unterstützt der Kern eine mitwandernde SPH-Partikelzone ($P_{com}, P_{trn}, P_{imt}$), die über das **OPMIS-Schema** (Renormierungsmatrix $\mathbf{B}_i$ + lineare Gradientenrekonstruktion) und die **Nullte-Ordnung-Randkonsistenz** ($\mathbf{A}_{iS}^{ESPH} = -\sum_P V_P \nabla W_{iP}$) verlustfrei in das äußere FVM-Gitter ($M_{slp}, M_{imt}, M_{com}$) eingebettet wird.
 
-### B. Modern Fortran (2018/2023) — Dichte Berechnungs- & Physik-Kerne (`backend/native_fortran/`)
-* **Verbindlicher Standard:** **Fortran-Lang Best Practices & Intrinsics** (`iso_c_binding`).
-* **Architektur-Regeln:**
-  * Strikt `implicit none`, `pure` / `elemental` Prozeduren wo möglich, eindeutige Präzision über `real(c_double)` aus `iso_c_binding`.
-  * Alle Schnittstellen nach außen tragen `bind(C, name="...")` mit expliziten `contiguous`-Array-Argumenten.
-  * Nutzung von garantiert alias-freien Array-Operationen, `do concurrent` und OpenMP-SIMD (`!$omp simd`) für 100 % AVX2/AVX-512 Vektorisierung.
+### B. CUDA 12.9 & Python-Orchestrierung (`backend/solver/native/cuda/`, `backend/solver/`, `backend/ipc/`, `backend/optimization/`)
+* **Verbindliche Standards:** **Google C++ Style Guide** (CUDA/C++20) & **Google Python Style Guide** (Python 3.14 Orchestrierung, IPC & Tests).
 * **Aufgaben:**
-  * Vektorisierte Kanten-Flussberechnung ($\mathcal{M}(\mathbf{u}_i, \mathbf{u}_j, \mathbf{g}_{ji})$) inkl. HLLC-Riemann-Löser (mit dissipationsarmem Limiter $\beta_{HLLC}$ aus [`MeshingFVM_SPH_2312.03542v1.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/MeshingFVM_SPH_2312.03542v1.pdf)).
-  * Steife Reaktionskinetik (Arrhenius, Cantera/Chemkin-Gleichungen) & analytische Jacobi-Matrizen ($\frac{\partial \mathbf{S}}{\partial \mathbf{U}}$).
-  * Thermophysikalische Zustandsgleichungen (NASA-Polynome, Stiffened-Gas EOS für Mehrphasen-Stöße, Transportgrößen).
-  * Lineare Gleichungslöser-Kerne (PCG, BiCGStab, GMRES, ILU/AMG-Glätter) und **implizite Adjoint-/Gradienten-Kerne**.
+  * **CUDA-Rechenkerne (`cuda/`):** 4-Quadranten-FVM-Kerne, GPU-FGMRES + `Q6_NEWTON`/`ISAI(0)`/`X-MCGS` Vorkonditionierer, Mixed-Precision `GMRES-IR` (FP32 innen / FP64 außen) sowie GPU-Strahlung/BVH (`fvDOM`, `P1`, `CHT`).
+  * **Python-Orchestrierung & IPC (`backend/solver/`, `backend/ipc/`):** Typsichere C-ABI-Treiber (`abi/cfd_abi.toml`, 17 laufzeitgeprüfte Structs), `MultiphysicsOrchestrator` inkl. Port-Hamiltonian-Dirac-SI/Passivitäts-Auditor, JSON-RPC-2.0-NDJSON-Service (`physics.capabilities`, `solver.run_multiphysics`, `solver.start`) und Optimierungs-Treiber (`backend/optimization/`).
 
-### C. Rust — I/O, Speichermanagement, Netzwerk & Schwarm-Orchestrierung (`backend/native_rust/`)
+### C. Rust — I/O, OS-SHM v3, Speichermanagement & geplantes `wgpu + egui`-Cockpit (`backend/native_rust/foam_fast_io/`)
 * **Verbindlicher Standard:** **Rust API Guidelines** ([`Rust API Guidelines.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/ProgrammingLanguage/Rust/Rust%20API%20Guidelines.pdf)).
 * **Architektur-Regeln:**
-  * Kompilierung als C-kompatible Shared Library (`cdylib` mit `#[no_mangle] pub extern "C"`) sowie Python-Bindings via `PyO3`.
-  * Strikte Trennung von sicherem Rust-Code und minimalen `unsafe`-FFI-Blöcken an der C++/Fortran-Grenze.
+  * Kompilierung als C-kompatible Shared Library (`cdylib` mit `#[no_mangle] pub extern "C"` und `catch_unwind` / `panic="unwind"`).
+  * Strikte Trennung von sicherem Rust-Code und minimalen `unsafe`-FFI-Blöcken an der C++-Grenze.
 * **Aufgaben:**
-  * **High-Speed File I/O:** Memory-Mapped Lesen und Schreiben (`memmap2`) von großen Gitter- und Felddateien (STEP/STL/OBJ/NX, VTK Unstructured Grids, sowie **Drop-in OpenFOAM `constant/polyMesh/` & `0/` Import/Export** für direkte Kreuzvalidierung).
-  * **Netzwerk & Live-Streaming:** Asynchrones Binär-Streaming der 3D-Felder, Residuen und Topologie-Updates im laufenden Betrieb an das Trame-Frontend.
-  * **Parallel Batch Runner:** Multithreaded Ausführung (`rayon`) für **PSO (Particle Swarm)**, **MIGA** und **Monte-Carlo**-Simulationen über mehrere CPU-Kerne.
+  * **High-Speed File I/O:** Memory-Mapped Lesen und Schreiben (`memmap2`, `MPHYS002`-Chunks) sowie **Drop-in OpenFOAM `constant/polyMesh/` & `0/` Import/Export** für direkte Kreuzvalidierung.
+  * **Crash-Safe OS-SHM v3 (`CFDFLD03`):** Lock-freier SPMC-Triple-Buffer-Ring mit Reader-Leases und Live-Streaming an das geplante native Rust `wgpu + egui`-Cockpit.
+  * **Parallel Batch Runner:** Multithreaded Ausführung (`rayon`) für **PSO**, **MIGA** und **Monte-Carlo**-Simulationen.
 
 ---
 
@@ -126,15 +120,14 @@ Jede Zelle $i$ besitzt neben Druck $p$, Geschwindigkeit $\mathbf{u}$ und Tempera
 * **Optionale Level-Set-Konturschärfung (nach *James & Martins*):**
   Über eine auf dem Gitter definierte Level-Set-Funktion $\psi(\mathbf{x})$ (Hamilton-Jacobi-Update $\frac{\partial_T \psi}{\partial t} + V_T |\nabla_T \psi| = 0$ mittels Jacobi-Transformation $\mathbf{J}(\xi,\eta,\zeta)$ und Fast-Sweeping Eikonal-Reinitialisierung $|\nabla \psi| = 1$) lassen sich optimierte SIMP-Topologien ohne Neuvernetzung in glatte, fertigungsgerechte CAD-Oberflächen ($\psi = 0$) überführen.
 
-### 2. Implizite Differenzierbarkeit, Binomial Checkpointing & KS-Aggregation
-* **Impliziter Druck-Adjoint (nach *DiFVM*, Gl. 25):**  
-  Der iterative Druck-Poisson-Löser $\mathcal{F}(p^*, \mathbf{u}^*) = 0$ wird im Rückwärtspass **nicht** ausgerollt, sondern über das implizite Funktionentheorem mit demselben linearen Löser (CG/AMG) in einem einzigen Schritt adjungiert gelöst:
-  $$\left(\frac{\partial \mathcal{F}}{\partial p^*}\right)^T \boldsymbol{\lambda}_p = \left(\frac{\partial \mathcal{L}}{\partial p^*}\right)^T$$
-* **Binomial Gradient Checkpointing:**  
-  Bei instationären Optimierungen werden nur $\mathcal{O}(\sqrt{n_{\text{steps}}})$ Zeitschritte im RAM gesichert und Zwischenzustände bei Bedarf nachberechnet.
-* **Kreisselmeier-Steinhauser (KS) Aggregation für lokale Spitzenwerte (nach *Kranz et al.*, Gl. 27):**  
-  Nicht-differenzierbare Ziel- oder Nebenbedingungen wie maximale Bauteiltemperatur $\max_i(T_i)$ oder maximale Vergleichsspannung $\max_i(\sigma_{\text{VM},i})$ werden über die glatte KS-Funktion differenzierbar gemacht:
-  $$q^{KS} = q_{\max} + \frac{1}{\gamma_{KS}} \ln \left[ \sum_{i=1}^{N_c} \exp\left(\gamma_{KS}(q_i - q_{\max})\right) \right]$$
+### 2. Einheitlicher `OptEvalResult`-Vertrag, FVM-Helmholtz-Adjoint & Warm-Start-Schutz
+* **Einheitliche 3-Schichten-Schnittstelle (`backend/optimization/`):** Jeder Optimierer sieht nur einen flachen Designvektor $\mathbf{x} \in [\mathbf{x}_{\min}, \mathbf{x}_{\max}]^n$ und `OptEvalResult { f, g, df_dx, dg_dx, solver_converged }`. Dahinter trennen sich strikt: (1) `DesignMapping` (inkl. exakt transponiertem Pullback $(\partial\text{Map}/\partial\mathbf{x})^T\mathbf{v}$), (2) `MultiphysicsEvaluator` (Vorwärtslauf + optionaler IFT-Adjoint inkl. Rhie-Chow-Mobilität $\partial D_f/\partial\gamma_i$) und (3) `OptimizerDriver` (GCMMA Svanberg 2002, L-BFGS-B/SLSQP, PSO/MIGA, Continuation-Controller).
+* **Exakte Volumengewichtung im FVM-Helmholtz-Adjoint:** Für $(\mathbf{M}+r^2\mathbf{K})\tilde{\boldsymbol{\gamma}} = \mathbf{M}\boldsymbol{\gamma}$ ($\mathbf{M}=\operatorname{diag}(V_i)$) löst der Rückwärtspass strikt das diskrete Transponierte $(\mathbf{M}+r^2\mathbf{K}^T)\boldsymbol{\lambda}_{\tilde{\gamma}} = \partial J/\partial\tilde{\boldsymbol{\gamma}}$ und $\partial J/\partial\boldsymbol{\gamma} = \mathbf{M}\boldsymbol{\lambda}_{\tilde{\gamma}}$.
+* **Schutz vor Warm-Start-Vergiftung im RAM:** Trennung in `accepted_state` (zuletzt akzeptierter Schritt) und `trial_state` (Testschritt); bei `solver_converged == false` wird `trial_state` verworfen und der nächste gedämpfte Schritt startet von `accepted_state`.
+* **Impliziter Adjoint, Binomial-Revolve & KS-Aggregation:**
+  * Diskreter IFT-Adjoint $\mathcal{J}^T\boldsymbol{\psi} = -\nabla_{\mathbf{U}} L$ inkl. exakter Rhie-Chow-Ableitung $\partial D_f/\partial\gamma_i$, End-to-End verifiziert per Complex-Step ($h_{\text{cs}} = 10^{-30}$) auf `< 10^{-9}`.
+  * **Binomial-Revolve Checkpointing** ($\mathcal{O}(\sqrt{n_{\text{steps}}})$ Speicher) und überlauffreie **Kreisselmeier–Steinhauser (KS)**-Aggregation:
+    $$q^{KS} = q_{\max} + \frac{1}{\gamma_{KS}} \ln \left[ \sum_{i=1}^{N_c} \exp\left(\gamma_{KS}(q_i - q_{\max})\right) \right]$$
 
 ### 3. Robuste Optimierung unter Unsicherheiten (Generalisierte FOSM statt Monte-Carlo-Zwang)
 * Um Geometrie-, Randbedingungs- oder Materialunsicherheiten $\boldsymbol{\alpha} \sim (\boldsymbol{\mu}_{\alpha}, \boldsymbol{\Sigma}_{\alpha})$ direkt während der Topologieoptimierung zu berücksichtigen ($\Phi_g = \mu_g + \kappa \sigma_g$), implementiert `backend/optimization/` die **Generalisierte FOSM-Methode** ([`ArbitraryFunctionOptimization_s00158-023-03540-w.pdf`](file:///G:/Datein/Projects/CFDSolver/resources/papers/ArbitraryFunctionOptimization_s00158-023-03540-w.pdf)):
@@ -149,22 +142,17 @@ Jede Zelle $i$ besitzt neben Druck $p$, Geschwindigkeit $\mathbf{u}$ und Tempera
 
 ---
 
-## 5. Die 12 Physik-Module in der eigenständigen Architektur
+## 5. Die implementierten Physik-Module (Phasen 3A–3G) & IPC-Brücke
 
-Alle 12 Module werden als saubere C++/Fortran-Kernel-Paare implementiert, wobei `OpenFOAM_base` als mathematische Vorlage dient:
+Alle Kern-Multiphysikmodule sind als eigenständige C++20/OpenMP- (und optional CUDA-) Rechenkerne in `backend/solver/native/` mit laufzeitgeprüftem C-ABI (`abi/cfd_abi.toml`, 17 Structs) und JSON-RPC-IPC-Brücke (`backend/ipc/multiphysics_ipc.py`) umgesetzt:
 
-1. **Energy & Conjugate Heat Transfer (CHT)**
-2. **Viscous & Turbulence** ($k-\omega$ SST, Spalart-Allmaras, LES WALE)
-3. **Multiphase** (VOF, Euler-Euler, Kavitation + **Adaptive SPH-FVM OPMIS-Kopplung**)
-4. **Species & Chemistry** (Beliebige Reaktionskinetik, Cantera/Chemkin, Washcoat-Katalyse)
-5. **Discrete Phase (DPM)** (Lagrange-Partikel, Spray-Breakup, Bai-Gosman Wandstoß)
-6. **Eulerian Wall Film (EWF)** (2D-Wandfilme, Verdampfung/Kondensation)
-7. **Radiation** (fvDOM Diskrete Ordinaten, P1)
-8. **Acoustics** (Ffowcs Williams-Hawkings FWH, Curle)
-9. **Ablation & TPS** (Oberflächenrezession, Pyrolyse, Darcy-Brinkman-Stokes)
-10. **Battery Simulation** (Elektrochemisch-thermisches 2-RC ECM & Thermal Runaway)
-11. **Magnetohydrodynamics (MHD)** (Lorentz-Kraft $\mathbf{J} \times \mathbf{B}$, Potentialgleichung)
-12. **Porous Media & Heat Exchanger** (Darcy-Forchheimer, direkt gekoppelt mit dem SIMP-Feld $\gamma_i$)
+1. **Flow, Energy, Rheology, Porous Media & Turbulence (Phase 2.5 & 3A):** SIMPLE/PISO, 4×4/5×5 Block-Coupled, Matrix-Free JFNK, All-Mach `ECKEP+HES` & Peng-Robinson-EOS, 23 Turbulenzmodelle ($k\text{-}\omega$ SST, SA-noft2, GEKO, QCR/EARSM/RSM, 3-/4-Gleichungs-Transition, WALE, IDDES), anisotropes Darcy-Forchheimer.
+2. **Radiation & Multi-Region CHT (Phase 3B & 3B.2):** Konormale $3\times 3$-SPD-Tensor-CHT + $R_{\text{contact}}$ + Aitken-$\Delta^2$, P1-Marshak, GCL-pixeliertes $S_8$-`fvDOM` mit Sinkhorn-Knopp-Spiegelmatrix, Smith-(1982)-WSGGM und BVH-`S2S` (inkl. CUDA-Kernen).
+3. **Acoustics (Phase 3C):** $2\times 2$-Block-`BSR2` Helmholtz-PML + $e^{-i\omega t}$-`CSL` (`ILU0`/`ISAI0`), Gor'kov-Strahlungskraft, Proudman-RANS-Rauschen & permeables/bewegtes Farassat-1A-FWH + Welch-PSD/Terzbänder.
+4. **Species & Stiff Chemistry (Phase 3D):** GRI-3.0 `H2/O2/Ar` & `CH4/Air`, exakte analytische Troe/SRI/variable-$c_p$-Jacobi-Matrix, `ROS3P` & lineares M-Matrix-`MPRK22(alpha)`, `EDC`/`PaSR`-TCI, Wilke/Hirschfelder-Curtiss + Soret & Bosanquet/Thiele-Wandkatalyse.
+5. **Multiphase VOF, Cavitation, DPM & Wall Film (Phase 3E):** 3D-Polyeder-`THINC/QQ`, iteratives Multi-Pass-`MULES`, 7-Term-Quartic-Krümmung + Balanced-Force-`CSF` (`p_rgh`), alle 4 $C^1$-Patankar-Kavitationsmodelle (`Schnerr-Sauer`/`Kunz`/`ZGB`/`Lee`), $O(1)$-`CellFaceCSR`-DPM + Ranz-Marshall + Bai-Gosman + 2D-Wandfilm.
+6. **3D Solid-FVM, FSI/ALE/DGCL & Turbomachinery (Phase 3F):** Thermo-Elastizität + Total-Lagrangian SVK/Neo-Hookean PK1, Householder-Symmetrie, Newmark-$\beta$, Twice-MGS `IQN-ILS` + Dual-konservatives Wendland-$C^2$-RBF + Simpson-BDF2-DGCL, Fattal-Kupferman SPD Log-Conformation Euler'sche FSI & $4\times 4$-Rodrigues / $2\pi$-AMI / schiefsymmetrisches HB.
+7. **Cluster C Specialty Physics (Phase 3G):** 2-RC-Thevenin-ECM + 4-Stufen Hatchard-Spotnitz Battery Thermal Runaway mit SEI-Tunnelbarriere, Ni et al. stromerhaltende 4-Schritt-MHD, poröse PICA-Pyrolyse/Ablation mit Transpirations-Blowing & Wendland-$C^2$ OPMIS SPH-FVM MLS.
 
 ---
 
@@ -174,7 +162,7 @@ Der Solver wird **niemals hart auf einen bestimmten Chip-Hersteller programmiert
 
 ### 1. Tier 1 — Verbindliche `FP64`-Basis (Immer vorhanden: Standard-CPU & optionale HPC-GPUs)
 * **Jede moderne Standard-CPU (x86-64 Intel/AMD via AVX2/AVX-512 sowie ARM64) beherrscht natives Hardware-`FP64` (64-Bit IEEE-754 Double Precision) in voller Geschwindigkeit.**
-* **Grundgesetz:** Der gesamte C++/Fortran/Rust-Solver läuft **immer zu 100 % eigenständig auf einer reinen Standard-CPU in `FP64`**, ohne dass eine spezielle GPU oder ein Cloud-Beschleuniger vorhanden sein muss.
+* **Grundgesetz:** Der gesamte C++20/Rust-Solver läuft **immer zu 100 % eigenständig auf einer reinen Standard-CPU in `FP64`**, ohne dass eine spezielle GPU oder ein Cloud-Beschleuniger vorhanden sein muss.
 * Alle Erhaltungsgleichungen (Masse, Impuls, Energie), Grenzschicht-Flüsse ($y^+ < 1$), steife Reaktionskinetik (`species_chem`) und äußeren Residuen ($\mathbf{r}_{\text{FP64}} = \mathbf{b} - \mathbf{A}\mathbf{p}$) werden zwingend in `FP64` ausgewertet.
 * Wenn ein vollwertiger `FP64`-HPC-Beschleuniger im System steckt (z. B. **AMD Instinct MI300X / MI430X** mit HBM-Speicher), kann Tier 1 nahtlos darauf ausgelagert werden.
 
@@ -192,7 +180,7 @@ Beim ersten Start (oder auf Knopfdruck im Cockpit) führt das System-Modul `back
   * Befehlssatz (x86-64 AVX2/AVX-512, ARM64 NEON/SVE, RISC-V RVV), L1/L2/L3-Cachegrößen pro Kern, Hybrid-Topologie (Intel P-Cores vs. E-Cores, AMD CCDs, NUMA-Knoten) sowie optionale GPUs/NPUs/ASICs.
 * **Auto-Tuning & Hersteller-Weiche (Vendor Dispatch):**
   * Bestimmt die optimale Cache-Blockgröße (`TILE_SIZE`) für das *Cuthill-McKee / Morton Space-Filling Curve* Gitter-Layout und speichert sie in `hardware_profile.json`.
-  * Lädt dynamisch das schnellste verfügbare Mathe-Backend des erkannten Herstellers (z. B. **Intel oneAPI MKL** auf Intel-CPUs, **AMD AOCL / ROCm** auf AMD, **NVIDIA AmgX / cuSPARSE** auf GeForce/HPC-GPUs, **Apple Accelerate / ARMPL** auf ARM64) mit automatischem Fallback auf unseren eigenen Fortran/C++-Standardkern.
+  * Lädt dynamisch das schnellste verfügbare Mathe-Backend des erkannten Herstellers (z. B. **Intel oneAPI MKL** auf Intel-CPUs, **AMD AOCL / ROCm** auf AMD, **NVIDIA CUDA / cuSPARSE** auf GeForce/HPC-GPUs, **Apple Accelerate / ARMPL** auf ARM64) mit automatischem Fallback auf unseren eigenen C++20/OpenMP-Standardkern.
 
 ### 4. Automatisches Redistributing & Dynamic Load Balancing (`DynamicRedistributor`)
 In Multiphysics- und Optimierungsläufen verschiebt sich die Rechenlast ständig (z. B. wandernde Flammen-/Zündfronten in `species_chem`, wachsende SPH-Blasen in `multiphase`, SIMP-Zellen die von Fluid $\gamma_i=1$ zu Festkörper $\gamma_i=0$ werden, oder wenn Windows im Hintergrund einen P-Core belastet).  

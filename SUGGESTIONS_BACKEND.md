@@ -347,7 +347,7 @@ Da ein Octree-Hexcore-Netz im Inneren aus exakt achsenparallelen Würfeln besteh
 * **Lokales Qualitäts-Budget im Mesher:** Statt teures AMIPS-Smoothing über alle 500 000 Knoten laufen zu lassen, iteriert der Post-Smoothing-Pass **ausschließlich** über das 1-Ring-Knoten-Stencil derjenigen Faces, bei denen `stab_mask >= 2` ($\theta_f > 70^\circ$) gilt (typischerweise $< 0.5\,\%$ aller Knoten $\implies$ $> 100\times$ schneller).
 * **Automatischer lokaler Unterrelaxations- & TopOpt-Schutz:**
   * Im impliziten Löser erhält jede Zelle $i$ den effektiven Unterrelaxationsfaktor $\alpha_{\text{eff}, i} = \alpha_{\text{global}} \cdot \omega_i$. Dadurch kann das globale $\alpha_U$ auf $0.8\text{–}0.9$ angehoben werden, während einzelne kritische Cut-Cells ($\omega_i \approx 0.2$) automatisch stärker gedämpft werden.
-  * In der SIMP/Brinkman-Topologieoptimierung wird der adjungierte Sensitivitätsgradient vor dem Helmholtz-Filter mit $\omega_i$ gewichtet ($\tilde{s}_i = \omega_i \frac{\partial J}{\partial \gamma_i}$), sodass verzerrte Cut-Cells keine künstlichen Material-Artefakte auslösen.
+  * **Gradientenkonsistenter TopOpt-Schutz (Korrektur der früheren $\tilde{s}_i = \omega_i \frac{\partial J}{\partial \gamma_i}$-Falle!):** Eine nachträgliche zellweise Multiplikation des Sensitivitätsgradienten mit $\omega_i$ bricht $\tilde{\mathbf{s}}^T\Delta\boldsymbol{\gamma} = \Delta J$ und führt zu L-BFGS-/MMA-Oszillationen. Stattdessen gilt strikt: (a) stark verzerrte Rand-/Cut-Cells als `non_design_mask` ($\Delta\gamma_i \equiv 0$, `xmin = xmax = gamma_fixed`) einfrieren, **oder** (b) $\omega_i$ direkt in den Vorwärts-Helmholtz-Filteroperator $\mathbf{F}$ einbauen und im Rückwärtspass exakt mit $\mathbf{F}^T$ differenzieren!
 
 
 ---
@@ -1040,6 +1040,45 @@ static_assert(sizeof(Leaf) == 16);
 4. **Live-Prüfstands-Datenassimilation (`Continuous Data Assimilation / Nudging`) & Lineare Stabilitäts-/Resolvent-Adjungierte gegen Pfeifen/Buffet:**
    * **Hybrider Prüfstands-Digital-Twin (`CDA` / 3D-Var Sensor-Nudging nach Azouani-Olson-Titi):** Erlaubt das Importieren realer Prüfstands-Sensoren $(\mathbf{x}_m, p_m^{\text{obs}}, T_m^{\text{obs}}, \mathbf{u}_m^{\text{obs}})$ als impliziten Feedback-Quellterm $-\mu_{\text{DA}}\sum_m w_m(\mathbf{x})(\phi_i - \phi_m^{\text{obs}})$ in Impuls-/Energiegleichung (inkl. Enzyme-IFT-Inversion unbekannter Einlassprofile oder Wandwärmeübergänge!). Rekonstruiert aus 10–20 realen Druck-/Temperaturmessstellen ein physikalisch konsistentes, divergenzfreies 3D-Gesamtfeld.
    * **Eigenwert-/Resolvent-Stabilitäts-Adjungierte (vgl. Kanchi, He, Jonsson & Martins, `arXiv:2605.04884`, Mai 2026):** Nutzt unsere exakt assemblierte/Enzyme-differenzierte Coupled-Jacobi-Matrix $\mathcal{J}$ (`2.5C/D`) für einen matrixfreien Shift-Invert-Arnoldi-Pass um kritische Frequenzen $i\omega_0$. Damit berechnet der Optimizer die Wachstumsrate $\sigma_1 = \operatorname{Re}(\lambda_1)$ und deren exakte CAD-/Topologie-Sensitivität $\frac{\mathrm{d}\sigma_1}{\mathrm{d}\boldsymbol{\theta}} = \operatorname{Re}\!\left(\frac{\mathbf{w}_1^H (\partial\mathcal{J}/\partial\boldsymbol{\theta})\mathbf{v}_1}{\mathbf{w}_1^H \mathbf{v}_1}\right)$ — um **Ventilpfeifen, Wirbelablösung, Verbrennungs-Thermoakustik oder transsonisches Buffet gezielt wegzudämpfen, ohne eine einzige teure transiente LES rechnen zu müssen**!
+
+---
+
+## 18. Verbindlicher Phase-4 Optimierungs-Vertrag (`backend/optimization/`, Stand: 2026-12-09)
+
+> **Kontext:** Gold-Referenzen [`ShapeOptimization2Fable52Max`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Optimization/ShapeOptimization2Fable52Max/cpp/discrete_adjoint_ift.hpp) (9.8/10) und [`ShapeOptimization1Gemini4HydrogenHigh`](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/LMArena/Optimization/ShapeOptimization1Gemini4HydrogenHigh/discrete_adjoint_ift.hpp) (9.6/10) in [`INDEX.md` §7i](file:///G:/Datein/Projects/CFDSolver/resources/reference_spickzettel/INDEX.md#L231), ergänzt um die verbindlichen TopOpt-Architektur- und Numerik-Verträge.
+
+### 18.1 Einheitlicher 3-Schichten-Vertrag (`OptEvalResult`)
+Jeder Optimierer sieht ausschließlich einen flachen Designvektor $\mathbf{x} \in [\mathbf{x}_{\min}, \mathbf{x}_{\max}]^n$ und exakt eine Evaluierungsstruktur:
+```cpp
+struct OptEvalResult {
+  double f;                    // Normierte Zielfunktion J(x) ~ O(1)
+  std::span<double> g;         // Normierte Nebenbedingungen g_k(x) <= 0
+  std::span<double> df_dx;     // Exakter Gradient dJ/dx (optional bei 0.-Ordnung)
+  std::span<double> dg_dx;     // Jacobi-Matrix dg_k/dx (m x n, row-major)
+  bool solver_converged;       // Pflichtflag fuer Line-Search / GCMMA-Backtracking
+};
+```
+Dahinter stehen drei strikt getrennte Schichten:
+1. **`DesignMapping`:** Übersetzt $\mathbf{x}$ in das physikalische Feld/Gitter ($\boldsymbol{\gamma} \to \tilde{\boldsymbol{\gamma}} \to \bar{\boldsymbol{\gamma}}$ für SIMP/RAMP, `differentiable_cad.py`-DAG oder STEP-NURBS-Kontrollpunkte $\mathbf{P}_{ij}$) und liefert im Rückwärtspass exakt den transponierten Pullback $(\partial\text{Map}/\partial\mathbf{x})^T\mathbf{v}$.
+2. **`MultiphysicsEvaluator`:** Führt den Vorwärtslauf mit In-Memory-Warm-Start aus, wertet glatte Zielfunktionen (Druckverlust, mittlere $T$, KS-aggregierte Spitzen) aus und löst bei Bedarf den diskreten IFT-Adjoint.
+3. **`OptimizerDriver`:** Kapselt ausschließlich Update-Logik (`GCMMA`, `L-BFGS-B`/`SLSQP`, `PSO`/`MIGA`), Homotopie-Continuation und `.mphys`-Checkpointing.
+
+### 18.2 Die 3 verbindlichen Go/No-Go-Gates vor produktiver Topologieoptimierung
+1. **Brinkman-Vorwärts-Härtetest (`< 1e-10` Residuum):** Hartes Fluid/Solid-Feld ($\gamma \in \{0, 1\}$, $\alpha_{\max}$ über $6\text{–}9$ Dekaden bzw. $\mathrm{Da} \sim 10^{-5}\text{–}10^{-7}$) muss zuverlässig auf $\le 10^{-10}$ auskonvergieren.
+2. **End-to-End Complex-Step-Gate ($h_{\text{cs}} = 10^{-30}$):** Komplette Kette ($\mathbf{x} \to$ FVM-Helmholtz $\to$ Heaviside $\to$ Brinkman/RAMP $\to$ gekoppelter FVM-Solver inkl. Rhie-Chow $\partial D_f/\partial\gamma_i \to$ KS-Aggregation $\to J, g_k$) auf verzerrtem 3D-Gitter gegen Complex-Step verifiziert auf **$< 10^{-9}$** (`FaceBarOut` atomikfreier Gather, `Snippet 43`).
+3. **Borrvall–Petersson Minimal-Benchmark:** 2D/3D laminarer Rohrkrümmer & Diffusor liefert reproduzierbar eine scharfe $0/1$-Struktur ohne Schachbrettmuster unter aktiver Volumenrestriktion.
+
+### 18.3 Vier-Stufen-Fahrplan & Verbindliche Numerik-Schutzmaßnahmen
+* **Stufe 1 (`n ≈ 10^4..10^7`):** Natives C++20(/CUDA) **GCMMA (Svanberg 2002)** mit innerer Konservativitäts-Prüfung (nur Vorwärtsläufe, keine Extra-Adjoints) + **Continuation-Controller** ($\beta: 1\to 2\to 4\to 8\to 16\to 32$, stufenweises $\alpha_{\max}$/RAMP-$q$, Reset von `xold1, xold2, low, upp` & Move-Limits $\Delta\gamma_{\max} \approx 0{,}05\text{–}0{,}1$).
+* **Stufe 2 (`n ≈ 5..2000`):** CAD-/STEP-NURBS-Formoptimierung (Farin $C^0/G^1/C^2$-Projektor, RBF-Morph, analytische geometrische Ungleichungen $g_m(\boldsymbol{\theta}) \ge 0$) mit L-BFGS-B / SLSQP.
+* **Stufe 3 (`n ≈ 2..30`):** Globale Exploration (`PSO` / `MIGA` / `DE` mit In-Memory-Warm-Start) + automatischer Hand-off der Top-3–5 Individuen an Stufe 2.
+* **Stufe 4:** TopOpt-zu-CAD-Brücke (Isofläche $\gamma = 0{,}5 \to$ konformes BL-Netz $\to$ Stufe 2) + **Generalisiertes FOSM** ($\mu_g + \kappa\sigma_g$ via Complex-Step Tangent-on-Adjoint in 1 Adjoint-Solve, `Snippet 44`).
+* **Verbindliche Anti-Fallen-Regeln:**
+  1. **Exakter volumengewichteter FVM-Helmholtz-Adjoint:** $(\mathbf{M}+r^2\mathbf{K})\tilde{\boldsymbol{\gamma}} = \mathbf{M}\boldsymbol{\gamma} \implies (\mathbf{M}+r^2\mathbf{K}^T)\boldsymbol{\lambda}_{\tilde{\gamma}} = \partial J/\partial\tilde{\boldsymbol{\gamma}},\;\; \partial J/\partial\boldsymbol{\gamma} = \mathbf{M}\boldsymbol{\lambda}_{\tilde{\gamma}}$.
+  2. **Warm-Start-Isolation:** Strikte Trennung von `accepted_state` und `trial_state` im RAM; divergiert ein Probeschritt (`solver_converged == false`), wird `trial_state` verworfen.
+  3. **$\mathcal{O}(1)$-Normierung & Non-Design-Puffer:** Automatische Skalierung aller $J, g_k$ auf Iteration 0; 3–5 Zelllagen `frozen_fluid` an Ein-/Auslässen und `frozen_solid` an Strukturwänden.
+  4. **CHT-Leckage-Schutz:** Harmonische Flächen-Interpolation von $\lambda(\bar{\gamma})$ inkl. exakter Ableitung + automatischer **Péclet-Leckage-Wächter** ($\max_{\bar{\gamma} < 0{,}05} |\mathbf{u}|/U_{\text{in}} < 10^{-3}$).
+  5. **Phase-4B/4C-Ausbau:** Parametrisierbares Heaviside-$\eta$ schon ab 4A für spätere **3-Feld-Robust-Projektion** ($\bar{\gamma}^e, \bar{\gamma}^i, \bar{\gamma}^d$), virtuelles Konnektivitäts-Diffusionsfeld (Anti-Insel/Tasche), Brinkman-$k\text{-}\omega$-SST-Penalisierung ($k\to 0, \omega\to\omega_{\text{wall}}$) & Grenzflächen-Indikator ($\|\nabla\tilde{\gamma}\|_2$ / Level-Set $\psi = 0$).
 
 
 
