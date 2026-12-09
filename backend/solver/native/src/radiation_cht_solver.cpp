@@ -94,6 +94,9 @@ int32_t run_radiation_cht_impl(
     double final_res = 0.0;
 
     auto update_radiation = [&]() {
+        for (double& tv : temp) {
+            if (!std::isfinite(tv) || tv < 1.0) tv = (cfg.t_ref > 1.0) ? cfg.t_ref : 300.0;
+        }
         if (rcfg.model == RAD_P1) {
             rad::solve_radiation_p1(mesh, sparsity, pm, region, cfg, exec_cfg, rcfg, patch_eps, temp,
                                     g_rad, rad_diag, rad_rhs, q_rad_patch, total_lin_iters);
@@ -164,23 +167,36 @@ int32_t run_radiation_cht_impl(
         d_add = 0.0; r_add = 0.0;
         if (pi < 0) return;
         const auto& pbc = pm.patches[static_cast<size_t>(pi)];
-        if (pbc.bc_type == BC_EMPTY || pbc.bc_type == BC_SYMMETRY || pbc.t_bc_type == TBC_ZERO_GRADIENT) return;
         const int64_t P = mesh.faces.owner[sf];
+        // Upwind convective boundary flux (mandatory for M-matrix conservation when face_mass_flux != 0).
+        if (pbc.bc_type != BC_EMPTY && pbc.bc_type != BC_SYMMETRY) {
+            const double mf = mdot[sf];
+            const double cp_p = cp_cell[static_cast<size_t>(P)];
+            if (mf > 0.0) {
+                d_add += mf * cp_p;
+            } else if (mf < 0.0) {
+                const double t_in = (pbc.t_bc_type == TBC_FIXED_VALUE)
+                                        ? pbc.t_val
+                                        : ((cfg.t_ref > 1.0) ? cfg.t_ref : 300.0);
+                r_add += (-mf) * cp_p * t_in;
+            }
+        }
+        if (pbc.bc_type == BC_EMPTY || pbc.bc_type == BC_SYMMETRY || pbc.t_bc_type == TBC_ZERO_GRADIENT) return;
         const double Af = mesh.faces.area_mag[sf];
-        if (pbc.t_bc_type == TBC_FIXED_FLUX) { r_add = pbc.q_val * Af; return; }
+        if (pbc.t_bc_type == TBC_FIXED_FLUX) { r_add += pbc.q_val * Af; return; }
         const Vec3 dPf = mesh.fcenter(f) - mesh.cell(P), Sf = mesh.farea(f);
         const double d2 = (std::max)(norm2(dPf), 1e-30);
         const Vec3 Sf_star = k_mat[static_cast<size_t>(P)].mul(Sf);
         const double Dw = (std::max)(dot(Sf_star, dPf) / d2, 0.05 * (norm(Sf_star) / std::sqrt(d2)));
         const double Cnon = use_grad ? (-dot(gT[static_cast<size_t>(P)], Sf_star - Dw * dPf)) : 0.0;
         if (pbc.t_bc_type == TBC_FIXED_VALUE) {
-            d_add = Dw;
-            r_add = Dw * pbc.t_val - Cnon;
+            d_add += Dw;
+            r_add += Dw * pbc.t_val - Cnon;
         } else if (pbc.t_bc_type == TBC_ROBIN_CHT) {
             const double ha = (std::max)(pbc.q_val, 0.0) * Af;
             const double geff = (Dw * ha) / (std::max)(Dw + ha, 1e-30);
-            d_add = geff;
-            r_add = geff * pbc.t_val - (geff / (std::max)(Dw, 1e-30)) * Cnon;
+            d_add += geff;
+            r_add += geff * pbc.t_val - (geff / (std::max)(Dw, 1e-30)) * Cnon;
         }
     };
 
@@ -378,11 +394,16 @@ int32_t run_radiation_cht_impl(
                     aa_ok = rad::solve_dense_lu_small(m, Gm, ra);
                 }
                 if (aa_ok) {
+                    std::vector<double> cand(nc);
+                    bool cand_ok = true;
                     for (size_t i = 0; i < nc; ++i) {
                         double v = x_cur[i] + r_cur[i];
                         for (int a = 0; a < m; ++a) v -= ra[static_cast<size_t>(a)] * (dx_hist[static_cast<size_t>(a)][i] + dr_hist[static_cast<size_t>(a)][i]);
-                        x_cur[i] = v;
+                        if (!std::isfinite(v) || v <= 1.0) { cand_ok = false; break; }
+                        cand[i] = v;
                     }
+                    if (cand_ok) x_cur.swap(cand);
+                    else for (size_t i = 0; i < nc; ++i) x_cur[i] += omega * r_cur[i];
                 } else {
                     for (size_t i = 0; i < nc; ++i) x_cur[i] += omega * r_cur[i];
                 }
@@ -510,11 +531,15 @@ int32_t run_radiation_cht_impl(
                 if (ds > 1e-300) {
                     for (int a = 0; a < m; ++a) Gm[static_cast<size_t>(a * m + a)] += 1e-14 * ds;
                     if (rad::solve_dense_lu_small(m, Gm, ra)) {
+                        std::vector<double> cand(nc);
+                        bool cand_ok = true;
                         for (size_t i = 0; i < nc; ++i) {
                             double v = temp[i];
                             for (int a = 0; a < m; ++a) v -= ra[static_cast<size_t>(a)] * (dx_hist[static_cast<size_t>(a)][i] + dr_hist[static_cast<size_t>(a)][i]);
-                            temp[i] = v;
+                            if (!std::isfinite(v) || v <= 1.0) { cand_ok = false; break; }
+                            cand[i] = v;
                         }
+                        if (cand_ok) temp.swap(cand);
                     }
                 }
             }

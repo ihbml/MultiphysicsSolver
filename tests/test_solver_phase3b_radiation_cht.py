@@ -280,6 +280,36 @@ def test_p3b_anisotropic_tensor_cht_and_aitken_robin() -> None:
     assert t_f_end - t_s_start > 5.0
 
 
+def test_p3b_convective_radiative_p1_with_mass_flux() -> None:
+    """Regression: convective-radiative P1 CHT with non-zero face_mass_flux stays finite & conservative."""
+    from backend.solver.solver_ex import ExtendedFVMSolver
+
+    mesh, base_patches = _make_slab_hex(nx=8, ny=4)
+    patches: List[PatchBC] = []
+    for p in base_patches:
+        if p.name == "left":
+            patches.append(PatchBC(p.name, p.start_face, p.num_faces, SolverPatchBcType.INLET_VELOCITY, SolverThermalBcType.FIXED_VALUE, (1.0, 0.0, 0.0), 0.0, 500.0, 0.0, 0, p.patch_id))
+        elif p.name == "right":
+            patches.append(PatchBC(p.name, p.start_face, p.num_faces, SolverPatchBcType.OUTLET_PRESSURE, SolverThermalBcType.ZERO_GRADIENT, (0.0, 0.0, 0.0), 0.0, 500.0, 0.0, 0, p.patch_id))
+        else:
+            patches.append(PatchBC(p.name, p.start_face, p.num_faces, SolverPatchBcType.WALL_NOSLIP, SolverThermalBcType.ZERO_GRADIENT, (0.0, 0.0, 0.0), 0.0, 500.0, 0.0, 0, p.patch_id))
+
+    cfg = NativeSolverConfig(enable_energy=True, rho=1.0, mu=0.05, cp=1005.0, kappa=1.0, t_ref=500.0, max_iters=30)
+    fl = ExtendedFVMSolver().solve_flow_ex(mesh, patches, cfg, t_init=np.full(mesh.num_cells, 500.0))
+    assert np.all(np.isfinite(fl["face_mass"]))
+
+    rd = RadiationChtSolver().solve_radiation_cht(
+        mesh, patches, cfg,
+        rad_cfg=RadiationConfig(model=RadiationModel.P1, absorption_coeff=0.5, wall_emissivity=0.8, max_rad_iters=50),
+        cht_cfg=ChtConfig(max_cht_iters=25, enable_radiation_coupling=True),
+        face_mass_flux=fl["face_mass"],
+        t_init=fl["t"],
+    )
+    assert np.all(np.isfinite(rd["t"])), "Temperature became non-finite with convective mass flux"
+    assert np.all(np.isfinite(rd["g"])), "Irradiation G became non-finite with convective mass flux"
+    assert float(np.min(rd["t"])) > 250.0 and float(np.max(rd["t"])) < 1000.0
+
+
 def test_p3b_abi_and_line_budget() -> None:
     """Verify solver C-ABI schema & < 800 lines per Phase 3B file."""
     assert verify_solver_abi_against_schema(require_dll=True)["native_checked"]

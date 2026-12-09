@@ -116,6 +116,8 @@ def allocate_aligned_array(
     shape_tuple = (shape,) if isinstance(shape, int) else tuple(shape)
     element_count = int(np.prod(shape_tuple)) if len(shape_tuple) > 0 else 1
     total_bytes = element_count * dt.itemsize
+    if total_bytes == 0:
+        return np.empty(shape_tuple, dtype=dt), np.empty(0, dtype=np.uint8)
 
     # Allocate extra bytes for alignment padding
     raw_buffer = np.empty(total_bytes + align, dtype=np.uint8)
@@ -145,6 +147,16 @@ def create_cabi_span(
     cabi_dtype = DTYPE_TO_CABI.get(dt)
     if cabi_dtype is None:
         raise ValueError(f"NumPy dtype {dt} has no direct CAbiDataType mapping.")
+
+    total_len = arr_c.size
+    if total_len == 0:
+        span = CAbiSpan(
+            ptr=0,
+            len=0,
+            dtype=int(cabi_dtype),
+            device_id=device_id,
+        )
+        return span, arr_c
 
     address = arr_c.__array_interface__["data"][0]
     backing_keeper: Optional[np.ndarray] = None
