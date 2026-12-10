@@ -45,31 +45,15 @@ struct OptDual {
     OptDual operator-() const noexcept { return {-v, -d}; }
     OptDual operator+(const OptDual& o) const noexcept { return {v + o.v, d + o.d}; }
     OptDual operator-(const OptDual& o) const noexcept { return {v - o.v, d - o.d}; }
-    OptDual operator*(const OptDual& o) const noexcept {
-        return {v * o.v, v * o.d + d * o.v};
-    }
+    OptDual operator*(const OptDual& o) const noexcept { return {v * o.v, v * o.d + d * o.v}; }
     OptDual operator/(const OptDual& o) const noexcept {
         const BaseScalar inv = BaseScalar(1.0) / o.v;
         return {v * inv, (d * o.v - v * o.d) * inv * inv};
     }
-    OptDual& operator+=(const OptDual& o) noexcept {
-        v += o.v;
-        d += o.d;
-        return *this;
-    }
-    OptDual& operator-=(const OptDual& o) noexcept {
-        v -= o.v;
-        d -= o.d;
-        return *this;
-    }
-    OptDual& operator*=(const OptDual& o) noexcept {
-        *this = *this * o;
-        return *this;
-    }
-    OptDual& operator/=(const OptDual& o) noexcept {
-        *this = *this / o;
-        return *this;
-    }
+    OptDual& operator+=(const OptDual& o) noexcept { v += o.v; d += o.d; return *this; }
+    OptDual& operator-=(const OptDual& o) noexcept { v -= o.v; d -= o.d; return *this; }
+    OptDual& operator*=(const OptDual& o) noexcept { *this = *this * o; return *this; }
+    OptDual& operator/=(const OptDual& o) noexcept { *this = *this / o; return *this; }
 };
 
 template <typename B>
@@ -181,17 +165,13 @@ struct Mat3T {
             double max_v = std::abs(to_real(a[k][k]));
             for (int r = k + 1; r < 3; ++r) {
                 const double v = std::abs(to_real(a[r][k]));
-                if (v > max_v) {
-                    max_v = v;
-                    piv = r;
-                }
+                if (v > max_v) { max_v = v; piv = r; }
             }
             if (piv != k) {
                 for (int c = k; c < 3; ++c) std::swap(a[k][c], a[piv][c]);
                 std::swap(rhs[k], rhs[piv]);
             }
-            const Scalar diag = a[k][k];
-            const Scalar inv_d = Scalar(1.0) / diag;
+            const Scalar inv_d = Scalar(1.0) / a[k][k];
             for (int r = k + 1; r < 3; ++r) {
                 const Scalar f = a[r][k] * inv_d;
                 for (int c = k + 1; c < 3; ++c) a[r][c] -= f * a[k][c];
@@ -219,6 +199,7 @@ struct CellWlsCSR {
     std::vector<int> offsets;
     std::vector<int> nbr_id;     // cell id if is_bface==0, else boundary face id
     std::vector<uint8_t> is_bface;
+    std::vector<int> rev_idx;    // reverse entry index in neighbor's WLS stencil (-1 for bface)
 };
 
 struct OptPatchSpec {
@@ -254,6 +235,7 @@ struct OptMeshView {
     std::vector<Vec3T<Scalar>> face_T;   // non-orthogonal part S_f - E_over_d * d_f
     std::vector<Scalar> cell_volume;
     std::vector<Vec3T<Scalar>> cell_centroid;
+    std::vector<Vec3T<Scalar>> wls_weights;  // precomputed G_c^{-1} * (w_k * dx_k)
 
     template <typename OtherScalar>
     OptMeshView<OtherScalar> cast_scalar() const {
@@ -289,6 +271,7 @@ struct OptMeshView {
         out.face_T = lift_v(face_T);
         out.cell_volume = lift_s(cell_volume);
         out.cell_centroid = lift_v(cell_centroid);
+        out.wls_weights = lift_v(wls_weights);
         return out;
     }
 
@@ -326,6 +309,7 @@ struct OptMeshView {
         out.face_T = lift_v(face_T);
         out.cell_volume = lift_s(cell_volume);
         out.cell_centroid = lift_v(cell_centroid);
+        out.wls_weights = lift_v(wls_weights);
         return out;
     }
 
@@ -333,34 +317,20 @@ struct OptMeshView {
                               const std::vector<Scalar>& b_phi,
                               std::vector<Vec3T<Scalar>>& grad_out) const {
         grad_out.resize(n_cells);
+        #pragma omp parallel for schedule(static) if (n_cells > 512)
         for (int c = 0; c < n_cells; ++c) {
-            Mat3T<Scalar> G = Mat3T<Scalar>::zero();
-            Vec3T<Scalar> b{};
-            const Vec3T<Scalar> xc = cell_centroid[c];
+            Vec3T<Scalar> g{};
             const Scalar pc = phi[c];
             for (int k = cell_wls_csr.offsets[c]; k < cell_wls_csr.offsets[c + 1]; ++k) {
                 const int id = cell_wls_csr.nbr_id[k];
-                const bool is_bf = (cell_wls_csr.is_bface[k] != 0);
-                const Vec3T<Scalar> xk = is_bf ? face_centroid[id] : cell_centroid[id];
-                const Scalar pk = is_bf ? b_phi[id] : phi[id];
-                const Vec3T<Scalar> dx = xk - xc;
-                const Scalar w = Scalar(1.0) / dot3(dx, dx);
+                const Scalar pk = (cell_wls_csr.is_bface[k] != 0) ? b_phi[id] : phi[id];
                 const Scalar dp = pk - pc;
-                G.m[0][0] += w * dx.x * dx.x;
-                G.m[0][1] += w * dx.x * dx.y;
-                G.m[0][2] += w * dx.x * dx.z;
-                G.m[1][0] += w * dx.y * dx.x;
-                G.m[1][1] += w * dx.y * dx.y;
-                G.m[1][2] += w * dx.y * dx.z;
-                G.m[2][0] += w * dx.z * dx.x;
-                G.m[2][1] += w * dx.z * dx.y;
-                G.m[2][2] += w * dx.z * dx.z;
-                b += (w * dp) * dx;
+                const Vec3T<Scalar>& wk = wls_weights[k];
+                g.x += wk.x * dp;
+                g.y += wk.y * dp;
+                g.z += wk.z * dp;
             }
-            G.m[0][0] += Scalar(kWlsReg);
-            G.m[1][1] += Scalar(kWlsReg);
-            G.m[2][2] += Scalar(kWlsReg);
-            grad_out[c] = G.solve(b);
+            grad_out[c] = g;
         }
     }
 };
@@ -522,73 +492,132 @@ inline OptMeshView<double> build_opt_mesh_view(
     const int wnnz = mesh.cell_wls_csr.offsets[mesh.n_cells];
     mesh.cell_wls_csr.nbr_id.resize(wnnz);
     mesh.cell_wls_csr.is_bface.resize(wnnz);
+    mesh.cell_wls_csr.rev_idx.assign(wnnz, -1);
     std::vector<int> wcur = mesh.cell_wls_csr.offsets;
     for (int f = 0; f < mesh.n_faces; ++f) {
         const int c0 = mesh.face_owner[f];
         const int c1 = mesh.face_nbr[f];
         if (c1 >= 0) {
             const int p0 = wcur[c0]++;
+            const int p1 = wcur[c1]++;
             mesh.cell_wls_csr.nbr_id[p0] = c1;
             mesh.cell_wls_csr.is_bface[p0] = 0;
-            const int p1 = wcur[c1]++;
+            mesh.cell_wls_csr.rev_idx[p0] = p1;
             mesh.cell_wls_csr.nbr_id[p1] = c0;
             mesh.cell_wls_csr.is_bface[p1] = 0;
+            mesh.cell_wls_csr.rev_idx[p1] = p0;
         } else if (mesh.patches[mesh.face_patch[f]].bc_type != BC_EMPTY) {
             const int p0 = wcur[c0]++;
             mesh.cell_wls_csr.nbr_id[p0] = f;
             mesh.cell_wls_csr.is_bface[p0] = 1;
+            mesh.cell_wls_csr.rev_idx[p0] = -1;
+        }
+    }
+
+    // Precompute geometric WLS weights L_{c,k} = G_c^{-1} * (w_k * dx_k) once per mesh.
+    mesh.wls_weights.resize(wnnz);
+    #pragma omp parallel for schedule(static) if (mesh.n_cells > 512)
+    for (int c = 0; c < mesh.n_cells; ++c) {
+        Mat3T<double> G = Mat3T<double>::zero();
+        const Vec3T<double>& xc = mesh.cell_centroid[c];
+        const int k0 = mesh.cell_wls_csr.offsets[c];
+        const int k1 = mesh.cell_wls_csr.offsets[c + 1];
+        for (int k = k0; k < k1; ++k) {
+            const int id = mesh.cell_wls_csr.nbr_id[k];
+            const Vec3T<double>& xk = (mesh.cell_wls_csr.is_bface[k] != 0)
+                                          ? mesh.face_centroid[id]
+                                          : mesh.cell_centroid[id];
+            const Vec3T<double> dx = xk - xc;
+            const double w = 1.0 / dot3(dx, dx);
+            G.m[0][0] += w * dx.x * dx.x; G.m[0][1] += w * dx.x * dx.y; G.m[0][2] += w * dx.x * dx.z;
+            G.m[1][0] += w * dx.y * dx.x; G.m[1][1] += w * dx.y * dx.y; G.m[1][2] += w * dx.y * dx.z;
+            G.m[2][0] += w * dx.z * dx.x; G.m[2][1] += w * dx.z * dx.y; G.m[2][2] += w * dx.z * dx.z;
+        }
+        G.m[0][0] += kWlsReg; G.m[1][1] += kWlsReg; G.m[2][2] += kWlsReg;
+        const Vec3T<double> col0 = G.solve({1.0, 0.0, 0.0});
+        const Vec3T<double> col1 = G.solve({0.0, 1.0, 0.0});
+        const Vec3T<double> col2 = G.solve({0.0, 0.0, 1.0});
+        for (int k = k0; k < k1; ++k) {
+            const int id = mesh.cell_wls_csr.nbr_id[k];
+            const Vec3T<double>& xk = (mesh.cell_wls_csr.is_bface[k] != 0)
+                                          ? mesh.face_centroid[id]
+                                          : mesh.cell_centroid[id];
+            const Vec3T<double> dx = xk - xc;
+            const double w = 1.0 / dot3(dx, dx);
+            const Vec3T<double> rhs = dx * w;
+            mesh.wls_weights[k] = {
+                col0.x * rhs.x + col1.x * rhs.y + col2.x * rhs.z,
+                col0.y * rhs.x + col1.y * rhs.y + col2.y * rhs.z,
+                col0.z * rhs.x + col1.z * rhs.y + col2.z * rhs.z,
+            };
         }
     }
     return mesh;
 }
 
 template <typename Scalar>
-inline void eval_coupled_residual(
+struct OptResidualWorkspace {
+    std::vector<Scalar> u_c, v_c, w_c, p_c, T_c;
+    std::vector<Scalar> alpha_c, k_c, qv_c, d_c;
+    std::vector<Scalar> bu, bv, bw, bp, bT;
+    std::vector<Vec3T<Scalar>> gu, gv, gw, gp, gT;
+    std::vector<Scalar> f_u, f_v, f_w, f_p, f_T;
+
+    void ensure(int nc, int nf) {
+        if (static_cast<int>(u_c.size()) != nc) {
+            u_c.resize(nc); v_c.resize(nc); w_c.resize(nc); p_c.resize(nc); T_c.resize(nc);
+            alpha_c.resize(nc); k_c.resize(nc); qv_c.resize(nc); d_c.resize(nc);
+            gu.resize(nc); gv.resize(nc); gw.resize(nc); gp.resize(nc); gT.resize(nc);
+        }
+        if (static_cast<int>(bu.size()) != nf) {
+            bu.assign(nf, Scalar(0)); bv.assign(nf, Scalar(0)); bw.assign(nf, Scalar(0));
+            bp.assign(nf, Scalar(0)); bT.assign(nf, Scalar(0));
+            f_u.assign(nf, Scalar(0)); f_v.assign(nf, Scalar(0)); f_w.assign(nf, Scalar(0));
+            f_p.assign(nf, Scalar(0)); f_T.assign(nf, Scalar(0));
+        }
+    }
+};
+
+template <typename Scalar>
+inline void eval_coupled_residual_ws(
     const OptMeshView<Scalar>& mesh,
     const std::vector<Scalar>& U,
     const std::vector<Scalar>& gamma_bar,
     const SolverOptBrinkmanConfigC& cfg,
+    OptResidualWorkspace<Scalar>& wk,
     std::vector<Scalar>& R) {
     const int nc = mesh.n_cells;
     const int nf = mesh.n_faces;
     const int nint = mesh.n_internal_faces;
-    R.assign(5 * nc, Scalar(0));
+    wk.ensure(nc, nf);
+    R.resize(5 * nc);
 
-    const Scalar rho(cfg.rho);
-    const Scalar mu(cfg.mu);
-    const Scalar cp(cfg.cp);
-    const Scalar k_fluid(cfg.k_fluid);
-    const Scalar k_solid(cfg.k_solid);
-    const Scalar alpha_min(cfg.alpha_min);
-    const Scalar alpha_max(cfg.alpha_max);
-    const Scalar q_alpha(cfg.q_alpha);
-    const Scalar q_k(cfg.q_k);
-    const Scalar qv_fluid(cfg.q_vol_fluid);
-    const Scalar qv_solid(cfg.q_vol_solid);
+    const Scalar rho(cfg.rho), mu(cfg.mu), cp(cfg.cp);
+    const Scalar k_fluid(cfg.k_fluid), k_solid(cfg.k_solid);
+    const Scalar alpha_min(cfg.alpha_min), alpha_max(cfg.alpha_max);
+    const Scalar q_alpha(cfg.q_alpha), q_k(cfg.q_k);
+    const Scalar qv_fluid(cfg.q_vol_fluid), qv_solid(cfg.q_vol_solid);
 
-    std::vector<Scalar> u_c(nc), v_c(nc), w_c(nc), p_c(nc), T_c(nc);
-    std::vector<Scalar> alpha_c(nc), k_c(nc), qv_c(nc), d_c(nc);
+    auto& u_c = wk.u_c; auto& v_c = wk.v_c; auto& w_c = wk.w_c; auto& p_c = wk.p_c; auto& T_c = wk.T_c;
+    auto& alpha_c = wk.alpha_c; auto& k_c = wk.k_c; auto& qv_c = wk.qv_c; auto& d_c = wk.d_c;
+
+    #pragma omp parallel for schedule(static) if (nc > 512)
     for (int c = 0; c < nc; ++c) {
-        u_c[c] = U[5 * c + 0];
-        v_c[c] = U[5 * c + 1];
-        w_c[c] = U[5 * c + 2];
-        p_c[c] = U[5 * c + 3];
-        T_c[c] = U[5 * c + 4];
+        u_c[c] = U[5 * c + 0]; v_c[c] = U[5 * c + 1]; w_c[c] = U[5 * c + 2];
+        p_c[c] = U[5 * c + 3]; T_c[c] = U[5 * c + 4];
         const Scalar g = gamma_bar[c];
         alpha_c[c] = alpha_min + (alpha_max - alpha_min) * (q_alpha * (Scalar(1.0) - g) / (q_alpha + g));
         k_c[c] = k_solid + (k_fluid - k_solid) * (g * (Scalar(1.0) + q_k) / (q_k + g));
         qv_c[c] = qv_solid + (qv_fluid - qv_solid) * g;
     }
 
+    #pragma omp parallel for schedule(static) if (nc > 512)
     for (int c = 0; c < nc; ++c) {
         const Vec3T<Scalar> uc(u_c[c], v_c[c], w_c[c]);
-        Scalar a_diff{0};
-        Scalar a_conv{0};
+        Scalar a_diff{0}, a_conv{0};
         for (int k = mesh.cell_face_csr.offsets[c]; k < mesh.cell_face_csr.offsets[c + 1]; ++k) {
             const int f = mesh.cell_face_csr.face_idx[k];
-            if (mesh.face_nbr[f] < 0 && mesh.patches[mesh.face_patch[f]].bc_type == BC_EMPTY) {
-                continue;
-            }
+            if (mesh.face_nbr[f] < 0 && mesh.patches[mesh.face_patch[f]].bc_type == BC_EMPTY) continue;
             a_diff += mu * mesh.face_e_over_d[f];
             const Scalar us = dot3(uc, mesh.face_area_vec[f]);
             a_conv += Scalar(0.5) * rho * cs_smooth_abs(us, cfg.eps_conv);
@@ -597,48 +626,38 @@ inline void eval_coupled_residual(
         d_c[c] = mesh.cell_volume[c] / a_P;
     }
 
-    std::vector<Scalar> bu(nf, Scalar(0)), bv(nf, Scalar(0)), bw(nf, Scalar(0));
-    std::vector<Scalar> bp(nf, Scalar(0)), bT(nf, Scalar(0));
+    auto& bu = wk.bu; auto& bv = wk.bv; auto& bw = wk.bw; auto& bp = wk.bp; auto& bT = wk.bT;
+    #pragma omp parallel for schedule(static) if (nf - nint > 512)
     for (int f = nint; f < nf; ++f) {
         const int c0 = mesh.face_owner[f];
         const OptPatchSpec& patch = mesh.patches[mesh.face_patch[f]];
         if (patch.bc_type == BC_INLET_VELOCITY) {
-            bu[f] = Scalar(patch.u_val[0]);
-            bv[f] = Scalar(patch.u_val[1]);
-            bw[f] = Scalar(patch.u_val[2]);
+            bu[f] = Scalar(patch.u_val[0]); bv[f] = Scalar(patch.u_val[1]); bw[f] = Scalar(patch.u_val[2]);
             bp[f] = p_c[c0];
             bT[f] = (patch.t_bc_type == TBC_FIXED_VALUE) ? Scalar(patch.t_val) : T_c[c0];
         } else if (patch.bc_type == BC_OUTLET_PRESSURE) {
-            bu[f] = u_c[c0];
-            bv[f] = v_c[c0];
-            bw[f] = w_c[c0];
-            bp[f] = Scalar(patch.p_val);
-            bT[f] = T_c[c0];
+            bu[f] = u_c[c0]; bv[f] = v_c[c0]; bw[f] = w_c[c0];
+            bp[f] = Scalar(patch.p_val); bT[f] = T_c[c0];
         } else if (patch.bc_type == BC_SYMMETRY || patch.bc_type == BC_EMPTY) {
-            bu[f] = u_c[c0];
-            bv[f] = v_c[c0];
-            bw[f] = w_c[c0];
-            bp[f] = p_c[c0];
-            bT[f] = T_c[c0];
+            bu[f] = u_c[c0]; bv[f] = v_c[c0]; bw[f] = w_c[c0];
+            bp[f] = p_c[c0]; bT[f] = T_c[c0];
         } else {
-            bu[f] = Scalar(0);
-            bv[f] = Scalar(0);
-            bw[f] = Scalar(0);
+            bu[f] = Scalar(0); bv[f] = Scalar(0); bw[f] = Scalar(0);
             bp[f] = p_c[c0];
             bT[f] = (patch.t_bc_type == TBC_FIXED_VALUE) ? Scalar(patch.t_val) : T_c[c0];
         }
     }
 
-    std::vector<Vec3T<Scalar>> gu, gv, gw, gp, gT;
-    mesh.compute_wls_gradient(u_c, bu, gu);
-    mesh.compute_wls_gradient(v_c, bv, gv);
-    mesh.compute_wls_gradient(w_c, bw, gw);
-    mesh.compute_wls_gradient(p_c, bp, gp);
-    mesh.compute_wls_gradient(T_c, bT, gT);
+    mesh.compute_wls_gradient(u_c, bu, wk.gu);
+    mesh.compute_wls_gradient(v_c, bv, wk.gv);
+    mesh.compute_wls_gradient(w_c, bw, wk.gw);
+    mesh.compute_wls_gradient(p_c, bp, wk.gp);
+    mesh.compute_wls_gradient(T_c, bT, wk.gT);
 
-    std::vector<Scalar> f_u(nf, Scalar(0)), f_v(nf, Scalar(0)), f_w(nf, Scalar(0));
-    std::vector<Scalar> f_p(nf, Scalar(0)), f_T(nf, Scalar(0));
+    auto& gu = wk.gu; auto& gv = wk.gv; auto& gw = wk.gw; auto& gp = wk.gp; auto& gT = wk.gT;
+    auto& f_u = wk.f_u; auto& f_v = wk.f_v; auto& f_w = wk.f_w; auto& f_p = wk.f_p; auto& f_T = wk.f_T;
 
+    #pragma omp parallel for schedule(static) if (nint > 1024)
     for (int f = 0; f < nint; ++f) {
         const int c0 = mesh.face_owner[f];
         const int c1 = mesh.face_nbr[f];
@@ -648,12 +667,11 @@ inline void eval_coupled_residual(
         const Vec3T<Scalar>& T_f = mesh.face_T[f];
         const Scalar E_over_d = mesh.face_e_over_d[f];
 
-        const Scalar d0 = d_c[c0];
-        const Scalar d1 = d_c[c1];
-        const Scalar D_f = (d0 * d1) / (beta * d1 + omb * d0);
-        const Scalar k0 = k_c[c0];
-        const Scalar k1 = k_c[c1];
-        const Scalar k_f = (k0 * k1) / (beta * k1 + omb * k0);
+        // beta = (1 - frac) = L_1/d, omb = frac = L_0/d => 1/k_f = omb/k0 + beta/k1
+        const Scalar d0 = d_c[c0], d1 = d_c[c1];
+        const Scalar D_f = (d0 * d1) / (omb * d1 + beta * d0);
+        const Scalar k0 = k_c[c0], k1 = k_c[c1];
+        const Scalar k_f = (k0 * k1) / (omb * k1 + beta * k0);
 
         const Vec3T<Scalar> u_bar(beta * u_c[c0] + omb * u_c[c1],
                                   beta * v_c[c0] + omb * v_c[c1],
@@ -672,21 +690,21 @@ inline void eval_coupled_residual(
         auto conv_upw = [&](const Scalar& phi0, const Scalar& phi1) {
             return Scalar(0.5) * mdot * (phi0 + phi1) - Scalar(0.5) * abs_mdot * (phi1 - phi0);
         };
-        f_u[f] = conv_upw(u_c[c0], u_c[c1]) + p_f * S_f.x -
-                 mu * (E_over_d * (u_c[c1] - u_c[c0]) + dot3(gu_bar, T_f));
-        f_v[f] = conv_upw(v_c[c0], v_c[c1]) + p_f * S_f.y -
-                 mu * (E_over_d * (v_c[c1] - v_c[c0]) + dot3(gv_bar, T_f));
-        f_w[f] = conv_upw(w_c[c0], w_c[c1]) + p_f * S_f.z -
-                 mu * (E_over_d * (w_c[c1] - w_c[c0]) + dot3(gw_bar, T_f));
+        f_u[f] = conv_upw(u_c[c0], u_c[c1]) + p_f * S_f.x - mu * (E_over_d * (u_c[c1] - u_c[c0]) + dot3(gu_bar, T_f));
+        f_v[f] = conv_upw(v_c[c0], v_c[c1]) + p_f * S_f.y - mu * (E_over_d * (v_c[c1] - v_c[c0]) + dot3(gv_bar, T_f));
+        f_w[f] = conv_upw(w_c[c0], w_c[c1]) + p_f * S_f.z - mu * (E_over_d * (w_c[c1] - w_c[c0]) + dot3(gw_bar, T_f));
         f_p[f] = mdot;
-        f_T[f] = cp * conv_upw(T_c[c0], T_c[c1]) -
-                 k_f * (E_over_d * (T_c[c1] - T_c[c0]) + dot3(gT_bar, T_f));
+        f_T[f] = cp * conv_upw(T_c[c0], T_c[c1]) - k_f * (E_over_d * (T_c[c1] - T_c[c0]) + dot3(gT_bar, T_f));
     }
 
+    #pragma omp parallel for schedule(static) if (nf - nint > 512)
     for (int f = nint; f < nf; ++f) {
         const int c0 = mesh.face_owner[f];
         const OptPatchSpec& patch = mesh.patches[mesh.face_patch[f]];
-        if (patch.bc_type == BC_EMPTY) continue;
+        if (patch.bc_type == BC_EMPTY) {
+            f_u[f] = Scalar(0); f_v[f] = Scalar(0); f_w[f] = Scalar(0); f_p[f] = Scalar(0); f_T[f] = Scalar(0);
+            continue;
+        }
         const Vec3T<Scalar>& S_f = mesh.face_area_vec[f];
         const Vec3T<Scalar>& T_f = mesh.face_T[f];
         const Scalar E_over_d = mesh.face_e_over_d[f];
@@ -717,11 +735,8 @@ inline void eval_coupled_residual(
             f_p[f] = mdot;
             f_T[f] = cp * mdot * T_c[c0];
         } else if (patch.bc_type == BC_SYMMETRY) {
-            f_u[f] = p_c[c0] * S_f.x;
-            f_v[f] = p_c[c0] * S_f.y;
-            f_w[f] = p_c[c0] * S_f.z;
-            f_p[f] = Scalar(0);
-            f_T[f] = Scalar(0);
+            f_u[f] = p_c[c0] * S_f.x; f_v[f] = p_c[c0] * S_f.y; f_w[f] = p_c[c0] * S_f.z;
+            f_p[f] = Scalar(0); f_T[f] = Scalar(0);
         } else {
             f_u[f] = p_c[c0] * S_f.x - mu * (E_over_d * (-u_c[c0]) + dot3(gu[c0], T_f));
             f_v[f] = p_c[c0] * S_f.y - mu * (E_over_d * (-v_c[c0]) + dot3(gv[c0], T_f));
@@ -738,16 +753,14 @@ inline void eval_coupled_residual(
         }
     }
 
+    #pragma omp parallel for schedule(static) if (nc > 512)
     for (int c = 0; c < nc; ++c) {
         Scalar ru{0}, rv{0}, rw{0}, rp{0}, rT{0};
         for (int k = mesh.cell_face_csr.offsets[c]; k < mesh.cell_face_csr.offsets[c + 1]; ++k) {
             const int f = mesh.cell_face_csr.face_idx[k];
             const Scalar sgn(static_cast<double>(mesh.cell_face_csr.sign[k]));
-            ru += sgn * f_u[f];
-            rv += sgn * f_v[f];
-            rw += sgn * f_w[f];
-            rp += sgn * f_p[f];
-            rT += sgn * f_T[f];
+            ru += sgn * f_u[f]; rv += sgn * f_v[f]; rw += sgn * f_w[f];
+            rp += sgn * f_p[f]; rT += sgn * f_T[f];
         }
         const Scalar V = mesh.cell_volume[c];
         R[5 * c + 0] = ru + V * alpha_c[c] * u_c[c];
@@ -756,6 +769,17 @@ inline void eval_coupled_residual(
         R[5 * c + 3] = rp;
         R[5 * c + 4] = rT - V * qv_c[c];
     }
+}
+
+template <typename Scalar>
+inline void eval_coupled_residual(
+    const OptMeshView<Scalar>& mesh,
+    const std::vector<Scalar>& U,
+    const std::vector<Scalar>& gamma_bar,
+    const SolverOptBrinkmanConfigC& cfg,
+    std::vector<Scalar>& R) {
+    OptResidualWorkspace<Scalar> wk;
+    eval_coupled_residual_ws(mesh, U, gamma_bar, cfg, wk, R);
 }
 
 }  // namespace cfd_solver::opt

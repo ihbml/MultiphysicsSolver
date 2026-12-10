@@ -132,7 +132,7 @@ int32_t run_radiation_cht_impl(
         const Vec3 dPN = mesh.cell(N) - mesh.cell(P), Sf = mesh.farea(f);
         const double d2 = (std::max)(norm2(dPN), 1e-30);
         const double wN = mesh.faces.beta[sf], wP = 1.0 - wN;
-        const rad::SymMat3 Kf = rad::harmonic_tensor_avg(k_mat[static_cast<size_t>(P)], k_mat[static_cast<size_t>(N)], wP, wN);
+        const rad::SymMat3 Kf = rad::harmonic_tensor_avg(k_mat[static_cast<size_t>(P)], k_mat[static_cast<size_t>(N)], wN, wP);
         const Vec3 Sf_star = Kf.mul(Sf);
         D_star = (std::max)(dot(Sf_star, dPN) / d2, 0.05 * (norm(Sf_star) / std::sqrt(d2)));
         const Vec3 Tf_star = Sf_star - D_star * dPN;
@@ -323,7 +323,9 @@ int32_t run_radiation_cht_impl(
                         }
                     }
                 }
-                const auto rep = linear::solve_bicgstab(Ar, rhs_r, nullptr, tol_lin, 2000, &x_r);
+                const auto rep = (nr >= 64)
+                    ? linear::solve_pressure_system(Ar, rhs_r, cfg.linear_solver, tol_lin, 150)
+                    : linear::solve_bicgstab(Ar, rhs_r, nullptr, tol_lin, 500, &x_r);
                 total_lin_iters += rep.iterations;
                 double diff = 0.0;
                 for (int32_t li = 0; li < nr; ++li) {
@@ -332,7 +334,7 @@ int32_t run_radiation_cht_impl(
                     temp[gc] = rep.x[static_cast<size_t>(li)];
                     x_r[static_cast<size_t>(li)] = rep.x[static_cast<size_t>(li)];
                 }
-                if (sub > 0 && diff < 1e-12) break;
+                if (diff < 1e-11 || (sub == 0 && !use_g && mesh.n_seg1() == 0 && n_reg == 1)) break;
             }
         };
 
@@ -493,7 +495,7 @@ int32_t run_radiation_cht_impl(
                 }
             }
 
-            const auto rep = dispatch_linear_solve(mesh, sparsity, mat, rhs, &temp, false, cfg, exec_cfg, tol_lin, 2500);
+            const auto rep = dispatch_linear_solve(mesh, sparsity, mat, rhs, &temp, true, cfg, exec_cfg, tol_lin, 150);
             total_lin_iters += rep.iterations;
             temp = rep.x;
 

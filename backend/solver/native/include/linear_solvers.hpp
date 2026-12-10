@@ -248,232 +248,11 @@ inline std::vector<T> dense_solve(const CSR<T>& a, std::vector<T> b) {
     return x;
 }
 
-struct AMGOptions {
-    bool smoothed_aggregation = true;
-    bool chebyshev_smoother = true;
-    float strength = 0.25f;
-    int min_coarse = 16;
-    int max_levels = 12;
-};
+} // namespace cfd_solver::linear
 
-class AMG {
-    struct Level {
-        CSR<float> a;
-        CSR<float> p;
-        CSR<float> pt;
-        std::vector<float> l1;
-    };
+#include "amg_precond.hpp"
 
-    std::vector<Level> levels_;
-    AMGOptions options_;
-
-    static std::vector<int> aggregate(const CSR<float>& a, float threshold) {
-        const int n = a.n;
-        std::vector<std::vector<int>> strong(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) {
-            float largest = 0.0f;
-            for (int k = a.row[static_cast<size_t>(i)]; k < a.row[static_cast<size_t>(i) + 1]; ++k)
-                if (a.col[static_cast<size_t>(k)] != i) largest = std::max(largest, std::abs(a.val[static_cast<size_t>(k)]));
-            for (int k = a.row[static_cast<size_t>(i)]; k < a.row[static_cast<size_t>(i) + 1]; ++k) {
-                const int j = a.col[static_cast<size_t>(k)];
-                if (j != i && largest > 0.0f && std::abs(a.val[static_cast<size_t>(k)]) >= threshold * largest) {
-                    strong[static_cast<size_t>(i)].push_back(j);
-                    strong[static_cast<size_t>(j)].push_back(i);
-                }
-            }
-        }
-        for (auto& nb : strong) { std::sort(nb.begin(), nb.end()); nb.erase(std::unique(nb.begin(), nb.end()), nb.end()); }
-        std::vector<double> priority(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) {
-            uint32_t h = static_cast<uint32_t>(i + 1) * 2654435761u;
-            h ^= h >> 16;
-            priority[static_cast<size_t>(i)] = static_cast<double>(strong[static_cast<size_t>(i)].size()) + static_cast<double>(h) / 4294967296.0;
-        }
-        std::vector<int> state(static_cast<size_t>(n), -1);
-        int undecided = n;
-        while (undecided > 0) {
-            std::vector<int> seeds;
-            for (int i = 0; i < n; ++i) {
-                if (state[static_cast<size_t>(i)] != -1) continue;
-                bool maximal = true;
-                for (int j : strong[static_cast<size_t>(i)]) {
-                    if (state[static_cast<size_t>(j)] == -1 &&
-                        (priority[static_cast<size_t>(j)] > priority[static_cast<size_t>(i)] ||
-                         (priority[static_cast<size_t>(j)] == priority[static_cast<size_t>(i)] && j > i))) {
-                        maximal = false; break;
-                    }
-                }
-                if (maximal) seeds.push_back(i);
-            }
-            if (seeds.empty()) break;
-            for (int i : seeds) { state[static_cast<size_t>(i)] = 1; --undecided; }
-            for (int i : seeds)
-                for (int j : strong[static_cast<size_t>(i)])
-                    if (state[static_cast<size_t>(j)] == -1) { state[static_cast<size_t>(j)] = 0; --undecided; }
-        }
-        std::vector<int> seed_id(static_cast<size_t>(n), -1);
-        int nc = 0;
-        for (int i = 0; i < n; ++i) if (state[static_cast<size_t>(i)] == 1) seed_id[static_cast<size_t>(i)] = nc++;
-        std::vector<int> agg = seed_id;
-        for (int i = 0; i < n; ++i) {
-            if (agg[static_cast<size_t>(i)] >= 0) continue;
-            float best = -1.0f;
-            for (int k = a.row[static_cast<size_t>(i)]; k < a.row[static_cast<size_t>(i) + 1]; ++k) {
-                const int j = a.col[static_cast<size_t>(k)];
-                if (seed_id[static_cast<size_t>(j)] >= 0 && std::abs(a.val[static_cast<size_t>(k)]) > best) {
-                    best = std::abs(a.val[static_cast<size_t>(k)]); agg[static_cast<size_t>(i)] = seed_id[static_cast<size_t>(j)];
-                }
-            }
-            if (agg[static_cast<size_t>(i)] < 0) agg[static_cast<size_t>(i)] = nc++;
-        }
-        return agg;
-    }
-
-    void smooth(const Level& lev, std::vector<float>& x, const std::vector<float>& b, int steps) const {
-        std::vector<float> ax;
-        for (int it = 0; it < steps; ++it) {
-            lev.a.multiply_into(x, ax);
-            float tau = 0.8f;
-            if (options_.chebyshev_smoother) {
-                constexpr float pi = 3.14159265358979323846f;
-                constexpr float lo = 0.08f;
-                constexpr float hi = 1.02f;
-                tau = 1.0f / (0.5f * (hi + lo) - 0.5f * (hi - lo) *
-                                  std::cos(pi * (2.0f * it + 1.0f) / (2.0f * steps)));
-            }
-            #pragma omp parallel for schedule(static) if (lev.a.n > 2048)
-            for (int i = 0; i < lev.a.n; ++i) {
-                x[static_cast<size_t>(i)] +=
-                    tau * (b[static_cast<size_t>(i)] - ax[static_cast<size_t>(i)]) / lev.l1[static_cast<size_t>(i)];
-            }
-        }
-    }
-
-    void cycle(int depth, const std::vector<float>& b, std::vector<float>& x) const {
-        const auto& lev = levels_[static_cast<size_t>(depth)];
-        if (depth + 1 == static_cast<int>(levels_.size())) {
-            x = dense_solve(lev.a, b);
-            return;
-        }
-        smooth(lev, x, b, 3);
-        const auto ax = lev.a.multiply(x);
-        std::vector<float> r(b.size());
-        for (size_t i = 0; i < b.size(); ++i) r[i] = b[i] - ax[i];
-        const auto rc = lev.pt.multiply(r);
-        std::vector<float> ec(rc.size(), 0.0f);
-        cycle(depth + 1, rc, ec);
-        const auto corr = lev.p.multiply(ec);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += corr[i];
-        smooth(lev, x, b, 3);
-    }
-
-public:
-    AMG() = default;
-
-    explicit AMG(const CSR<double>& a, AMGOptions options = {}) : options_(options) {
-        if (a.n == 0 || a.row.size() != static_cast<size_t>(a.n + 1)) {
-            throw std::invalid_argument("empty AMG matrix");
-        }
-        CSR<float> first;
-        first.n = a.n;
-        first.row = a.row;
-        first.col = a.col;
-        first.val.resize(a.val.size());
-        // Scale matrix into FP32 safely by max diag so extreme units never overflow/underflow float
-        double max_diag = 0.0;
-        for (int i = 0; i < a.n; ++i) {
-            for (int k = a.row[static_cast<size_t>(i)]; k < a.row[static_cast<size_t>(i) + 1]; ++k) {
-                if (a.col[static_cast<size_t>(k)] == i) {
-                    max_diag = std::max(max_diag, std::abs(a.val[static_cast<size_t>(k)]));
-                }
-            }
-        }
-        mat_scale_ = (max_diag > 0.0) ? max_diag : 1.0;
-        const double inv_scale = 1.0 / mat_scale_;
-        for (size_t k = 0; k < a.val.size(); ++k) {
-            first.val[k] = static_cast<float>(a.val[k] * inv_scale);
-        }
-        levels_.push_back({std::move(first), {}, {}, {}});
-
-        for (int depth = 0; depth < options_.max_levels; ++depth) {
-            auto& lev = levels_.back();
-            lev.l1.resize(static_cast<size_t>(lev.a.n));
-            for (int i = 0; i < lev.a.n; ++i) {
-                float sum = 0.0f;
-                for (int k = lev.a.row[static_cast<size_t>(i)]; k < lev.a.row[static_cast<size_t>(i) + 1]; ++k) {
-                    sum += std::abs(lev.a.val[static_cast<size_t>(k)]);
-                }
-                lev.l1[static_cast<size_t>(i)] = std::max(sum, 1e-20f);
-            }
-            if (lev.a.n <= options_.min_coarse || depth + 1 == options_.max_levels) break;
-
-            const auto agg = aggregate(lev.a, options_.strength);
-            const int nc = *std::max_element(agg.begin(), agg.end()) + 1;
-            if (nc >= static_cast<int>(0.85 * lev.a.n)) break;
-
-            std::vector<std::pair<int, std::pair<int, float>>> p_trips;
-            p_trips.reserve(static_cast<size_t>(lev.a.n) * 4);
-            for (int i = 0; i < lev.a.n; ++i) {
-                p_trips.push_back({i, {agg[static_cast<size_t>(i)], 1.0f}});
-                if (options_.smoothed_aggregation) {
-                    float diag = 0.0f;
-                    for (int k = lev.a.row[static_cast<size_t>(i)]; k < lev.a.row[static_cast<size_t>(i) + 1]; ++k) {
-                        if (lev.a.col[static_cast<size_t>(k)] == i) diag = lev.a.val[static_cast<size_t>(k)];
-                    }
-                    if (std::abs(diag) >= 1e-20f) {
-                        for (int k = lev.a.row[static_cast<size_t>(i)]; k < lev.a.row[static_cast<size_t>(i) + 1]; ++k) {
-                            const int cj = agg[static_cast<size_t>(lev.a.col[static_cast<size_t>(k)])];
-                            p_trips.push_back({i, {cj, -0.66f * lev.a.val[static_cast<size_t>(k)] / diag}});
-                        }
-                    }
-                }
-            }
-            lev.p = build_csr_from_triplets(lev.a.n, p_trips, nc);
-            lev.pt = transpose_csr(lev.p, nc);
-
-            std::vector<std::pair<int, std::pair<int, float>>> c_trips;
-            c_trips.reserve(lev.a.val.size() * 2);
-            for (int i = 0; i < lev.a.n; ++i) {
-                for (int pk = lev.p.row[static_cast<size_t>(i)]; pk < lev.p.row[static_cast<size_t>(i) + 1]; ++pk) {
-                    const int ci = lev.p.col[static_cast<size_t>(pk)];
-                    const float pval = lev.p.val[static_cast<size_t>(pk)];
-                    for (int ak = lev.a.row[static_cast<size_t>(i)]; ak < lev.a.row[static_cast<size_t>(i) + 1]; ++ak) {
-                        const int j = lev.a.col[static_cast<size_t>(ak)];
-                        const float aval = lev.a.val[static_cast<size_t>(ak)];
-                        for (int qk = lev.p.row[static_cast<size_t>(j)]; qk < lev.p.row[static_cast<size_t>(j) + 1]; ++qk) {
-                            const int cj = lev.p.col[static_cast<size_t>(qk)];
-                            c_trips.push_back({ci, {cj, pval * aval * lev.p.val[static_cast<size_t>(qk)]}});
-                        }
-                    }
-                }
-            }
-            levels_.push_back({build_csr_from_triplets(nc, c_trips), {}, {}, {}});
-        }
-    }
-
-    int levels() const noexcept { return static_cast<int>(levels_.size()); }
-
-    std::vector<double> apply_fp32(const std::vector<double>& r, int cycles = 1) const {
-        const double r_inf = tree_max_abs(r);
-        if (r_inf == 0.0) return std::vector<double>(r.size(), 0.0);
-        std::vector<float> b(r.size()), x(r.size(), 0.0f);
-        for (size_t i = 0; i < r.size(); ++i) {
-            b[i] = static_cast<float>(r[i] / r_inf);
-        }
-        for (int c = 0; c < cycles; ++c) {
-            cycle(0, b, x);
-        }
-        std::vector<double> out(r.size());
-        const double factor = r_inf / mat_scale_;
-        for (size_t i = 0; i < r.size(); ++i) {
-            out[i] = static_cast<double>(x[i]) * factor;
-        }
-        return out;
-    }
-
-private:
-    double mat_scale_ = 1.0;
-};
+namespace cfd_solver::linear {
 
 struct SolveReport {
     std::vector<double> x;
@@ -506,38 +285,49 @@ inline SolveReport solve_bicgstab(
     const AMG* amg_pre = nullptr,
     double tol = 1e-11,
     int max_steps = 500,
-    const std::vector<double>* x_init = nullptr
+    const std::vector<double>* x_init = nullptr,
+    double rel_drop = 0.0
 ) {
     const int n = a.n;
     SolveReport out;
     out.x = x_init ? *x_init : std::vector<double>(static_cast<size_t>(n), 0.0);
 
     std::vector<double> inv_diag(static_cast<size_t>(n), 1.0);
-    for (int i = 0; i < n; ++i) {
-        for (int k = a.row[static_cast<size_t>(i)]; k < a.row[static_cast<size_t>(i) + 1]; ++k) {
-            if (a.col[static_cast<size_t>(k)] == i && std::abs(a.val[static_cast<size_t>(k)]) > 1e-30) {
-                inv_diag[static_cast<size_t>(i)] = 1.0 / a.val[static_cast<size_t>(k)];
+    if (!amg_pre) {
+        #pragma omp parallel for schedule(static) if (n > 4096)
+        for (int i = 0; i < n; ++i) {
+            for (int k = a.row[static_cast<size_t>(i)]; k < a.row[static_cast<size_t>(i) + 1]; ++k) {
+                if (a.col[static_cast<size_t>(k)] == i && std::abs(a.val[static_cast<size_t>(k)]) > 1e-30) {
+                    inv_diag[static_cast<size_t>(i)] = 1.0 / a.val[static_cast<size_t>(k)];
+                    break;
+                }
             }
         }
     }
 
-    auto apply_pre = [&](const std::vector<double>& v) -> std::vector<double> {
-        if (amg_pre) return amg_pre->apply_fp32(v, 1);
-        std::vector<double> z(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) {
-            z[static_cast<size_t>(i)] = v[static_cast<size_t>(i)] * inv_diag[static_cast<size_t>(i)];
+    AMGWorkspace amg_wk;
+    auto apply_pre_into = [&](const std::vector<double>& vin, std::vector<double>& zout) {
+        if (amg_pre) {
+            amg_pre->apply_fp32_into(vin, zout, amg_wk, 1);
+            return;
         }
-        return z;
+        #pragma omp parallel for schedule(static) if (n > 4096)
+        for (int i = 0; i < n; ++i) {
+            zout[static_cast<size_t>(i)] = vin[static_cast<size_t>(i)] * inv_diag[static_cast<size_t>(i)];
+        }
     };
 
-    const auto ax0 = a.multiply(out.x);
+    std::vector<double> ax(static_cast<size_t>(n), 0.0);
+    a.multiply_into(out.x, ax);
     std::vector<double> r(static_cast<size_t>(n));
+    #pragma omp parallel for schedule(static) if (n > 4096)
     for (int i = 0; i < n; ++i) {
-        r[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - ax0[static_cast<size_t>(i)];
+        r[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - ax[static_cast<size_t>(i)];
     }
     const double b_norm = std::max(tree_norm(b), 1e-30);
-    const double target = tol * b_norm;
-    if (tree_norm(r) <= target) {
+    const double r0_norm = tree_norm(r);
+    const double target = std::max(tol * b_norm, (rel_drop > 0.0) ? (rel_drop * r0_norm) : 0.0);
+    if (r0_norm <= tol * b_norm) {
         out.converged = true;
         assess_residual(a, b, out);
         return out;
@@ -547,11 +337,14 @@ inline SolveReport solve_bicgstab(
     std::vector<double> p(static_cast<size_t>(n), 0.0);
     std::vector<double> v(static_cast<size_t>(n), 0.0);
     std::vector<double> s(static_cast<size_t>(n), 0.0);
+    std::vector<double> ph(static_cast<size_t>(n), 0.0);
+    std::vector<double> sh(static_cast<size_t>(n), 0.0);
+    std::vector<double> t(static_cast<size_t>(n), 0.0);
     double rho_old = 1.0, alpha = 1.0, omega = 1.0;
 
     for (int it = 0; it < max_steps; ++it) {
         const double rn = tree_norm(r);
-        if (rn <= target) {
+        if (it > 0 && rn <= target) {
             out.converged = true;
             break;
         }
@@ -561,11 +354,12 @@ inline SolveReport solve_bicgstab(
             break;
         }
         const double beta = (rho / rho_old) * (alpha / omega);
+        #pragma omp parallel for schedule(static) if (n > 4096)
         for (int i = 0; i < n; ++i) {
             p[static_cast<size_t>(i)] = r[static_cast<size_t>(i)] +
                 beta * (p[static_cast<size_t>(i)] - omega * v[static_cast<size_t>(i)]);
         }
-        const auto ph = apply_pre(p);
+        apply_pre_into(p, ph);
         a.multiply_into(ph, v);
         const double den = tree_dot(r0, v);
         if (std::abs(den) < 1e-300) {
@@ -573,10 +367,12 @@ inline SolveReport solve_bicgstab(
             break;
         }
         alpha = rho / den;
+        #pragma omp parallel for schedule(static) if (n > 4096)
         for (int i = 0; i < n; ++i) {
             s[static_cast<size_t>(i)] = r[static_cast<size_t>(i)] - alpha * v[static_cast<size_t>(i)];
         }
         if (tree_norm(s) <= target) {
+            #pragma omp parallel for schedule(static) if (n > 4096)
             for (int i = 0; i < n; ++i) {
                 out.x[static_cast<size_t>(i)] += alpha * ph[static_cast<size_t>(i)];
             }
@@ -584,14 +380,15 @@ inline SolveReport solve_bicgstab(
             out.converged = true;
             break;
         }
-        const auto sh = apply_pre(s);
-        const auto t = a.multiply(sh);
+        apply_pre_into(s, sh);
+        a.multiply_into(sh, t);
         const double tt = tree_dot(t, t);
         if (tt < 1e-300) {
             out.stagnated = true;
             break;
         }
         omega = tree_dot(t, s) / tt;
+        #pragma omp parallel for schedule(static) if (n > 4096)
         for (int i = 0; i < n; ++i) {
             out.x[static_cast<size_t>(i)] += alpha * ph[static_cast<size_t>(i)] + omega * sh[static_cast<size_t>(i)];
             r[static_cast<size_t>(i)] = s[static_cast<size_t>(i)] - omega * t[static_cast<size_t>(i)];
@@ -600,13 +397,14 @@ inline SolveReport solve_bicgstab(
         ++out.iterations;
 
         if (it % 8 == 7) {
-            const auto ax = a.multiply(out.x);
+            a.multiply_into(out.x, ax);
+            #pragma omp parallel for schedule(static) if (n > 4096)
             for (int i = 0; i < n; ++i) {
                 r[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - ax[static_cast<size_t>(i)];
             }
         }
     }
-    assess_residual(a, b, out);
+    if (rel_drop <= 0.0) assess_residual(a, b, out);
     return out;
 }
 
@@ -616,49 +414,59 @@ inline SolveReport solve_fgmres_amg(
     const AMG& pre,
     double tol = 1e-11,
     int max_iters = 120,
-    int restart = 25
+    int restart = 25,
+    double rel_drop = 0.0
 ) {
     const int n = a.n;
     SolveReport out;
     out.x.assign(static_cast<size_t>(n), 0.0);
     const double b_norm = std::max(tree_norm(b), 1e-30);
-    const double target = tol * b_norm;
-
     std::vector<double> r = b;
     double rnorm = tree_norm(r);
-    if (rnorm <= target) {
+    const double target = std::max(tol * b_norm, (rel_drop > 0.0) ? (rel_drop * rnorm) : 0.0);
+    if (rnorm <= tol * b_norm) {
         out.converged = true;
         assess_residual(a, b, out);
         return out;
     }
 
+    AMGWorkspace amg_wk;
+    std::vector<double> w(static_cast<size_t>(n), 0.0);
+    std::vector<double> ax(static_cast<size_t>(n), 0.0);
     int total_its = 0;
     while (total_its < max_iters) {
         const int m = std::min(restart, max_iters - total_its);
         std::vector<std::vector<double>> V(static_cast<size_t>(m + 1), std::vector<double>(static_cast<size_t>(n), 0.0));
-        std::vector<std::vector<double>> Z(static_cast<size_t>(m));
+        std::vector<std::vector<double>> Z(static_cast<size_t>(m), std::vector<double>(static_cast<size_t>(n), 0.0));
         std::vector<std::vector<double>> H(static_cast<size_t>(m + 1), std::vector<double>(static_cast<size_t>(m), 0.0));
         std::vector<double> g(static_cast<size_t>(m + 1), 0.0);
         std::vector<double> cs(static_cast<size_t>(m), 0.0), sn(static_cast<size_t>(m), 0.0);
 
-        for (int i = 0; i < n; ++i) V[0][static_cast<size_t>(i)] = r[static_cast<size_t>(i)] / rnorm;
+        const double inv_rn = 1.0 / rnorm;
+        #pragma omp parallel for schedule(static) if (n > 4096)
+        for (int i = 0; i < n; ++i) V[0][static_cast<size_t>(i)] = r[static_cast<size_t>(i)] * inv_rn;
         g[0] = rnorm;
 
         int k_done = 0;
         for (int k = 0; k < m; ++k) {
-            Z[static_cast<size_t>(k)] = pre.apply_fp32(V[static_cast<size_t>(k)], 1);
-            auto w = a.multiply(Z[static_cast<size_t>(k)]);
+            pre.apply_fp32_into(V[static_cast<size_t>(k)], Z[static_cast<size_t>(k)], amg_wk, 1);
+            a.multiply_into(Z[static_cast<size_t>(k)], w);
             for (int j = 0; j <= k; ++j) {
-                H[static_cast<size_t>(j)][static_cast<size_t>(k)] = tree_dot(w, V[static_cast<size_t>(j)]);
-                const double hij = H[static_cast<size_t>(j)][static_cast<size_t>(k)];
+                const double hij = tree_dot(w, V[static_cast<size_t>(j)]);
+                H[static_cast<size_t>(j)][static_cast<size_t>(k)] = hij;
+                const auto& vj = V[static_cast<size_t>(j)];
+                #pragma omp parallel for schedule(static) if (n > 4096)
                 for (int i = 0; i < n; ++i) {
-                    w[static_cast<size_t>(i)] -= hij * V[static_cast<size_t>(j)][static_cast<size_t>(i)];
+                    w[static_cast<size_t>(i)] -= hij * vj[static_cast<size_t>(i)];
                 }
             }
             const double h_next = tree_norm(w);
             H[static_cast<size_t>(k + 1)][static_cast<size_t>(k)] = h_next;
             if (h_next > 1e-300) {
-                for (int i = 0; i < n; ++i) V[static_cast<size_t>(k + 1)][static_cast<size_t>(i)] = w[static_cast<size_t>(i)] / h_next;
+                const double inv_h = 1.0 / h_next;
+                auto& vk1 = V[static_cast<size_t>(k + 1)];
+                #pragma omp parallel for schedule(static) if (n > 4096)
+                for (int i = 0; i < n; ++i) vk1[static_cast<size_t>(i)] = w[static_cast<size_t>(i)] * inv_h;
             }
             for (int j = 0; j < k; ++j) {
                 const double temp = cs[static_cast<size_t>(j)] * H[static_cast<size_t>(j)][static_cast<size_t>(k)] +
@@ -697,11 +505,14 @@ inline SolveReport solve_fgmres_amg(
         }
         for (int j = 0; j < k_done; ++j) {
             const double yj = y[static_cast<size_t>(j)];
+            const auto& zj = Z[static_cast<size_t>(j)];
+            #pragma omp parallel for schedule(static) if (n > 4096)
             for (int i = 0; i < n; ++i) {
-                out.x[static_cast<size_t>(i)] += yj * Z[static_cast<size_t>(j)][static_cast<size_t>(i)];
+                out.x[static_cast<size_t>(i)] += yj * zj[static_cast<size_t>(i)];
             }
         }
-        const auto ax = a.multiply(out.x);
+        a.multiply_into(out.x, ax);
+        #pragma omp parallel for schedule(static) if (n > 4096)
         for (int i = 0; i < n; ++i) r[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - ax[static_cast<size_t>(i)];
         const double new_rnorm = tree_norm(r);
         out.iterations = total_its;
@@ -716,7 +527,7 @@ inline SolveReport solve_fgmres_amg(
         rnorm = new_rnorm;
     }
 
-    assess_residual(a, b, out);
+    if (rel_drop <= 0.0) assess_residual(a, b, out);
     return out;
 }
 
@@ -725,7 +536,9 @@ inline SolveReport solve_pressure_system(
     const std::vector<double>& b,
     int linear_mode,
     double tol = 1e-11,
-    int max_iters = 250
+    int max_iters = 250,
+    const AMG* cached_amg = nullptr,
+    double rel_drop = 0.0
 ) {
     const double b_norm = tree_norm(b);
     if (b_norm == 0.0) {
@@ -734,17 +547,22 @@ inline SolveReport solve_pressure_system(
         zero.converged = true;
         return zero;
     }
-    AMG amg(a);
-    SolveReport rep = solve_fgmres_amg(a, b, amg, tol, max_iters, 25);
-    if (!rep.converged || linear_mode == 1) {
-        auto rep2 = solve_bicgstab(a, b, &amg, tol, max_iters * 2, &rep.x);
+    AMG local_amg;
+    const AMG* amg_ptr = cached_amg;
+    if (!amg_ptr) {
+        local_amg = AMG(a);
+        amg_ptr = &local_amg;
+    }
+    SolveReport rep = solve_fgmres_amg(a, b, *amg_ptr, tol, max_iters, 25, rel_drop);
+    if ((!rep.converged || linear_mode == 1) && rel_drop <= 0.0) {
+        auto rep2 = solve_bicgstab(a, b, amg_ptr, tol, max_iters * 2, &rep.x, rel_drop);
         if (rep2.converged || rep2.eta_round < rep.eta_round) {
             rep = std::move(rep2);
         }
     }
-    if (!rep.converged) {
+    if (!rep.converged && rel_drop <= 0.0) {
         // FP64 Jacobi-preconditioned BiCGStab fallback prevents FP32 floor stagnation
-        auto rep3 = solve_bicgstab(a, b, nullptr, tol, std::max(600, max_iters * 4), &rep.x);
+        auto rep3 = solve_bicgstab(a, b, nullptr, tol, std::max(600, max_iters * 4), &rep.x, 0.0);
         if (rep3.converged || rep3.eta_round < rep.eta_round) {
             rep = std::move(rep3);
         }

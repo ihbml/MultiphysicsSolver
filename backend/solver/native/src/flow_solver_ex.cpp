@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -201,6 +202,19 @@ int32_t run_flow_ex_impl(
     std::vector<double> ux_old_n = ux, uy_old_n = uy, uz_old_n = uz, p_old_n = p, t_old_n = temp;
     std::vector<double> tb1_old_n = turb1, tb2_old_n = turb2;
 
+    const bool is_simple = (cfg.coupling_mode == SOLVER_MODE_SIMPLE);
+    const bool fast_simple = is_simple && (n_cells >= 512);
+    const double mom_rel_drop = fast_simple ? 0.05 : 0.0;
+    const int mom_max_it = fast_simple ? 35 : 400;
+    const double p_rel_drop = fast_simple ? 0.02 : 0.0;
+    const int p_max_it = fast_simple ? 50 : 250;
+    linear::CSR<double> mom_mat = sparsity.create_zero_matrix();
+    std::vector<double> mom_rhs(nc, 0.0);
+    linear::CSR<double> pmat = sparsity.create_zero_matrix();
+    std::vector<double> prhs(nc, 0.0);
+    std::vector<Vec3> u_bar_curr(nf);
+    std::unique_ptr<linear::AMG> cached_p_amg;
+
     for (int outer = 0; outer < max_iters; ++outer) {
         const std::vector<double> ux_prev = ux, uy_prev = uy, uz_prev = uz, p_prev = p, t_prev = temp;
         refresh_thermo_cells();
@@ -270,8 +284,10 @@ int32_t run_flow_ex_impl(
         const std::vector<double>* vel_old_ptrs[3]{&ux_old_n, &uy_old_n, &uz_old_n};
 
         for (int comp = 0; comp < 3; ++comp) {
-            linear::CSR<double> mat = sparsity.create_zero_matrix();
-            std::vector<double> rhs(nc, 0.0);
+            std::fill(mom_mat.val.begin(), mom_mat.val.end(), 0.0);
+            std::fill(mom_rhs.begin(), mom_rhs.end(), 0.0);
+            auto& mat = mom_mat;
+            auto& rhs = mom_rhs;
 
             std::atomic<bool> failed{false};
             #pragma omp parallel for schedule(static) if (n_cells > 1024)
@@ -348,6 +364,18 @@ int32_t run_flow_ex_impl(
                             diag_unrel += diff + std::max(mf, 0.0);
                             mat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(diff + std::max(-mf, 0.0));
 
+                            // Bounded 2nd-order linear deferred correction for convection
+                            {
+                                const auto& u_prev_c = *vel_prev_ptrs[comp];
+                                const double u_p = u_prev_c[static_cast<size_t>(pn)];
+                                const double u_n = u_prev_c[static_cast<size_t>(nb)];
+                                const double m_orig = face_mass[sf];
+                                const double u_upw = (m_orig >= 0.0) ? u_p : u_n;
+                                const double u_lin = (1.0 - beta) * u_p + beta * u_n;
+                                const double u_ho = std::clamp(u_lin, std::min(u_p, u_n), std::max(u_p, u_n));
+                                b_i -= sgn * m_orig * 0.75 * (u_ho - u_upw);
+                            }
+
                             // Non-orthogonal + Skewness correction (and implicit_wls balanced defect)
                             const auto& g_vec_f = (comp == 0) ? gux : (comp == 1 ? guy : guz);
                             const Vec3 gf = g_vec_f[pn] * (1.0 - beta) + g_vec_f[nb] * beta;
@@ -411,7 +439,10 @@ int32_t run_flow_ex_impl(
             }
             if (failed.load()) throw std::runtime_error("OpenMP failure in momentum assembly");
 
-            const auto srep = dispatch_linear_solve(mesh, sparsity, mat, rhs, vel_prev_ptrs[comp], false, cfg, exec_cfg, std::min(lin_tol, 1e-8), 400);
+            const auto srep = dispatch_linear_solve(
+                mesh, sparsity, mat, rhs, vel_prev_ptrs[comp], false, cfg, exec_cfg,
+                std::min(lin_tol, 1e-8), mom_max_it, nullptr, mom_rel_drop
+            );
             total_lin_iters += srep.iterations;
             vel_comps[comp] = srep.x;
         }
@@ -422,113 +453,137 @@ int32_t run_flow_ex_impl(
         // 3. PISO/SIMPLE All-Mach MPV Pressure-Correction Loop (Casulli-Zanolli psi term when psi > 0)
         for (int pass = 0; pass < n_piso; ++pass) {
             const auto gp_now = compute_p_grad(p);
-            std::vector<Vec3> u_bar_curr(nf);
 
+            std::atomic<bool> rc_failed{false};
+            #pragma omp parallel for schedule(static) if (n_faces > 2048)
             for (int64_t f = 0; f < n_faces; ++f) {
-                const size_t sf = static_cast<size_t>(f);
-                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
-                const Vec3 s_f = mesh.farea(f);
-                if (nb >= 0) {
-                    if (region[pn] != 0 || region[nb] != 0) { face_mass[sf] = 0.0; continue; }
-                    const double beta = mesh.faces.beta[sf];
-                    const Vec3 up{ux[pn], uy[pn], uz[pn]}, un{ux[nb], uy[nb], uz[nb]};
-                    const Vec3 u_bar = up * (1.0 - beta) + un * beta;
-                    const Vec3 gp_bar = gp_now[pn] * (1.0 - beta) + gp_now[nb] * beta;
-                    const Vec3 d_bar_v = d_u[pn] * (1.0 - beta) + d_u[nb] * beta;
-                    const Vec3 ap_bar_v = a_p_unrel[pn] * (1.0 - beta) + a_p_unrel[nb] * beta;
-                    const double rho_f = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
-                    const double v_f = (1.0 - beta) * mesh.volume[pn] + beta * mesh.volume[nb];
-                    const auto uf_t = ops::consistent_rhie_chow_face_velocity<double>(
-                        ops::Vec3T<double>(u_bar), ops::Vec3T<double>(u_face_prev[sf]),
-                        ops::Vec3T<double>(u_bar_prev[sf]), ops::Vec3T<double>(u_face_old_n[sf]),
-                        ops::Vec3T<double>(u_bar_old_n[sf]),
-                        directional_mobility(d_bar_v, s_f), mesh.faces.alpha[sf],
-                        ops::Vec3T<double>(s_f), ops::Vec3T<double>(mesh.fdelta(f)),
-                        p[nb] - p[pn], ops::Vec3T<double>(gp_bar), alpha_u, rho_f, v_f, dt_safe,
-                        directional_mobility(ap_bar_v, s_f), has_transient
-                    );
-                    u_bar_curr[sf] = u_bar;
-                    face_mass[sf] = rho_f * dot(Vec3{uf_t.x, uf_t.y, uf_t.z}, s_f);
-                } else if (region[pn] == 0) {
-                    const int32_t pi = mesh.faces.patch_idx[sf];
-                    const auto bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
-                    if (bt == BC_INLET_VELOCITY) {
-                        const auto& uv = pm.patches[static_cast<size_t>(pi)].u_val;
-                        const Vec3 uin{uv[0], uv[1], uv[2]};
-                        u_bar_curr[sf] = uin;
-                        face_mass[sf] = rho_cell[pn] * dot(uin, s_f);
-                    } else if (bt == BC_OUTLET_PRESSURE) {
-                        const double pb = pm.patches[static_cast<size_t>(pi)].p_val;
-                        const Vec3 up{ux[pn], uy[pn], uz[pn]};
-                        const double d_dir = directional_mobility(d_u[pn], s_f);
-                        const double dp_diss = d_dir * (mesh.faces.alpha[sf] * (pb - p[pn]) - dot(gp_now[pn], s_f));
-                        u_bar_curr[sf] = up;
-                        face_mass[sf] = rho_cell[pn] * (dot(up, s_f) - dp_diss);
-                    } else {
-                        face_mass[sf] = 0.0;
-                    }
-                }
-            }
-
-            linear::CSR<double> pmat = sparsity.create_zero_matrix();
-            std::vector<double> prhs(nc, 0.0);
-            for (int64_t i = 0; i < n_cells; ++i) {
-                const size_t si = static_cast<size_t>(i);
-                if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
-                    pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
-                    continue;
-                }
-                double pdiag = (psi_cell[si] > 0.0) ? (mesh.volume[si] * psi_cell[si] / std::min(pseudo_dt, 1.0)) : 0.0;
-                double div_m = 0.0;
-                int64_t r0 = 0, r1 = 0;
-                mesh.cell_faces.row_bounds(i, r0, r1);
-                for (int64_t k = r0; k < r1; ++k) {
-                    const size_t sk = static_cast<size_t>(k);
-                    const int64_t f = mesh.cell_faces.faces[sk];
+                if (rc_failed.load(std::memory_order_relaxed)) continue;
+                try {
                     const size_t sf = static_cast<size_t>(f);
-                    const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
                     const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
-                    const int64_t other = (pn == i) ? nb : pn;
                     const Vec3 s_f = mesh.farea(f);
-                    div_m += sgn * face_mass[sf];
-                    if (other >= 0 && region[other] == 0) {
+                    if (nb >= 0) {
+                        if (region[pn] != 0 || region[nb] != 0) { face_mass[sf] = 0.0; continue; }
                         const double beta = mesh.faces.beta[sf];
+                        const Vec3 up{ux[pn], uy[pn], uz[pn]}, un{ux[nb], uy[nb], uz[nb]};
+                        const Vec3 u_bar = up * (1.0 - beta) + un * beta;
+                        const Vec3 gp_bar = gp_now[pn] * (1.0 - beta) + gp_now[nb] * beta;
                         const Vec3 d_bar_v = d_u[pn] * (1.0 - beta) + d_u[nb] * beta;
+                        const Vec3 ap_bar_v = a_p_unrel[pn] * (1.0 - beta) + a_p_unrel[nb] * beta;
                         const double rho_f = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
-                        const double coeff = rho_f * directional_mobility(d_bar_v, s_f) * mesh.faces.alpha[sf];
-                        pdiag += coeff;
-                        if (!(pa.any_anchor && pa.is_anchor[static_cast<size_t>(other)] != 0)) {
-                            pmat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -coeff;
-                        }
-                    } else if (other < 0) {
+                        const double v_f = (1.0 - beta) * mesh.volume[pn] + beta * mesh.volume[nb];
+                        const auto uf_t = ops::consistent_rhie_chow_face_velocity<double>(
+                            ops::Vec3T<double>(u_bar), ops::Vec3T<double>(u_face_prev[sf]),
+                            ops::Vec3T<double>(u_bar_prev[sf]), ops::Vec3T<double>(u_face_old_n[sf]),
+                            ops::Vec3T<double>(u_bar_old_n[sf]),
+                            directional_mobility(d_bar_v, s_f), mesh.faces.alpha[sf],
+                            ops::Vec3T<double>(s_f), ops::Vec3T<double>(mesh.fdelta(f)),
+                            p[nb] - p[pn], ops::Vec3T<double>(gp_bar), alpha_u, rho_f, v_f, dt_safe,
+                            directional_mobility(ap_bar_v, s_f), has_transient
+                        );
+                        u_bar_curr[sf] = u_bar;
+                        face_mass[sf] = rho_f * dot(Vec3{uf_t.x, uf_t.y, uf_t.z}, s_f);
+                    } else if (region[pn] == 0) {
                         const int32_t pi = mesh.faces.patch_idx[sf];
-                        if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
-                            pdiag += rho_cell[si] * directional_mobility(d_u[si], s_f) * mesh.faces.alpha[sf];
+                        const auto bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
+                        if (bt == BC_INLET_VELOCITY) {
+                            const auto& uv = pm.patches[static_cast<size_t>(pi)].u_val;
+                            const Vec3 uin{uv[0], uv[1], uv[2]};
+                            u_bar_curr[sf] = uin;
+                            face_mass[sf] = rho_cell[pn] * dot(uin, s_f);
+                        } else if (bt == BC_OUTLET_PRESSURE) {
+                            const double pb = pm.patches[static_cast<size_t>(pi)].p_val;
+                            const Vec3 up{ux[pn], uy[pn], uz[pn]};
+                            const double d_dir = directional_mobility(d_u[pn], s_f);
+                            const double dp_diss = d_dir * (mesh.faces.alpha[sf] * (pb - p[pn]) - dot(gp_now[pn], s_f));
+                            u_bar_curr[sf] = up;
+                            face_mass[sf] = rho_cell[pn] * (dot(up, s_f) - dp_diss);
+                        } else {
+                            face_mass[sf] = 0.0;
                         }
                     }
+                } catch (...) {
+                    rc_failed.store(true, std::memory_order_relaxed);
                 }
-                pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = std::max(pdiag, 1e-30);
-                double time_drho = 0.0;
-                if (has_transient && psi_cell[si] > 0.0) {
-                    time_drho = mesh.volume[si] * psi_cell[si] * (p[si] - p_old_n[si]) / dt_safe;
-                }
-                prhs[si] = -(div_m + time_drho);
             }
+            if (rc_failed.load()) throw std::runtime_error("OpenMP failure in Rhie-Chow flux");
 
-            const auto prep = dispatch_linear_solve(mesh, sparsity, pmat, prhs, nullptr, true, cfg, exec_cfg, std::min(lin_tol, 1e-10), 250);
+            std::fill(pmat.val.begin(), pmat.val.end(), 0.0);
+            std::fill(prhs.begin(), prhs.end(), 0.0);
+            std::atomic<bool> pmat_failed{false};
+            #pragma omp parallel for schedule(static) if (n_cells > 1024)
+            for (int64_t i = 0; i < n_cells; ++i) {
+                if (pmat_failed.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
+                        pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = 1.0;
+                        continue;
+                    }
+                    double pdiag = (psi_cell[si] > 0.0) ? (mesh.volume[si] * psi_cell[si] / std::min(pseudo_dt, 1.0)) : 0.0;
+                    double div_m = 0.0;
+                    int64_t r0 = 0, r1 = 0;
+                    mesh.cell_faces.row_bounds(i, r0, r1);
+                    for (int64_t k = r0; k < r1; ++k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        const int64_t f = mesh.cell_faces.faces[sk];
+                        const size_t sf = static_cast<size_t>(f);
+                        const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                        const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                        const int64_t other = (pn == i) ? nb : pn;
+                        const Vec3 s_f = mesh.farea(f);
+                        div_m += sgn * face_mass[sf];
+                        if (other >= 0 && region[other] == 0) {
+                            const double beta = mesh.faces.beta[sf];
+                            const Vec3 d_bar_v = d_u[pn] * (1.0 - beta) + d_u[nb] * beta;
+                            const double rho_f = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
+                            const double coeff = rho_f * directional_mobility(d_bar_v, s_f) * mesh.faces.alpha[sf];
+                            pdiag += coeff;
+                            if (!(pa.any_anchor && pa.is_anchor[static_cast<size_t>(other)] != 0)) {
+                                pmat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -coeff;
+                            }
+                        } else if (other < 0) {
+                            const int32_t pi = mesh.faces.patch_idx[sf];
+                            if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
+                                pdiag += rho_cell[si] * directional_mobility(d_u[si], s_f) * mesh.faces.alpha[sf];
+                            }
+                        }
+                    }
+                    pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = std::max(pdiag, 1e-30);
+                    double time_drho = 0.0;
+                    if (has_transient && psi_cell[si] > 0.0) {
+                        time_drho = mesh.volume[si] * psi_cell[si] * (p[si] - p_old_n[si]) / dt_safe;
+                    }
+                    prhs[si] = -(div_m + time_drho);
+                } catch (...) {
+                    pmat_failed.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (pmat_failed.load()) throw std::runtime_error("OpenMP failure in pmat assembly");
+
+            if (!cached_p_amg || (pass == 0 && (outer % 5 == 0))) {
+                cached_p_amg = std::make_unique<linear::AMG>(pmat);
+            }
+            const auto prep = dispatch_linear_solve(
+                mesh, sparsity, pmat, prhs, nullptr, true, cfg, exec_cfg,
+                std::min(lin_tol, 1e-10), p_max_it, cached_p_amg.get(), p_rel_drop
+            );
             ++pressure_solves;
             total_lin_iters += prep.iterations;
             std::vector<double> pcorr = prep.x;
             if (pa.any_anchor) project_component_zero_mean(pcorr, mesh.volume, pa);
             const auto gpc = compute_p_grad(pcorr);
 
-            for (size_t i = 0; i < nc; ++i) {
+            #pragma omp parallel for schedule(static) if (n_cells > 2048)
+            for (int64_t ii = 0; ii < n_cells; ++ii) {
+                const size_t i = static_cast<size_t>(ii);
                 if (region[i] != 0) continue;
                 p[i] += alpha_p * pcorr[i];
                 ux[i] -= d_u[i].x * gpc[i].x;
                 uy[i] -= d_u[i].y * gpc[i].y;
                 uz[i] -= d_u[i].z * gpc[i].z;
             }
+            #pragma omp parallel for schedule(static) if (n_faces > 2048)
             for (int64_t f = 0; f < n_faces; ++f) {
                 const size_t sf = static_cast<size_t>(f);
                 const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];

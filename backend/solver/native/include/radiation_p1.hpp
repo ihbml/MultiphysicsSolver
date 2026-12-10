@@ -124,7 +124,7 @@ inline void solve_radiation_p1(
     }
 
     const double tol = (rcfg.rad_tol > 0.0) ? rcfg.rad_tol : 1e-11;
-    const auto rep = dispatch_linear_solve(mesh, sparsity, mat, rhs, &g_out, false, cfg, exec_cfg, tol, 600);
+    const auto rep = dispatch_linear_solve(mesh, sparsity, mat, rhs, &g_out, true, cfg, exec_cfg, tol, 120);
     lin_iters_acc += rep.iterations;
     for (size_t i = 0; i < ncu; ++i) {
         g_out[i] = (region[i] == 0) ? std::max(rep.x[i], 0.0) : 0.0;

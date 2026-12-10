@@ -85,7 +85,7 @@ inline Cons5 prim_to_cons(double rho, const Vec3& u, double p_abs, const thermo:
     return {rhos, rhos * u.x, rhos * u.y, rhos * u.z, E_tot};
 }
 
-// 1. Transcendental-free 3D ECKEP + HES flux (Bahuguna et al. 2025) + Isothermal Shear Guard (Snippet 31)
+// 1. 3D ECKEP + HES flux (Bahuguna et al. 2025) with exact entropy-variable projection
 inline Cons5 eckep_hes_flux(
     const Prim5& L,
     const Prim5& R,
@@ -93,8 +93,8 @@ inline Cons5 eckep_hes_flux(
     double gamma,
     bool add_rusanov_shock
 ) noexcept {
-    const double sL = std::log(std::max(L.p_abs, 1.0) / std::pow(L.rho, gamma));
-    const double sR = std::log(std::max(R.p_abs, 1.0) / std::pow(R.rho, gamma));
+    const double sL = std::log(std::max(L.p_abs, 1.0)) - gamma * std::log(std::max(L.rho, 1e-12));
+    const double sR = std::log(std::max(R.p_abs, 1.0)) - gamma * std::log(std::max(R.rho, 1e-12));
     const double V1_d = ((gamma - sR) / (gamma - 1.0) - 0.5 * R.rho * norm2(R.u) / R.p_abs) -
                         ((gamma - sL) / (gamma - 1.0) - 0.5 * L.rho * norm2(L.u) / L.p_abs);
     const Vec3 Vm_d = R.u * (R.rho / R.p_abs) - L.u * (L.rho / L.p_abs);
@@ -159,7 +159,8 @@ inline Cons5 allmach_hllc_flux(const Prim5& L, const Prim5& R, const Vec3& n_hat
     if (SL >= 0.0) return euler_flux(L, unL);
     if (SR <= 0.0) return euler_flux(R, unR);
 
-    const double num_s = R.p_abs - L.p_abs + L.rho * unL * (SL - unL) - R.rho * unR * (SR - unR);
+    const double p_diff_scaled = m_loc * (R.p_abs - L.p_abs);
+    const double num_s = p_diff_scaled + L.rho * unL * (SL - unL) - R.rho * unR * (SR - unR);
     const double den_s = L.rho * (SL - unL) - R.rho * (SR - unR);
     const double S_star = (std::abs(den_s) > 1e-30) ? (num_s / den_s) : 0.5 * (unL + unR);
 

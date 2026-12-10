@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -215,6 +216,7 @@ int32_t run_flow_impl(
     };
 
     std::vector<double> ux_old_t = ux, uy_old_t = uy, uz_old_t = uz, t_old_t = temp;
+    std::unique_ptr<linear::AMG> cached_p_amg;
 
     for (int outer = 0; outer < n_outer; ++outer) {
         const std::vector<double> ux_prev = ux;
@@ -361,7 +363,10 @@ int32_t run_flow_impl(
                 if (failed.load()) {
                     throw std::runtime_error("momentum assembly failed in OpenMP region");
                 }
-                const auto srep = linear::solve_bicgstab(mat, rhs, nullptr, std::min(lin_tol, 1e-8), 400, vel_prev_ptrs[comp]);
+                const auto srep = linear::solve_bicgstab(
+                    mat, rhs, nullptr, std::min(lin_tol, 1e-8),
+                    is_simple ? 35 : 400, vel_prev_ptrs[comp], is_simple ? 0.05 : 0.0
+                );
                 total_linear_iters += srep.iterations;
                 vel_comps[comp] = srep.x;
             }
@@ -519,7 +524,13 @@ int32_t run_flow_impl(
                             }
                         }
                     }
-                    const auto ps = linear::solve_pressure_system(pmat, prhs, cfg.linear_solver, std::min(lin_tol, 1e-10), 250);
+                    if (!cached_p_amg || (pass == 0 && nonorth == 0 && (outer % 5 == 0))) {
+                        cached_p_amg = std::make_unique<linear::AMG>(pmat);
+                    }
+                    const auto ps = linear::solve_pressure_system(
+                        pmat, prhs, cfg.linear_solver, std::min(lin_tol, 1e-10),
+                        is_simple ? 50 : 250, cached_p_amg.get(), is_simple ? 0.02 : 0.0
+                    );
                     total_linear_iters += ps.iterations;
                     pc = ps.x;
                 }

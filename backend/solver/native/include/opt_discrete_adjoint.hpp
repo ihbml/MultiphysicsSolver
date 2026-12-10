@@ -8,7 +8,7 @@
 
 namespace cfd_solver::opt {
 
-// Exact atomic-free reverse-mode adjoint of WLS cell gradients w.r.t. phi and b_phi.
+// Exact atomic-free reverse-mode adjoint of precomputed-weight WLS cell gradients.
 template <typename Scalar>
 inline void compute_wls_gradient_adjoint(
     const OptMeshView<Scalar>& mesh,
@@ -16,50 +16,19 @@ inline void compute_wls_gradient_adjoint(
     std::vector<Scalar>& bar_phi,
     std::vector<Scalar>& bar_b_phi) {
     const int nc = mesh.n_cells;
-    std::vector<Vec3T<Scalar>> z_vec(nc);
-
+    #pragma omp parallel for schedule(static) if (nc > 512)
     for (int c = 0; c < nc; ++c) {
-        Mat3T<Scalar> G = Mat3T<Scalar>::zero();
-        const Vec3T<Scalar> xc = mesh.cell_centroid[c];
-        for (int k = mesh.cell_wls_csr.offsets[c]; k < mesh.cell_wls_csr.offsets[c + 1]; ++k) {
-            const int id = mesh.cell_wls_csr.nbr_id[k];
-            const bool is_bf = (mesh.cell_wls_csr.is_bface[k] != 0);
-            const Vec3T<Scalar> xk = is_bf ? mesh.face_centroid[id] : mesh.cell_centroid[id];
-            const Vec3T<Scalar> dx = xk - xc;
-            const Scalar w = Scalar(1.0) / dot3(dx, dx);
-            G.m[0][0] += w * dx.x * dx.x;
-            G.m[0][1] += w * dx.x * dx.y;
-            G.m[0][2] += w * dx.x * dx.z;
-            G.m[1][0] += w * dx.y * dx.x;
-            G.m[1][1] += w * dx.y * dx.y;
-            G.m[1][2] += w * dx.y * dx.z;
-            G.m[2][0] += w * dx.z * dx.x;
-            G.m[2][1] += w * dx.z * dx.y;
-            G.m[2][2] += w * dx.z * dx.z;
-        }
-        G.m[0][0] += Scalar(kWlsReg);
-        G.m[1][1] += Scalar(kWlsReg);
-        G.m[2][2] += Scalar(kWlsReg);
-        z_vec[c] = G.solve(bar_grad[c]);
-    }
-
-    for (int c = 0; c < nc; ++c) {
-        const Vec3T<Scalar> xc = mesh.cell_centroid[c];
-        const Vec3T<Scalar> zc = z_vec[c];
+        const Vec3T<Scalar>& bg_c = bar_grad[c];
         Scalar bphi_c{0};
         for (int k = mesh.cell_wls_csr.offsets[c]; k < mesh.cell_wls_csr.offsets[c + 1]; ++k) {
             const int id = mesh.cell_wls_csr.nbr_id[k];
-            const bool is_bf = (mesh.cell_wls_csr.is_bface[k] != 0);
-            const Vec3T<Scalar> xk = is_bf ? mesh.face_centroid[id] : mesh.cell_centroid[id];
-            const Vec3T<Scalar> dx = xk - xc;
-            const Scalar w = Scalar(1.0) / dot3(dx, dx);
-            const Scalar s_c = dot3(dx, zc);
-            bphi_c -= w * s_c;
-            if (is_bf) {
-                bar_b_phi[id] += w * s_c;
+            const Scalar s_c = dot3(mesh.wls_weights[k], bg_c);
+            bphi_c -= s_c;
+            if (mesh.cell_wls_csr.is_bface[k] != 0) {
+                bar_b_phi[id] += s_c;
             } else {
-                const Scalar s_id = dot3(-dx, z_vec[id]);
-                bphi_c += w * s_id;
+                const int rk = mesh.cell_wls_csr.rev_idx[k];
+                bphi_c += dot3(mesh.wls_weights[rk], bar_grad[id]);
             }
         }
         bar_phi[c] += bphi_c;
@@ -177,6 +146,7 @@ inline void eval_coupled_residual_adjoint(
     std::vector<FaceBarOut> fbar(nf);
 
     // Internal faces (independent per face -> atomic-free).
+    #pragma omp parallel for schedule(static) if (nint > 1024)
     for (int f = 0; f < nint; ++f) {
         const int c0 = mesh.face_owner[f];
         const int c1 = mesh.face_nbr[f];
@@ -193,10 +163,10 @@ inline void eval_coupled_residual_adjoint(
         const Scalar E_over_d = mesh.face_e_over_d[f];
 
         const Scalar d0 = d_c[c0], d1 = d_c[c1];
-        const Scalar den_D = beta * d1 + omb * d0;
+        const Scalar den_D = omb * d1 + beta * d0;
         const Scalar D_f = (d0 * d1) / den_D;
         const Scalar k0 = k_c[c0], k1 = k_c[c1];
-        const Scalar den_k = beta * k1 + omb * k0;
+        const Scalar den_k = omb * k1 + beta * k0;
         const Scalar k_f = (k0 * k1) / den_k;
 
         const Vec3T<Scalar> u_bar(beta * u_c[c0] + omb * u_c[c1],
@@ -254,8 +224,8 @@ inline void eval_coupled_residual_adjoint(
             fb.gT1 += omb * bgT_bar;
 
             const Scalar inv_dk2 = Scalar(1.0) / (den_k * den_k);
-            fb.k0 += bk_f * (beta * k1 * k1) * inv_dk2;
-            fb.k1 += bk_f * (omb * k0 * k0) * inv_dk2;
+            fb.k0 += bk_f * (omb * k1 * k1) * inv_dk2;
+            fb.k1 += bk_f * (beta * k0 * k0) * inv_dk2;
         }
 
         const Scalar bun_rc = bmdot * rho;
@@ -277,12 +247,13 @@ inline void eval_coupled_residual_adjoint(
 
         if (include_rc_d_gamma) {
             const Scalar inv_dD2 = Scalar(1.0) / (den_D * den_D);
-            fb.d0 += bD_f * (beta * d1 * d1) * inv_dD2;
-            fb.d1 += bD_f * (omb * d0 * d0) * inv_dD2;
+            fb.d0 += bD_f * (omb * d1 * d1) * inv_dD2;
+            fb.d1 += bD_f * (beta * d0 * d0) * inv_dD2;
         }
     }
 
     // Boundary faces reverse pass.
+    #pragma omp parallel for schedule(static) if (nf - nint > 512)
     for (int f = nint; f < nf; ++f) {
         const int c0 = mesh.face_owner[f];
         const OptPatchSpec& patch = mesh.patches[mesh.face_patch[f]];
@@ -367,6 +338,7 @@ inline void eval_coupled_residual_adjoint(
     std::vector<Vec3T<Scalar>> bar_gu(nc), bar_gv(nc), bar_gw(nc), bar_gp(nc), bar_gT(nc);
 
     // Atomic-free CellFaceCSR gather.
+    #pragma omp parallel for schedule(static) if (nc > 512)
     for (int c = 0; c < nc; ++c) {
         Scalar bu_a{0}, bv_a{0}, bw_a{0}, bp_a{0}, bT_a{0}, bd_a{0}, bk_a{0};
         Vec3T<Scalar> bgu_a{}, bgv_a{}, bgw_a{}, bgp_a{}, bgT_a{};
@@ -428,6 +400,7 @@ inline void eval_coupled_residual_adjoint(
     }
 
     // Reverse Rhie-Chow cell mobility d_c = V_c / aP_c.
+    #pragma omp parallel for schedule(static) if (nc > 512)
     for (int c = 0; c < nc; ++c) {
         const Scalar inv_aP = Scalar(1.0) / aP_c[c];
         const Scalar bar_aP = -bar_d[c] * (d_c[c] * inv_aP);
@@ -578,25 +551,54 @@ inline bool solve_coupled_discrete_adjoint(
     const int restart = std::max(10, cfg.gmres_restart);
     const double adj_tol = (cfg.tol_adjoint > 0.0) ? cfg.tol_adjoint : 1e-12;
 
-    std::vector<Scalar> rhs(ndof);
+    std::vector<Scalar> rhs(ndof), rhs_scaled(ndof), unscaled_v(ndof);
     for (int i = 0; i < ndof; ++i) rhs[i] = -obj.dJ_dU[i];
 
     Block5SparseCSR<Scalar> j_prec;
-    assemble_block_jacobian_d1(mesh, U, gamma_bar, cfg, j_prec);
+    assemble_block_jacobian_d1_fast(mesh, U, gamma_bar, cfg, j_prec);
     j_prec.factorize_ilu0();
+
+    const std::array<double, 5> inv_row_s = compute_component_row_scales(j_prec);
+    std::array<double, 5> row_s = {1.0, 1.0, 1.0, 1.0, 1.0};
+    for (int m = 0; m < 5; ++m) row_s[m] = 1.0 / inv_row_s[m];
+    #pragma omp parallel for schedule(static) if (nc > 512)
+    for (int c = 0; c < nc; ++c) {
+        for (int m = 0; m < 5; ++m) rhs_scaled[5 * c + m] = rhs[5 * c + m] * Scalar(inv_row_s[m]);
+    }
+
+    std::unique_ptr<OptCprPreconditioner> cpr;
+    if constexpr (!kIsComplexV<Scalar>) {
+        if (nc >= 64) {
+            cpr = std::make_unique<OptCprPreconditioner>(j_prec, true);
+        }
+    }
 
     std::vector<Scalar> psi(ndof, Scalar(0));
     ResidualAdjointOut<Scalar> adj_tmp;
     auto matvec_T = [&](const std::vector<Scalar>& v, std::vector<Scalar>& y) {
         eval_coupled_residual_adjoint(mesh, U, gamma_bar, cfg, v, adj_tmp);
-        y = adj_tmp.bar_U;
+        y.resize(ndof);
+        #pragma omp parallel for schedule(static) if (nc > 512)
+        for (int c = 0; c < nc; ++c) {
+            for (int m = 0; m < 5; ++m) y[5 * c + m] = adj_tmp.bar_U[5 * c + m] * Scalar(inv_row_s[m]);
+        }
     };
     auto prec_T = [&](const std::vector<Scalar>& b, std::vector<Scalar>& x) {
-        j_prec.apply_ilu0_T(b, x);
+        #pragma omp parallel for schedule(static) if (nc > 512)
+        for (int c = 0; c < nc; ++c) {
+            for (int m = 0; m < 5; ++m) unscaled_v[5 * c + m] = b[5 * c + m] * Scalar(row_s[m]);
+        }
+        if constexpr (!kIsComplexV<Scalar>) {
+            if (cpr) {
+                cpr->apply_T(unscaled_v, x);
+                return;
+            }
+        }
+        j_prec.apply_ilu0_T(unscaled_v, x);
     };
 
     int g_it = 0;
-    const bool ok = gmres_solve(ndof, matvec_T, prec_T, rhs, psi, adj_tol, max_gmres, restart, &g_it);
+    const bool ok = gmres_solve(ndof, matvec_T, prec_T, rhs_scaled, psi, adj_tol, max_gmres, restart, &g_it);
     stats.gmres_iters = g_it;
 
     ResidualAdjointOut<Scalar> final_adj;

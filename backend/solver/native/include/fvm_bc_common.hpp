@@ -12,7 +12,8 @@
 namespace cfd_solver {
 
 inline double harmonic_kappa(double kp, double kn, double beta) noexcept {
-    const double den = beta * kp + (1.0 - beta) * kn;
+    // beta = L_P / d, (1 - beta) = L_N / d => 1/k_f = beta/kp + (1-beta)/kn
+    const double den = (1.0 - beta) * kp + beta * kn;
     return (den > 1e-30) ? (kp * kn / den) : 0.0;
 }
 

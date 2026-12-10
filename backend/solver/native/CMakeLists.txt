@@ -13,6 +13,7 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CXX>:/O2>
         $<$<COMPILE_LANGUAGE:CXX>:/Oi>
         $<$<COMPILE_LANGUAGE:CXX>:/Ot>
+        $<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>
         $<$<COMPILE_LANGUAGE:CXX>:/fp:precise>
         $<$<COMPILE_LANGUAGE:CXX>:/openmp>
         $<$<COMPILE_LANGUAGE:CXX>:/W4>

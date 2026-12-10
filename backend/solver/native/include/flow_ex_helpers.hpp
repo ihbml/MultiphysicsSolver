@@ -87,7 +87,9 @@ inline linear::SolveReport dispatch_linear_solve(
     const SolverConfigC& cfg,
     const SolverExecConfigC* exec_cfg,
     double tol_rel,
-    int max_iters
+    int max_iters,
+    const linear::AMG* cached_amg = nullptr,
+    double rel_drop = 0.0
 ) {
     const int backend = exec_cfg ? exec_cfg->backend_mode : BACKEND_CPU_OPENMP;
     const int precond = exec_cfg ? exec_cfg->gpu_precond_mode : GPU_PRECOND_Q6_NEWTON;
@@ -141,9 +143,9 @@ inline linear::SolveReport dispatch_linear_solve(
 #endif
 
     if (is_pressure) {
-        return linear::solve_pressure_system(mat, rhs, cfg.linear_solver, tol_rel, max_iters);
+        return linear::solve_pressure_system(mat, rhs, cfg.linear_solver, tol_rel, max_iters, cached_amg, rel_drop);
     }
-    return linear::solve_bicgstab(mat, rhs, nullptr, tol_rel, max_iters, x_init);
+    return linear::solve_bicgstab(mat, rhs, cached_amg, tol_rel, max_iters, x_init, rel_drop);
 }
 
 inline void solve_transport_scalar(
@@ -243,7 +245,11 @@ inline void solve_transport_scalar(
     }
     if (failed.load()) throw std::runtime_error("OpenMP failure in solve_transport_scalar");
 
-    const auto rep = dispatch_linear_solve(mesh, sparsity, mat, rhs, &phi_io, false, cfg, exec_cfg, 1e-8, 250);
+    const bool fast_simple = (cfg.coupling_mode == SOLVER_MODE_SIMPLE) && (n_cells >= 512);
+    const auto rep = dispatch_linear_solve(
+        mesh, sparsity, mat, rhs, &phi_io, false, cfg, exec_cfg,
+        1e-8, fast_simple ? 40 : 250, nullptr, fast_simple ? 0.05 : 0.0
+    );
     lin_iters_acc += rep.iterations;
     for (size_t i = 0; i < nc; ++i) {
         phi_io[i] = (region[i] == 0) ? std::max(rep.x[i], floor_val) : floor_val;
@@ -411,7 +417,11 @@ inline void solve_energy_equation(
         emat.val[static_cast<size_t>(sparsity.diag_pos[si])] = diag_rel;
         erhs[si] = b_e;
     }
-    const auto erep = dispatch_linear_solve(mesh, sparsity, emat, erhs, &temp, false, cfg, exec_cfg, 1e-10, 400);
+    const bool fast_simple = (cfg.coupling_mode == SOLVER_MODE_SIMPLE) && (n_cells >= 512);
+    const auto erep = dispatch_linear_solve(
+        mesh, sparsity, emat, erhs, &temp, false, cfg, exec_cfg,
+        1e-10, fast_simple ? 50 : 400, nullptr, fast_simple ? 0.05 : 0.0
+    );
     total_lin_iters += erep.iterations;
     temp = erep.x;
 }
