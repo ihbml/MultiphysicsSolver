@@ -7,6 +7,9 @@ Provides:
     `FarinContinuityProjector`, `WendlandRbfMorpher`, `NurbsRbfShapeMapping`,
     `FfdLatticeShapeMapping`, `DifferentiableCadShapeMapping`,
     `ShapeMultiphysicsEvaluator`, `SlsqpDriver`).
+  - Stage 4: Robust Optimization & Body-Fitted Bridge (`RobustThreeFieldEvaluator`,
+    `UncertainParameter`, `FosmRobustEvaluator`, `DensityFieldLevelSet`,
+    `BodyFittedBridgeResult`, `TopOptBodyFittedBridge`).
 """
 
 from backend.optimization.contracts import (
@@ -37,6 +40,8 @@ from backend.optimization.native_opt import (
     native_shape_verify_complex_step,
     native_verify_complex_step,
 )
+from backend.optimization.fosm import FosmRobustEvaluator, UncertainParameter
+from backend.optimization.robust_projection import RobustThreeFieldEvaluator
 from backend.optimization.shape_evaluator import ShapeMultiphysicsEvaluator
 from backend.optimization.shape_mapping import (
     DifferentiableCadShapeMapping,
@@ -47,15 +52,23 @@ from backend.optimization.shape_mapping import (
     ShapeDesignMapping,
     WendlandRbfMorpher,
 )
+from backend.optimization.topopt_to_cad_bridge import (
+    BodyFittedBridgeResult,
+    DensityFieldLevelSet,
+    TopOptBodyFittedBridge,
+)
 
 __all__ = [
+    "BodyFittedBridgeResult",
     "BrinkmanOptConfig",
     "ContinuationSchedule",
     "ContinuationStage",
+    "DensityFieldLevelSet",
     "DesignMapping",
     "DifferentiableCadShapeMapping",
     "FarinContinuityProjector",
     "FfdLatticeShapeMapping",
+    "FosmRobustEvaluator",
     "GcmmaDriver",
     "LbfgsBDriver",
     "MultiphysicsEvaluator",
@@ -66,6 +79,7 @@ __all__ = [
     "OptimizationResult",
     "OptimizerDriver",
     "PecletLeakageReport",
+    "RobustThreeFieldEvaluator",
     "ShapeDesignMapping",
     "ShapeMultiphysicsEvaluator",
     "SimpHelmholtzMapping",
@@ -74,6 +88,8 @@ __all__ = [
     "SolverOptHelmholtzConfigC",
     "SolverOptReportC",
     "ThermoFluidBrinkmanEvaluator",
+    "TopOptBodyFittedBridge",
+    "UncertainParameter",
     "WendlandRbfMorpher",
     "compute_grayness_m_nd",
     "native_brinkman_eval",
