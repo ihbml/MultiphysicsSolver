@@ -179,3 +179,51 @@ CFD_SOLVER_API int32_t cfd_solver_opt_verify_complex_step(
     double* max_rel_err_out,          /* scalar max relative error */
     double* max_abs_err_out           /* scalar max absolute error */
 );
+
+/* Phase 4 Stage 2: Polyhedral Shape Evaluation + Exact Discrete Geometry Adjoint (dJ/dX_verts).
+ * Computes watertight polyhedral FVM metrics from `verts_xyz`, solves coupled (u,p,T),
+ * solves discrete IFT adjoint, and contracts exact vertex sensitivities `dJ/dX + psi^T dR/dX`.
+ * Inverted cell/face geometry sets `report_out->primal_converged = 0` and `*min_cell_vol_out <= 0`.
+ */
+CFD_SOLVER_API int32_t cfd_solver_opt_shape_eval(
+    int64_t n_verts,
+    const double* verts_xyz,          /* [3 * n_verts] vertex coordinates [m] */
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* face_offsets,      /* [n_faces + 1] CSR offsets into face_nodes */
+    const int64_t* face_nodes,        /* [face_offsets[n_faces]] ordered face vertex indices */
+    const int64_t* owner,             /* [n_faces] owner cell indices */
+    const int64_t* neighbour,         /* [n_faces] neighbour cell indices (-1 for boundary) */
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* gamma_bar,          /* optional [n_cells]; NULL defaults to all 1.0 (fluid) */
+    const SolverOptBrinkmanConfigC* cfg,
+    double* u_io,                     /* [3 * n_cells] warm-start / output velocity [m/s] */
+    double* p_io,                     /* [n_cells] warm-start / output pressure [Pa] */
+    double* t_io,                     /* [n_cells] warm-start / output temperature [K] */
+    double* dJ_dverts_out,            /* optional [3 * n_verts] exact shape gradient dJ/dX */
+    double* min_cell_vol_out,         /* optional scalar minimum cell volume [m^3] */
+    SolverOptReportC* report_out
+);
+
+/* Phase 4 Stage 2: End-to-end complex-step (h_cs = 1e-30) verification of vertex shape adjoint. */
+CFD_SOLVER_API int32_t cfd_solver_opt_shape_verify_complex_step(
+    int64_t n_verts,
+    const double* verts_xyz,
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* face_offsets,
+    const int64_t* face_nodes,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* gamma_bar,          /* optional [n_cells]; NULL defaults to all 1.0 */
+    const SolverOptBrinkmanConfigC* cfg,
+    int32_t n_probes,
+    const int32_t* probe_dofs,        /* [n_probes] flat vertex DOF indices in [0, 3*n_verts) */
+    double* grad_adj_out,             /* optional [n_probes] analytic adjoint gradient */
+    double* grad_cs_out,              /* optional [n_probes] complex-step gradient */
+    double* max_rel_err_out,          /* scalar max relative error */
+    double* max_abs_err_out           /* scalar max absolute error */
+);

@@ -462,3 +462,164 @@ class LbfgsBDriver:
             history=history,
             peclet_report=peclet,
         )
+
+
+class SlsqpDriver:
+    """Constrained SLSQP optimizer (SciPy) over the unified `OptEvalResult` contract.
+
+    Designed for Phase 4 · Stage 2 CAD/NURBS/FFD shape optimization (`n ~ 2..2000`)
+    with analytical geometric safety inequalities `g_k(x) <= 0` and clean rollback
+    on non-convergent or cell-inverting line-search trials.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_iters: int = 40,
+        ftol: float = 1e-6,
+        penalty_on_fail: float = 1e6,
+    ) -> None:
+        self.max_iters = int(max_iters)
+        self.ftol = float(ftol)
+        self.penalty_on_fail = float(penalty_on_fail)
+
+    def optimize(
+        self,
+        evaluator: MultiphysicsEvaluator,
+        x0: np.ndarray,
+        xmin: np.ndarray,
+        xmax: np.ndarray,
+        *,
+        schedule: Optional[ContinuationSchedule] = None,
+    ) -> OptimizationResult:
+        """Runs constrained SLSQP with single-eval caching and warm-start protection."""
+        del schedule
+        from scipy.optimize import minimize
+
+        x_init = np.clip(
+            np.asarray(x0, dtype=np.float64).copy(),
+            np.asarray(xmin, dtype=np.float64),
+            np.asarray(xmax, dtype=np.float64),
+        )
+        bounds = list(zip(np.asarray(xmin, dtype=np.float64), np.asarray(xmax, dtype=np.float64)))
+        n = int(x_init.size)
+        m = int(evaluator.n_constraints)
+
+        cache: dict[bytes, OptEvalResult] = {}
+        best_x = x_init.copy()
+        best_res: Optional[OptEvalResult] = None
+        history: List[OptimizationHistoryEntry] = []
+
+        def _eval_cached(xv: np.ndarray) -> OptEvalResult:
+            nonlocal best_x, best_res
+            x_arr = np.asarray(xv, dtype=np.float64).copy()
+            key = x_arr.tobytes()
+            if key in cache:
+                return cache[key]
+            res = evaluator.evaluate(x_arr, need_grad=True)
+            if not res.solver_converged or res.df_dx is None:
+                evaluator.discard_trial()
+            else:
+                g_max = float(np.max(res.g)) if res.g.size > 0 else -1.0
+                if best_res is None:
+                    evaluator.accept_trial()
+                    best_x = x_arr.copy()
+                    best_res = res
+                else:
+                    best_g = float(np.max(best_res.g)) if best_res.g.size > 0 else -1.0
+                    is_better = (g_max <= 1e-5 and (best_g > 1e-5 or res.f < best_res.f)) or (
+                        best_g > 1e-5 and g_max < best_g
+                    )
+                    if is_better:
+                        evaluator.accept_trial()
+                        best_x = x_arr.copy()
+                        best_res = res
+                    else:
+                        evaluator.discard_trial()
+            # Keep cache bounded to recent points.
+            if len(cache) > 16:
+                cache.clear()
+            cache[key] = res
+            return res
+
+        def _fun_and_jac(xv: np.ndarray) -> tuple[float, np.ndarray]:
+            res = _eval_cached(xv)
+            if not res.solver_converged or res.df_dx is None:
+                return self.penalty_on_fail, np.zeros(n, dtype=np.float64)
+            return float(res.f), res.df_dx.copy()
+
+        constraints = []
+        if m > 0:
+            # SciPy SLSQP expects inequality constraints in `c(x) >= 0` form;
+            # our `OptEvalResult` contract uses `g(x) <= 0`, so pass `-g(x) >= 0`.
+            def _ineq_fun(xv: np.ndarray) -> np.ndarray:
+                return -_eval_cached(xv).g
+
+            def _ineq_jac(xv: np.ndarray) -> np.ndarray:
+                res = _eval_cached(xv)
+                if res.dg_dx is None:
+                    return np.zeros((m, n), dtype=np.float64)
+                return -res.dg_dx
+
+            constraints.append({"type": "ineq", "fun": _ineq_fun, "jac": _ineq_jac})
+
+        def _callback(xk: np.ndarray) -> None:
+            res = _eval_cached(xk)
+            if res.solver_converged:
+                history.append(
+                    OptimizationHistoryEntry(
+                        outer_iter=len(history) + 1,
+                        stage_index=0,
+                        f_norm=float(res.f),
+                        f_raw=float(res.metrics.get("f_raw", res.f)),
+                        g_max=float(np.max(res.g)) if res.g.size > 0 else 0.0,
+                        m_nd_pct=0.0,
+                        inner_iters=1,
+                        max_solid_vel_ratio=0.0,
+                        beta=1.0,
+                        alpha_max=0.0,
+                    )
+                )
+
+        # Prime initial evaluation cleanly.
+        init_res = _eval_cached(x_init)
+        if init_res.solver_converged:
+            history.append(
+                OptimizationHistoryEntry(
+                    outer_iter=0,
+                    stage_index=0,
+                    f_norm=float(init_res.f),
+                    f_raw=float(init_res.metrics.get("f_raw", init_res.f)),
+                    g_max=float(np.max(init_res.g)) if init_res.g.size > 0 else 0.0,
+                    m_nd_pct=0.0,
+                    inner_iters=1,
+                    max_solid_vel_ratio=0.0,
+                    beta=1.0,
+                    alpha_max=0.0,
+                )
+            )
+
+        opt = minimize(
+            _fun_and_jac,
+            x_init,
+            method="SLSQP",
+            jac=True,
+            bounds=bounds,
+            constraints=constraints,
+            callback=_callback,
+            options={"maxiter": self.max_iters, "ftol": self.ftol, "disp": False},
+        )
+        final_res = best_res if best_res is not None else init_res
+        gamma_opt = getattr(evaluator, "gamma_bar", best_x.copy())
+        return OptimizationResult(
+            x_opt=best_x,
+            gamma_bar_opt=gamma_opt,
+            f_opt=float(final_res.f),
+            g_opt=final_res.g,
+            converged=bool(final_res.solver_converged and (opt.success or len(history) > 1)),
+            outer_iters=max(int(getattr(opt, "nit", 0)), len(history)),
+            total_forward_evals=int(getattr(evaluator, "forward_evals", 0)),
+            total_adjoint_evals=int(getattr(evaluator, "adjoint_evals", 0)),
+            history=history,
+            peclet_report=None,
+        )

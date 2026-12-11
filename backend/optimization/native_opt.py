@@ -198,6 +198,22 @@ def _bind_phase4(dll: ctypes.CDLL) -> None:
         ctypes.c_int32, _I32_P, _DBL_P, _DBL_P, _DBL_P, _DBL_P,
     ]
     dll.cfd_solver_opt_verify_complex_step.restype = ctypes.c_int32
+
+    dll.cfd_solver_opt_shape_eval.argtypes = [
+        ctypes.c_int64, _DBL_P,
+        ctypes.c_int64, ctypes.c_int64, _I64_P, _I64_P, _I64_P, _I64_P,
+        ctypes.c_int32, pbc_p, _DBL_P, bcfg_p,
+        _DBL_P, _DBL_P, _DBL_P, _DBL_P, _DBL_P, rep_p,
+    ]
+    dll.cfd_solver_opt_shape_eval.restype = ctypes.c_int32
+
+    dll.cfd_solver_opt_shape_verify_complex_step.argtypes = [
+        ctypes.c_int64, _DBL_P,
+        ctypes.c_int64, ctypes.c_int64, _I64_P, _I64_P, _I64_P, _I64_P,
+        ctypes.c_int32, pbc_p, _DBL_P, bcfg_p,
+        ctypes.c_int32, _I32_P, _DBL_P, _DBL_P, _DBL_P, _DBL_P,
+    ]
+    dll.cfd_solver_opt_shape_verify_complex_step.restype = ctypes.c_int32
     dll._phase4_opt_bound = True
 
 
@@ -452,6 +468,165 @@ def native_verify_complex_step(
         ctypes.byref(max_rel), ctypes.byref(max_abs),
     )
     _check_rc(dll, rc, "cfd_solver_opt_verify_complex_step")
+    return {
+        "grad_adj": g_adj,
+        "grad_cs": g_cs,
+        "max_rel_err": float(max_rel.value),
+        "max_abs_err": float(max_abs.value),
+    }
+
+
+def _pack_face_csr(mesh: UnstructuredMesh) -> Tuple[np.ndarray, np.ndarray]:
+    """Flattens `mesh.faces` into contiguous int64 CSR `(face_offsets, face_nodes)`."""
+    nf = len(mesh.faces)
+    offsets = np.zeros(nf + 1, dtype=np.int64)
+    chunks: List[np.ndarray] = []
+    pos = 0
+    for f_idx, f_nodes in enumerate(mesh.faces):
+        arr = np.asarray(f_nodes, dtype=np.int64).reshape(-1)
+        pos += int(arr.size)
+        offsets[f_idx + 1] = pos
+        chunks.append(arr)
+    nodes = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int64)
+    return np.ascontiguousarray(offsets, dtype=np.int64), np.ascontiguousarray(nodes, dtype=np.int64)
+
+
+def native_shape_eval(
+    mesh: UnstructuredMesh,
+    verts_xyz: np.ndarray,
+    patches: List[PatchBC],
+    cfg: BrinkmanOptConfig,
+    *,
+    gamma_bar: Optional[np.ndarray] = None,
+    u_init: Optional[np.ndarray] = None,
+    p_init: Optional[np.ndarray] = None,
+    t_init: Optional[np.ndarray] = None,
+    solve_adjoint: bool = True,
+    face_csr: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+) -> Dict[str, Any]:
+    """Invokes `cfd_solver_opt_shape_eval` for coupled flow/CHT + exact `dJ/dverts`."""
+    dll = get_solver_dll(strict_native=True)
+    _bind_phase4(dll)
+    nc = int(mesh.num_cells)
+    nf = int(mesh.num_faces)
+    owner = np.ascontiguousarray(mesh.owner, dtype=np.int64)
+    nbr = np.ascontiguousarray(mesh.neighbour, dtype=np.int64)
+    f_off, f_nod = face_csr if face_csr is not None else _pack_face_csr(mesh)
+    verts = np.ascontiguousarray(verts_xyz, dtype=np.float64).reshape(-1, 3)
+    n_verts = int(verts.shape[0])
+    n_p, p_arr = _patches_c_array(patches)
+
+    gb_arr = (
+        np.ascontiguousarray(gamma_bar, dtype=np.float64)
+        if gamma_bar is not None
+        else None
+    )
+    u_io = (
+        np.ascontiguousarray(u_init, dtype=np.float64).copy()
+        if u_init is not None
+        else np.zeros((nc, 3), dtype=np.float64)
+    )
+    p_io = (
+        np.ascontiguousarray(p_init, dtype=np.float64).copy()
+        if p_init is not None
+        else np.zeros(nc, dtype=np.float64)
+    )
+    t_io = (
+        np.ascontiguousarray(t_init, dtype=np.float64).copy()
+        if t_init is not None
+        else np.full(nc, cfg.t_ref, dtype=np.float64)
+    )
+    dJ_dverts = np.zeros((n_verts, 3), dtype=np.float64) if solve_adjoint else None
+    min_vol = ctypes.c_double(0.0)
+    c_cfg = cfg.to_c(solve_adjoint=solve_adjoint)
+    rep = SolverOptReportC()
+
+    null_d = ctypes.cast(0, _DBL_P)
+    rc = dll.cfd_solver_opt_shape_eval(
+        n_verts,
+        verts.ctypes.data_as(_DBL_P),
+        nc,
+        nf,
+        f_off.ctypes.data_as(_I64_P),
+        f_nod.ctypes.data_as(_I64_P),
+        owner.ctypes.data_as(_I64_P),
+        nbr.ctypes.data_as(_I64_P),
+        n_p,
+        p_arr,
+        gb_arr.ctypes.data_as(_DBL_P) if gb_arr is not None else null_d,
+        ctypes.byref(c_cfg),
+        u_io.ctypes.data_as(_DBL_P),
+        p_io.ctypes.data_as(_DBL_P),
+        t_io.ctypes.data_as(_DBL_P),
+        dJ_dverts.ctypes.data_as(_DBL_P) if dJ_dverts is not None else null_d,
+        ctypes.byref(min_vol),
+        ctypes.byref(rep),
+    )
+    _check_rc(dll, rc, "cfd_solver_opt_shape_eval")
+    return {
+        "u": u_io,
+        "p": p_io,
+        "t": t_io,
+        "dJ_dverts": dJ_dverts,
+        "min_cell_vol": float(min_vol.value),
+        "report": rep,
+    }
+
+
+def native_shape_verify_complex_step(
+    mesh: UnstructuredMesh,
+    verts_xyz: np.ndarray,
+    patches: List[PatchBC],
+    cfg: BrinkmanOptConfig,
+    probe_dofs: np.ndarray,
+    *,
+    gamma_bar: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Invokes `cfd_solver_opt_shape_verify_complex_step` (h_cs = 1e-30)."""
+    dll = get_solver_dll(strict_native=True)
+    _bind_phase4(dll)
+    nc = int(mesh.num_cells)
+    nf = int(mesh.num_faces)
+    owner = np.ascontiguousarray(mesh.owner, dtype=np.int64)
+    nbr = np.ascontiguousarray(mesh.neighbour, dtype=np.int64)
+    f_off, f_nod = _pack_face_csr(mesh)
+    verts = np.ascontiguousarray(verts_xyz, dtype=np.float64).reshape(-1, 3)
+    n_verts = int(verts.shape[0])
+    n_p, p_arr = _patches_c_array(patches)
+    gb_arr = (
+        np.ascontiguousarray(gamma_bar, dtype=np.float64)
+        if gamma_bar is not None
+        else None
+    )
+    probes = np.ascontiguousarray(probe_dofs, dtype=np.int32)
+    n_probes = int(probes.size)
+    g_adj = np.zeros(n_probes, dtype=np.float64)
+    g_cs = np.zeros(n_probes, dtype=np.float64)
+    max_rel = ctypes.c_double(0.0)
+    max_abs = ctypes.c_double(0.0)
+    c_cfg = cfg.to_c(solve_adjoint=True)
+
+    rc = dll.cfd_solver_opt_shape_verify_complex_step(
+        n_verts,
+        verts.ctypes.data_as(_DBL_P),
+        nc,
+        nf,
+        f_off.ctypes.data_as(_I64_P),
+        f_nod.ctypes.data_as(_I64_P),
+        owner.ctypes.data_as(_I64_P),
+        nbr.ctypes.data_as(_I64_P),
+        n_p,
+        p_arr,
+        gb_arr.ctypes.data_as(_DBL_P) if gb_arr is not None else ctypes.cast(0, _DBL_P),
+        ctypes.byref(c_cfg),
+        n_probes,
+        probes.ctypes.data_as(_I32_P),
+        g_adj.ctypes.data_as(_DBL_P),
+        g_cs.ctypes.data_as(_DBL_P),
+        ctypes.byref(max_rel),
+        ctypes.byref(max_abs),
+    )
+    _check_rc(dll, rc, "cfd_solver_opt_shape_verify_complex_step")
     return {
         "grad_adj": g_adj,
         "grad_cs": g_cs,

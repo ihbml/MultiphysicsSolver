@@ -544,7 +544,8 @@ inline bool solve_coupled_discrete_adjoint(
     const SolverOptBrinkmanConfigC& cfg,
     const ObjectiveEval<Scalar>& obj,
     std::vector<Scalar>& dJ_dgamma_bar_out,
-    AdjointSolveStats& stats) {
+    AdjointSolveStats& stats,
+    std::vector<Scalar>* psi_out = nullptr) {
     const int nc = mesh.n_cells;
     const int ndof = 5 * nc;
     const int max_gmres = std::max(50, cfg.max_gmres_iters);
@@ -609,6 +610,7 @@ inline bool solve_coupled_discrete_adjoint(
     stats.rel_res = real_l2_norm(r) / rhs_norm;
     stats.converged = ok || (stats.rel_res <= std::max(adj_tol * 10.0, 1e-10));
     dJ_dgamma_bar_out = std::move(final_adj.bar_gamma);
+    if (psi_out) *psi_out = std::move(psi);
     return stats.converged;
 }
 
