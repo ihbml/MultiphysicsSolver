@@ -10,9 +10,9 @@
 
 | Komponente | Status | Live-Befund |
 | :--- | :---: | :--- |
-| **Google Cloud CLI (`gcloud.cmd`)** | **VERIFIED** | `Google Cloud SDK 595.0.0`, angemeldet als `ben.m.ludwig@gmail.com`, Projekt `imperial-octane-480623-n3` (`ACTIVE`). Aktivierte APIs inkl. `colaboratory.googleapis.com`, `compute.googleapis.com`, `bigquery.googleapis.com`, `cloudtrace.googleapis.com`. Hinweis: unter PowerShell 5.1 `gcloud.cmd` statt `gcloud.ps1` aufrufen. |
-| **Google Cloud ADC (`/dak-setup`)** | **PENDING** | `gcloud.cmd auth application-default print-access-token` meldet `ADC=MISSING` (User-Login aktiv, aber einmaliger `gcloud.cmd auth application-default login` im Browser noch ausstehend). |
-| **Colab MCP (`colab-mcp`)** | **PENDING** | Eintrag in `C:\Users\Ben Ludwig\.gemini\config\mcp_config.json` vorhanden, aber (1) `uvx.exe` ist lokal noch nicht installiert (`winget install --id=astral-sh.uv -e`) und (2) Antigravity muss nach `mcp_config.json`-Änderung neu gestartet werden, damit `colab-mcp` geladen wird. |
+| **Google Cloud CLI (`gcloud.cmd`)** | **VERIFIED** | `Google Cloud SDK 595.0.0`, angemeldet (`<user-account>`), Projekt `<gcp-project-id>` (`ACTIVE`). Aktivierte APIs inkl. `colaboratory.googleapis.com`, `compute.googleapis.com`, `bigquery.googleapis.com`, `cloudtrace.googleapis.com`. Hinweis: unter PowerShell 5.1 `gcloud.cmd` statt `gcloud.ps1` aufrufen. |
+| **Google Cloud ADC & Compute Engine MCP** | **VERIFIED** | `ADC=OK`; `google-compute-engine::list_instances` auf `us-east1-b` ohne Fehler verifiziert; DAK auf `us-east1` mit allen 11 Services konfiguriert. |
+| **Colab MCP (`colab-mcp`)** | **VERIFIED** | Live-Verbindung zu `CudaTestCFD.ipynb` auf **NVIDIA Tesla T4** (`sm_75`, 14,56 GiB VRAM, CUDA 13.0, 8 vCPUs) erfolgreich getestet (siehe Abschnitt 5). |
 
 ---
 
@@ -56,5 +56,26 @@ Ausgeführt über `full_tilt_telemetry_v2.py` (`2,934 s` Gesamtlaufzeit):
 
 ---
 
-## 4. Regressionstests
-- **Suite:** `test_optimization_phase4_stage1.py`, `stage2.py`, `stage4.py`, `test_adversarial_m5c.py`, `test_ipc_multiphysics.py`, alle `test_solver_*.py` (`-m "not wsl_openfoam"`): **101 passed, 0 failed**.
+## 4. Regressionstests & Lokaler Full-Tilt-Stresstest
+- **Pytest-Suite:** `test_optimization_phase4_stage1.py`, `stage2.py`, `stage4.py`, `test_adversarial_m5c.py`, `test_ipc_multiphysics.py`, alle `test_solver_*.py` (`-m "not wsl_openfoam"`): **101 passed, 0 failed**.
+- **Lokaler Full-Tilt-Stresstest (`full_tilt_stress.py`, 20 Kerne + GTX 1070 CUDA 12.9):** **8/9 PASS** (`GTX 1070` CUDA-Parität `3,89e-16` / P1 `5,55e-17`, 13.824-Zellen-Skewed-Mesher `127.904 cells/s`, OS-SHM `191,7 FPS` / `0 Torn Reads`, 5.000 DPM-Partikel `4,26e-20`, 7 Multiphysik-Module 3A–3G IPC). Offener Fund in Section #9 (`Da = 1e-7` Kaltstart auf 240 Zellen): `res_rel = 1,48e-4` (statt `< 1e-10`, `Peclet = 2,45e-5`) aufgrund des 3.162×-Homotopiesprungs `sqrt(1e7) -> 1e7` mit D1-Fast-Approximation.
+
+---
+
+## 5. Live Google Colab Tesla T4 (`sm_75`, CUDA 13.0) GPU-Benchmark
+
+Ausgeführt über `colab-mcp` direkt auf einer Live-Colab-Instanz (**NVIDIA Tesla T4**, `sm_75`, 40 SMs, `14,56 GiB` VRAM, Driver `580.82.07`, CUDA `13.0`, 8 vCPUs):
+
+- **3D-Kugelumströmung (`Re = 100`, 259.968 Fluid-Zellen, 764.944 Flächen, 300 transiente 3D-Navier-Stokes-Zeitschritte):**
+  - **`SPHERE_CFD_OK`:** **`2.347,2 ms`** (**`33,23 Mio. Zellen·Schritte/s`**), **`70,0 MiB` VRAM** (`GTX1070_fit = YES`), inkl. In-Situ-$Q$-Kriterium.
+- **CPU/GPU-Parität (`< 1e-10`) & VRAM-Skalierung bis 8 Mio. Zellen (`fvm_cuda_bench`):**
+
+| Zellen | Flächen | CPU (ms) | GPU FP64 (ms) | Mixed (ms) | Speedup (FP64) | MaxErr Mixed | VRAM (MiB) | B/Zelle | GTX 1070 ($\le$ 6,2 GiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 1.728 | 4.752 | 0,40 | 1,21 | 2,01 | 0,3× | `1,61e-13` | 2,0 | 1.213,6 | YES |
+| 32.768 | 95.232 | 9,65 | **1,72** | 2,83 | **5,6×** | `6,34e-13` | 10,0 | 320,0 | YES |
+| 262.144 | 774.144 | 99,78 | **7,85** | 12,90 | **12,7×** | `1,14e-12` | 70,0 | 280,0 | YES |
+| 1.000.000 | 2.970.000 | — | **27,18** | 47,42 | — | `1,86e-12` | 262,0 | 274,7 | YES |
+| 2.744.000 | 8.173.200 | — | **73,20** | 126,49 | — | `2,77e-12` | 712,0 | 272,1 | YES |
+| 4.096.000 | 12.211.200 | — | **109,13** | 190,90 | — | `3,46e-12` | 1.038,0 | 265,7 | YES |
+| **8.000.000** | **23.880.000** | — | **221,12** | 373,52 | — | **`5,10e-12`** | **2.022,0** | **265,0** | **YES** |
