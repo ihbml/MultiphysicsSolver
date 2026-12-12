@@ -333,7 +333,9 @@ inline bool solve_coupled_primal_single(
 
         std::unique_ptr<OptCprPreconditioner> cpr;
         if constexpr (!kIsComplexV<Scalar>) {
-            if (nc >= 64) {
+            // For small high-contrast Da <= 1e-6 meshes, pure FP64 Block-ILU(0) avoids
+            // FP32 AMG dynamic-range loss; large meshes (nc > 512) always use Two-Stage CPR.
+            if (nc >= 64 && !(nc <= 512 && cfg.alpha_max >= 5e5)) {
                 cpr = std::make_unique<OptCprPreconditioner>(j_prec, false);
             }
         }
@@ -421,23 +423,44 @@ inline bool solve_coupled_primal(
     if (solve_coupled_primal_single(mesh, gamma_bar, cfg, U, stats)) {
         return true;
     }
-    // Automatic 2-stage alpha_max homotopy fallback for hard Brinkman cold starts (Da ~ 1e-5..1e-7).
+    // Automatic 2-stage sqrt(alpha_max) homotopy, falling back to a multi-stage geometric ladder (<= 20x/stage)
+    // for hard Brinkman cold starts (Da ~ 1e-5..1e-7).
     if constexpr (!kIsComplexV<Scalar>) {
         if (cfg.alpha_max > 1e4) {
-            SolverOptBrinkmanConfigC stage_cfg = cfg;
-            stage_cfg.alpha_max = std::sqrt(cfg.alpha_max);
-            stage_cfg.tol_primal = std::max(cfg.tol_primal, 1e-8);
-            std::vector<Scalar> u_hom(U.size(), Scalar(0));
-            for (int c = 0; c < mesh.n_cells; ++c) u_hom[5 * c + 4] = Scalar(cfg.t_ref);
-            PrimalSolveStats s1{};
-            if (solve_coupled_primal_single(mesh, gamma_bar, stage_cfg, u_hom, s1)) {
-                PrimalSolveStats s2{};
-                s2.newton_iters = s1.newton_iters;
-                s2.gmres_iters = s1.gmres_iters;
-                const bool ok = solve_coupled_primal_single(mesh, gamma_bar, cfg, u_hom, s2);
+            auto run_ladder = [&](const std::vector<double>& ladder) -> bool {
+                std::vector<Scalar> u_hom(U.size(), Scalar(0));
+                for (int c = 0; c < mesh.n_cells; ++c) u_hom[5 * c + 4] = Scalar(cfg.t_ref);
+                PrimalSolveStats acc_stats{};
+                for (size_t s = 0; s < ladder.size(); ++s) {
+                    SolverOptBrinkmanConfigC stage_cfg = cfg;
+                    stage_cfg.alpha_max = ladder[s];
+                    const bool is_final = (s + 1 == ladder.size());
+                    stage_cfg.tol_primal = is_final ? cfg.tol_primal : std::max(cfg.tol_primal, 1e-8);
+                    PrimalSolveStats step_s{};
+                    const bool ok = solve_coupled_primal_single(mesh, gamma_bar, stage_cfg, u_hom, step_s);
+                    acc_stats.newton_iters += step_s.newton_iters;
+                    acc_stats.gmres_iters += step_s.gmres_iters;
+                    acc_stats.rel_res = step_s.rel_res;
+                    acc_stats.converged = step_s.converged;
+                    if (!ok) return false;
+                }
                 U.swap(u_hom);
-                stats = s2;
-                return ok;
+                stats = acc_stats;
+                return true;
+            };
+
+            if (run_ladder({std::sqrt(cfg.alpha_max), cfg.alpha_max})) {
+                return true;
+            }
+            std::vector<double> alpha_ladder;
+            double a_cur = std::min(1e3, cfg.alpha_max);
+            while (a_cur < cfg.alpha_max * 0.999) {
+                alpha_ladder.push_back(a_cur);
+                a_cur = std::min(a_cur * 20.0, cfg.alpha_max);
+            }
+            alpha_ladder.push_back(cfg.alpha_max);
+            if (run_ladder(alpha_ladder)) {
+                return true;
             }
         }
     }

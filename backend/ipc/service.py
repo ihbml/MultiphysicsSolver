@@ -80,6 +80,7 @@ from .binary_buffers import (
 )
 from .async_jobs import AsyncJobManager, JobRecord, JobStatus
 from .multiphysics_ipc import get_physics_capabilities, run_multiphysics_job
+from .optimization_ipc import get_optimization_capabilities, run_optimization_job
 from .telemetry import TelemetryStreamer
 
 
@@ -276,6 +277,8 @@ class IPCService:
             "solver.start": self.endpoint_solver_start,
             "solver.run_multiphysics": self.endpoint_solver_run_multiphysics,
             "physics.capabilities": self.endpoint_physics_capabilities,
+            "optimization.capabilities": self.endpoint_optimization_capabilities,
+            "optimization.run": self.endpoint_optimization_run,
             "solver.write_now": self.endpoint_solver_write_now,
             "solver.stop_graceful": self.endpoint_solver_stop_graceful,
             "solver.abort": self.endpoint_solver_abort,
@@ -742,6 +745,18 @@ class IPCService:
         if params is not None and not isinstance(params, dict):
             raise ValueError("physics.capabilities parameters must be an object")
         return get_physics_capabilities()
+
+    def endpoint_optimization_capabilities(self, params: Any) -> Dict[str, Any]:
+        """Returns implemented Phase 4 optimization stages, mappings, and drivers."""
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("optimization.capabilities parameters must be an object")
+        return get_optimization_capabilities()
+
+    def endpoint_optimization_run(self, params: Any) -> Dict[str, Any]:
+        """Runs a Phase 4 optimization job with NDJSON telemetry and optional checkpointing."""
+        if not isinstance(params, dict):
+            raise ValueError("optimization.run parameters must be an object")
+        return run_optimization_job(params)
 
     def endpoint_solver_run_multiphysics(self, params: Any) -> Dict[str, Any]:
         """Runs a coupled Phase 3A-3G multiphysics job with optional OS-SHM v3 streaming."""

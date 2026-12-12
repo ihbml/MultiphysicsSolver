@@ -7,6 +7,10 @@ Provides:
     `FarinContinuityProjector`, `WendlandRbfMorpher`, `NurbsRbfShapeMapping`,
     `FfdLatticeShapeMapping`, `DifferentiableCadShapeMapping`,
     `ShapeMultiphysicsEvaluator`, `SlsqpDriver`).
+  - Stage 3: Global Exploration & Local Hand-Off (`GlobalCandidate`,
+    `GlobalOptimizationResult`, `LatinHypercubeMultiStart`,
+    `DifferentialEvolutionDriver`, `ParticleSwarmDriver`,
+    `HybridGlobalLocalDriver`).
   - Stage 4: Robust Optimization & Body-Fitted Bridge (`RobustThreeFieldEvaluator`,
     `UncertainParameter`, `FosmRobustEvaluator`, `DensityFieldLevelSet`,
     `BodyFittedBridgeResult`, `TopOptBodyFittedBridge`).
@@ -41,6 +45,14 @@ from backend.optimization.native_opt import (
     native_verify_complex_step,
 )
 from backend.optimization.fosm import FosmRobustEvaluator, UncertainParameter
+from backend.optimization.global_search import (
+    DifferentialEvolutionDriver,
+    GlobalCandidate,
+    GlobalOptimizationResult,
+    HybridGlobalLocalDriver,
+    LatinHypercubeMultiStart,
+    ParticleSwarmDriver,
+)
 from backend.optimization.robust_projection import RobustThreeFieldEvaluator
 from backend.optimization.shape_evaluator import ShapeMultiphysicsEvaluator
 from backend.optimization.shape_mapping import (
@@ -65,11 +77,16 @@ __all__ = [
     "ContinuationStage",
     "DensityFieldLevelSet",
     "DesignMapping",
+    "DifferentialEvolutionDriver",
     "DifferentiableCadShapeMapping",
     "FarinContinuityProjector",
     "FfdLatticeShapeMapping",
     "FosmRobustEvaluator",
     "GcmmaDriver",
+    "GlobalCandidate",
+    "GlobalOptimizationResult",
+    "HybridGlobalLocalDriver",
+    "LatinHypercubeMultiStart",
     "LbfgsBDriver",
     "MultiphysicsEvaluator",
     "NurbsRbfShapeMapping",
@@ -78,6 +95,7 @@ __all__ = [
     "OptimizationHistoryEntry",
     "OptimizationResult",
     "OptimizerDriver",
+    "ParticleSwarmDriver",
     "PecletLeakageReport",
     "RobustThreeFieldEvaluator",
     "ShapeDesignMapping",
