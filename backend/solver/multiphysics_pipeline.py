@@ -22,6 +22,12 @@ from backend.solver.chemistry import ChemistryConfig, ChemistrySolver
 from backend.solver.cluster_c import ClusterCConfig, ClusterCMode, ClusterCSolver
 from backend.solver.multiphase_vof import MultiphaseVofSolver, VofConfig
 from backend.solver.native_driver import NativeSolverConfig, PatchBC
+from backend.solver.phase5a_em_electrochem import (
+    Phase5aBatteryConfig,
+    Phase5aElectrolyzerConfig,
+    Phase5aEmElectrochemSolver,
+    Phase5aMhdConfig,
+)
 from backend.solver.radiation_cht import ChtConfig, RadiationChtSolver, RadiationConfig
 from backend.solver.solid_fsi import FsiConfig, SolidConfig, SolidFsiSolver
 from backend.solver.solver_ex import (
@@ -69,6 +75,18 @@ PORT_HAMILTONIAN_INTERFACES: Dict[str, Dict[str, Any]] = {
         "effort_dim": (0, 2, -2, 0, 0, 0, 0),
         "flow_name": "mass_flux_kg_per_s",
         "flow_dim": (1, 0, -1, 0, 0, 0, 0),
+    },
+    "electrolyzer_electrochem": {
+        "effort_name": "cell_voltage_V",
+        "effort_dim": (1, 2, -3, 0, -1, 0, 0),
+        "flow_name": "cell_current_A",
+        "flow_dim": (0, 0, 0, 0, 1, 0, 0),
+    },
+    "electrochem_molar": {
+        "effort_name": "chemical_potential_J_per_mol",
+        "effort_dim": (1, 2, -2, 0, 0, -1, 0),
+        "flow_name": "molar_rate_mol_per_s",
+        "flow_dim": (0, 0, -1, 0, 0, 1, 0),
     },
 }
 
@@ -155,6 +173,7 @@ class MultiphysicsCouplingPlan:
     solid_cfg: Optional[SolidConfig] = None
     fsi_cfg: Optional[FsiConfig] = None
     cluster_c_cfg: Optional[ClusterCConfig] = None
+    phase5a_cfg: Optional[Dict[str, Any]] = None
     shm_ring_name: Optional[str] = None
     shm_payload_bytes: int = 262_144
 
@@ -507,6 +526,28 @@ class MultiphysicsOrchestrator:
                 fields_out["battery_telemetry"] = bat_res["telemetry"]
                 report.battery_t_max_k = float(np.max(t_field))
                 shm_payload["T"] = np.ascontiguousarray(t_field, dtype=np.float64)
+
+        # 7b. Optional Phase 5A (FreeMHD-DtN, IMEX-MHD, Koopman-TDFN, PEMWE/PEMFC)
+        if self.plan.phase5a_cfg is not None:
+            p5a_solver = Phase5aEmElectrochemSolver()
+            p5a_cfg = self.plan.phase5a_cfg
+            if isinstance(p5a_cfg.get("mhd"), Phase5aMhdConfig):
+                report.active_modules.append("phase5a_mhd")
+                mhd5 = p5a_solver.solve_mhd_free_dtn(
+                    mesh.owner, mesh.neighbour, mesh.cell_centres, mesh.cell_volumes,
+                    mesh.face_centres, mesh.face_areas, p5a_cfg["mhd"], u_cell=u_field,
+                )
+                fields_out["phase5a_mhd"] = mhd5
+                shm_payload["J_mhd"] = np.ascontiguousarray(mhd5["q_joule"], dtype=np.float64)
+            if isinstance(p5a_cfg.get("battery"), Phase5aBatteryConfig):
+                report.active_modules.append("phase5a_battery_koopman")
+                fields_out["phase5a_battery"] = p5a_solver.run_battery_tdfn(p5a_cfg["battery"])
+            if isinstance(p5a_cfg.get("electrolyzer"), Phase5aElectrolyzerConfig):
+                report.active_modules.append("phase5a_electrolyzer")
+                j_pts = p5a_cfg.get("j_app", [2000.0, 10000.0])
+                fields_out["phase5a_electrolyzer"] = p5a_solver.eval_electrolyzer_polarization(
+                    j_pts, p5a_cfg["electrolyzer"]
+                )
 
         # 8. Conservation & Finiteness Audit + Live OS-SHM v3 Publish
         report.t_min_k = float(np.min(t_field))

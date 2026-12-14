@@ -123,6 +123,8 @@ flowchart LR
 
 ## Phase 5 (Future Horizon): Verteilter MPI-Cluster (100M+ Zellen), In-Situ AI & Quantum-Ready CFD
 
+* [x] **Phase 5A — Elektromagnetik, FreeMHD-DtN, All-Mach IMEX-MHD, Koopman-TDFN Batterie & PEMWE/PEMFC (`Snippets 45–46`):**
+  * 3D-Polyeder FreeMHD Sphärisches DtN (SPD Woodbury-Cholesky), Low-$R_m$ `A-phi` mit `T_vec`-Korrektur + 2-Pass-Hodge (`div B < 1e-13`), All-Mach/All-Alfvén IMEX-MHD (4 Realgas-EOS + Überschall-Druckadvektion), Koopman-ROM P2D-TDFN (`M<=12`) + 400-CV SDIRK2 + gekoppelter ROS2-Runaway-Handoff, PEMWE/PEMFC + Leverett-J + Blasenblockade sowie 4 atomikfreie Gather-Only-CUDA-Kerne (`fvm_phase5a_cuda.cu`).
 * [ ] **Rust IPC/Cluster Gateway & Remote Worker Daemon (`tokio` + `axum`/`tonic` + TLS/mTLS):**
   * Speichersicherer Drop-in-Ersatz für den Python-Control-Plane-Vertrag (`JSON-RPC 2.0` + `telemetry.event` + Auth/Rate-Limiting) bei Remote-HPC-/Multi-Node-Setups (z. B. GCP Compute Engine), direkter Binär-Transport für `CFDFLD03`-Feld-Deltas/`.mphys`-Checkpoints über den bestehenden `foam_fast_io`-Stack sowie schlanker Python-freier Remote-Worker-Daemon via direkter FFI gegen `cfd_solver_native.so`.
 * [ ] **MPI-Stufe 2 & Remote-Chunk-Streaming (`Blueprint §1.4.6`):**

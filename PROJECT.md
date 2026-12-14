@@ -1,6 +1,6 @@
 # Project: CFDSolver / MultiphysicsSolver Platform — Current Status & Architecture Summary
 
-> **Status (2026-12-12):** **Phasen 1, 2.0 (Sprints 1–3), 2.5 (Dual-Mode C++20/CUDA Solver), 3A–3G (alle Multiphysik-Module + IPC-Brücke) und Phase 4 (Stufen 1–4: TopOpt GCMMA, NURBS/CAD/FFD Shape-Opt, Globale Suche + Hand-off, 3-Feld-Robust, FOSM & Super-Elements Body-Fitted Bridge + Phase-4-IPC)** sind abgeschlossen und verifiziert (**104/104** CPU+GPU-Solver-, Optimierungs- & IPC-Tests grün, **9/9** Full-Tilt-Stresstest inkl. `Da=1e-7`, Live-OpenFOAM-v2606- & Colab-Tesla-T4-8M-Zellen-Benchmarks). Nächster Hauptmeilenstein: **INDEX-Snippets 45–48 (FreeMHD DtN, Koopman-Li-Ion-ROM, Bernoulli-Fréchet Log-Conformation, AP-DUGKS/Vibroakustik)**, **Cloud-HPC-Clustering (Compute Engine) + Rust IPC/Cluster Gateway & Remote Worker Daemon** sowie das native **Rust `wgpu + egui` Cockpit (`frontend/`)**.
+> **Status (2026-12-14):** **Phasen 1, 2.0 (Sprints 1–3), 2.5 (Dual-Mode C++20/CUDA Solver), 3A–3G (alle Multiphysik-Module + IPC-Brücke), Phase 4 (Stufen 1–4: TopOpt GCMMA, NURBS/CAD/FFD Shape-Opt, Globale Suche + Hand-off, 3-Feld-Robust, FOSM & Super-Elements Body-Fitted Bridge + Dual-Transport-IPC-Server) und Phase 5A (FreeMHD-DtN, All-Mach IMEX-MHD, Koopman-TDFN Batterie + ROS2 Runaway, PEMWE/PEMFC-Elektrolyseur & 4 Gather-Only-CUDA-Kerne)** sind abgeschlossen und verifiziert. Nächster Hauptmeilenstein: **Phase 5C (LPBF/Fresnel, High-Wi Log-Conformation, 4-Wege-CFD-DEM/QMOM)**, **Phase 5D (2D-faMesh-Icing, AP-DUGKS/Ablation, Biot/Vibroakustik)**, **Cloud-HPC-Clustering (Compute Engine) + Rust IPC/Cluster Gateway & Remote Worker Daemon** sowie das native **Rust `wgpu + egui` Cockpit (`frontend/`)**.
 
 ---
 
@@ -23,6 +23,7 @@
 | **Phase 2.5 (Sprints 2.5A–D)** | Native C++20/CUDA Coupled/PISO/JFNK Solver, GPU-FGMRES, In-Situ Postproc, Rust OS-SHM v3 | **DONE** |
 | **Phase 3 (3A–3G + IPC)** | All 7 Backend Multiphysics Modules, `MultiphysicsOrchestrator`, Port-Hamiltonian Auditor & IPC Bridge | **DONE** |
 | **Phase 4 (Stages 1–4 + IPC)** | `backend/optimization/` & `backend/ipc/optimization_ipc.py`: Discrete IFT-Adjoint (`Da=1e-7`, Rhie-Chow $\partial D_f/\partial\gamma_i$), GCMMA TopOpt, `OptSpAD` Shape-Adjoint + NURBS/FFD/CAD SLSQP, DE/PSO/LHS + Local Hand-Off, 3-Field Robust, Generalized FOSM ($\le 3$ Adjoints) & Super-Elements Body-Fitted Bridge | **DONE** |
+| **Phase 5A (EM, IMEX-MHD & Electrochem)** | FreeMHD Spherical Harmonic DtN (Woodbury-Cholesky), Low-$R_m$ `A-phi` + 2-Pass Hodge, All-Mach/All-Alfvén IMEX-MHD (4 Realgas-EOS + Supersonic-Adv), Koopman-TDFN (`M<=12`) + 400-CV SDIRK2 + ROS2 Runaway Handoff, PEMWE/PEMFC + Leverett-J & 4 Gather-Only CUDA-Kerne | **DONE** |
 | **Phase 3 UI / Phase 5** | Native Rust `wgpu + egui` Cockpit (`frontend/`), Rust IPC/Cluster Gateway & Remote Worker Daemon (`tokio`/mTLS) & Distributed MPI-SFC / Quantum-Ready Bridge | **PLANNED** |
 
 ---

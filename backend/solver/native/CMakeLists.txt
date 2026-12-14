@@ -51,6 +51,7 @@ set(SOLVER_SOURCES
     src/solid_fsi_solver.cpp
     src/cluster_c_solver.cpp
     src/opt_adjoint_solver.cpp
+    src/phase5a_em_electrochem_solver.cpp
 )
 
 if(CFD_ENABLE_CUDA)
@@ -65,7 +66,7 @@ if(CFD_ENABLE_CUDA)
     endif()
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    list(APPEND SOLVER_SOURCES cuda/fvm_cuda_kernels.cu cuda/fvm_gpu_precond.cu cuda/fvm_radiation_cuda.cu)
+    list(APPEND SOLVER_SOURCES cuda/fvm_cuda_kernels.cu cuda/fvm_gpu_precond.cu cuda/fvm_radiation_cuda.cu cuda/fvm_phase5a_cuda.cu)
 endif()
 
 add_library(cfd_solver_native SHARED ${SOLVER_SOURCES})

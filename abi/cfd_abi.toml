@@ -441,3 +441,60 @@ fields = [
   ["elapsed_ms", "f64", 80],
   ["pad1", "f64", 88],
 ]
+
+[solver_struct.SolverPhase5aMhdConfigC]
+size = 96
+fields = [
+  ["mode", "i32", 0],
+  ["eos_type", "i32", 4],
+  ["dtn_l_max", "i32", 8],
+  ["max_linear_iters", "i32", 12],
+  ["n_steps", "i32", 16],
+  ["enable_supersonic_adv", "i32", 20],
+  ["dt", "f64", 24],
+  ["mu0", "f64", 32],
+  ["sigma_elec", "f64", 40],
+  ["theta_imex", "f64", 48],
+  ["gamma_eos", "f64", 56],
+  ["p_inf", "f64", 64],
+  ["b_cov", "f64", 72],
+  ["a_vdw", "f64", 80],
+  ["tol_rel", "f64", 88],
+]
+
+[solver_struct.SolverPhase5aBatteryConfigC]
+size = 88
+fields = [
+  ["mode", "i32", 0],
+  ["n_koopman_modes", "i32", 4],
+  ["n_radial_cv", "i32", 8],
+  ["n_steps", "i32", 12],
+  ["dt", "f64", 16],
+  ["c_rate", "f64", 24],
+  ["t_init_k", "f64", 32],
+  ["t_ambient_k", "f64", 40],
+  ["h_conv", "f64", 48],
+  ["q_ext_w_m3", "f64", 56],
+  ["t_runaway_onset_k", "f64", 64],
+  ["soc_init", "f64", 72],
+  ["rtol_ros2", "f64", 80],
+]
+
+[solver_struct.SolverPhase5aElectrolyzerConfigC]
+size = 96
+fields = [
+  ["cell_mode", "i32", 0],
+  ["enable_bubble_blockage", "i32", 4],
+  ["n_gdl_cv", "i32", 8],
+  ["max_gdl_iters", "i32", 12],
+  ["temperature_k", "f64", 16],
+  ["p_anode_pa", "f64", 24],
+  ["p_cathode_pa", "f64", 32],
+  ["active_area_m2", "f64", 40],
+  ["membrane_thickness_m", "f64", 48],
+  ["theta_contact_deg", "f64", 56],
+  ["s_channel", "f64", 64],
+  ["gdl_thickness_m", "f64", 72],
+  ["gdl_porosity", "f64", 80],
+  ["gdl_permeability_m2", "f64", 88],
+]

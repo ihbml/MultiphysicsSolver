@@ -22,6 +22,12 @@ from backend.solver.chemistry import (
     ChemistryTciMode,
 )
 from backend.solver.cluster_c import ClusterCConfig, ClusterCMode
+from backend.solver.phase5a_em_electrochem import (
+    Phase5aBatteryMode,
+    Phase5aElectrolyzerMode,
+    Phase5aEosType,
+    Phase5aMhdMode,
+)
 from backend.solver.hardware_autotuner import probe_hardware
 from backend.solver.insitu_postproc import get_cuda_info
 from backend.solver.multiphase_vof import CavitationModel, VofAdvectionMode, VofConfig
@@ -97,6 +103,14 @@ PHASE3_MODULE_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "name": "Cluster C (Battery Runaway, 4-Step MHD, PICA TPS, OPMIS SPH-FVM)",
         "modes": [m.name for m in ClusterCMode],
         "fields_out": ["T", "phi_elec", "J_mhd", "lorentz", "beta_char"],
+    },
+    "phase5a_em_electrochem": {
+        "name": "Phase 5A Electromagnetics (FreeMHD-DtN, IMEX-MHD), Koopman-TDFN Battery & PEMWE/PEMFC",
+        "mhd_modes": [m.name for m in Phase5aMhdMode],
+        "eos_types": [e.name for e in Phase5aEosType],
+        "battery_modes": [b.name for b in Phase5aBatteryMode],
+        "electrolyzer_modes": [e.name for e in Phase5aElectrolyzerMode],
+        "fields_out": ["A_vec", "B", "phi_e", "J", "lorentz", "q_joule", "v_term", "s_l_cl", "n_dot_h2"],
     },
 }
 
