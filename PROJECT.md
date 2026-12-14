@@ -1,6 +1,6 @@
 # Project: CFDSolver / MultiphysicsSolver Platform — Current Status & Architecture Summary
 
-> **Status (2026-12-12):** **Phasen 1, 2.0 (Sprints 1–3), 2.5 (Dual-Mode C++20/CUDA Solver), 3A–3G (alle Multiphysik-Module + IPC-Brücke) und Phase 4 (Stufen 1–4: TopOpt GCMMA, NURBS/CAD/FFD Shape-Opt, Globale Suche + Hand-off, 3-Feld-Robust, FOSM & Super-Elements Body-Fitted Bridge + Phase-4-IPC)** sind abgeschlossen und verifiziert (**104/104** CPU+GPU-Solver-, Optimierungs- & IPC-Tests grün, **9/9** Full-Tilt-Stresstest inkl. `Da=1e-7`, Live-OpenFOAM-v2606- & Colab-Tesla-T4-8M-Zellen-Benchmarks). Nächster Hauptmeilenstein: **INDEX-Snippets 45–48 (FreeMHD DtN, Koopman-Li-Ion-ROM, Bernoulli-Fréchet Log-Conformation, AP-DUGKS/Vibroakustik)**, **Cloud-HPC-Clustering (Compute Engine)** sowie das native **Rust `wgpu + egui` Cockpit (`frontend/`)**.
+> **Status (2026-12-12):** **Phasen 1, 2.0 (Sprints 1–3), 2.5 (Dual-Mode C++20/CUDA Solver), 3A–3G (alle Multiphysik-Module + IPC-Brücke) und Phase 4 (Stufen 1–4: TopOpt GCMMA, NURBS/CAD/FFD Shape-Opt, Globale Suche + Hand-off, 3-Feld-Robust, FOSM & Super-Elements Body-Fitted Bridge + Phase-4-IPC)** sind abgeschlossen und verifiziert (**104/104** CPU+GPU-Solver-, Optimierungs- & IPC-Tests grün, **9/9** Full-Tilt-Stresstest inkl. `Da=1e-7`, Live-OpenFOAM-v2606- & Colab-Tesla-T4-8M-Zellen-Benchmarks). Nächster Hauptmeilenstein: **INDEX-Snippets 45–48 (FreeMHD DtN, Koopman-Li-Ion-ROM, Bernoulli-Fréchet Log-Conformation, AP-DUGKS/Vibroakustik)**, **Cloud-HPC-Clustering (Compute Engine) + Rust IPC/Cluster Gateway & Remote Worker Daemon** sowie das native **Rust `wgpu + egui` Cockpit (`frontend/`)**.
 
 ---
 
@@ -11,7 +11,7 @@
   - **Phase 3A–3G Multiphysik:** 23 Turbulenzmodelle (`3A`), CPU/CUDA-Strahlung (`P1`/`fvDOM`/`WSGGM`/`BVH-S2S`) + anisotropes $3\times 3$-CHT (`3B`), Akustik (`Helmholtz-PML`/`CSL`/`Gor'kov`/`Proudman`/`Farassat-1A FWH`, `3C`), Spezies & steife Chemie (`ROS3P`/`MPRK22`/`EDC`/`PaSR`/Wilke/Soret/Katalyse, `3D`), Mehrphasen VOF/CSF/4-Modell-Kavitation/$O(1)$-DPM/2D-EWF (`3E`), 3D Solid-FVM/FSI (`IQN-ILS`/RBF-ALE/Simpson-BDF2-DGCL/Eulerian Log-Conformation/AMI/HB, `3F`) & Cluster C (Battery 2-RC/Hatchard–Spotnitz, 4-Step MHD, PICA TPS Ablation, OPMIS SPH–FVM, `3G`).
 - **Rust Fast I/O & Live Streaming (`backend/native_rust/foam_fast_io/`):** Zero-Copy `mmap` (`MPHYS002`), OpenFOAM-Binär-I/O (`catch_unwind`) & absturzsicherer OS-SHM-v3-SPMC-Ring (`CFDFLD03`) mit Reader-Leases.
 - **Optimization Core (`backend/optimization/` & `backend/solver/native/include/opt_*.hpp`):** Einheitlicher `OptEvalResult`-Vertrag über alle 4 Stufen: **Stufe 1** (C++20 Brinkman-CHT + Two-Stage-CPR + FVM-Helmholtz + GCMMA + Multi-Stufen-Homotopie `Da=1e-7`), **Stufe 2** (C++20 `OptSpAD` Polyeder-Geometrie-Adjoint `< 5e-13` + NURBS/Farin-$G^1$/RBF/FFD/CAD-DAG + SLSQP), **Stufe 3** (DE/PSO/LHS + diversifizierter Top-K Hand-off an SLSQP), **Stufe 4** (3-Feld-Robust Eroded/Intermediate/Dilated, Generalisiertes FOSM $\le 3$ Adjoints/Iter, Stromberg 23-Class Super-Elements Body-Fitted Bridge → Stufe-2-Finish).
-- **IPC & Orchestrierung (`backend/ipc/`, `backend/solver/multiphysics_pipeline.py`):** JSON-RPC-2.0/NDJSON-Service (`physics.capabilities`, `solver.run_multiphysics`, `optimization.capabilities`, `optimization.run`, `.npz`+JSON-Checkpointing), Port-Hamiltonian-Dirac-SI/Passivitäts-Auditor und Multi-Step-Warm-Start-Orchestrierung.
+- **IPC & Orchestrierung (`backend/ipc/`, `backend/solver/multiphysics_pipeline.py`):** Dual-Transport-Async-Server (`CfdIpcServer` für TCP-NDJSON, RFC-6455-WebSocket, HTTP `/health` & `/capabilities`, Bearer-Auth & `stdio` via `python -m backend.ipc`), Python-Client-SDK (`CfdIpcClient`), nicht-blockierende Async-Optimierungsjobs (`optimization.start`, `jobs.status`, `jobs.list`, `jobs.cancel`, `telemetry.history`, Live-`telemetry.event`-Push), JSON-RPC-2.0-Service (`physics.capabilities`, `solver.run_multiphysics`, `optimization.capabilities`, `optimization.run`, `.npz`+JSON-Checkpointing), Port-Hamiltonian-Dirac-SI/Passivitäts-Auditor und Multi-Step-Warm-Start-Orchestrierung.
 
 ---
 
@@ -23,7 +23,7 @@
 | **Phase 2.5 (Sprints 2.5A–D)** | Native C++20/CUDA Coupled/PISO/JFNK Solver, GPU-FGMRES, In-Situ Postproc, Rust OS-SHM v3 | **DONE** |
 | **Phase 3 (3A–3G + IPC)** | All 7 Backend Multiphysics Modules, `MultiphysicsOrchestrator`, Port-Hamiltonian Auditor & IPC Bridge | **DONE** |
 | **Phase 4 (Stages 1–4 + IPC)** | `backend/optimization/` & `backend/ipc/optimization_ipc.py`: Discrete IFT-Adjoint (`Da=1e-7`, Rhie-Chow $\partial D_f/\partial\gamma_i$), GCMMA TopOpt, `OptSpAD` Shape-Adjoint + NURBS/FFD/CAD SLSQP, DE/PSO/LHS + Local Hand-Off, 3-Field Robust, Generalized FOSM ($\le 3$ Adjoints) & Super-Elements Body-Fitted Bridge | **DONE** |
-| **Phase 3 UI / Phase 5** | Native Rust `wgpu + egui` Cockpit (`frontend/`) & Distributed MPI-SFC / Quantum-Ready Bridge | **PLANNED** |
+| **Phase 3 UI / Phase 5** | Native Rust `wgpu + egui` Cockpit (`frontend/`), Rust IPC/Cluster Gateway & Remote Worker Daemon (`tokio`/mTLS) & Distributed MPI-SFC / Quantum-Ready Bridge | **PLANNED** |
 
 ---
 

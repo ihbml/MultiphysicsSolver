@@ -123,6 +123,8 @@ flowchart LR
 
 ## Phase 5 (Future Horizon): Verteilter MPI-Cluster (100M+ Zellen), In-Situ AI & Quantum-Ready CFD
 
+* [ ] **Rust IPC/Cluster Gateway & Remote Worker Daemon (`tokio` + `axum`/`tonic` + TLS/mTLS):**
+  * Speichersicherer Drop-in-Ersatz für den Python-Control-Plane-Vertrag (`JSON-RPC 2.0` + `telemetry.event` + Auth/Rate-Limiting) bei Remote-HPC-/Multi-Node-Setups (z. B. GCP Compute Engine), direkter Binär-Transport für `CFDFLD03`-Feld-Deltas/`.mphys`-Checkpoints über den bestehenden `foam_fast_io`-Stack sowie schlanker Python-freier Remote-Worker-Daemon via direkter FFI gegen `cfd_solver_native.so`.
 * [ ] **MPI-Stufe 2 & Remote-Chunk-Streaming (`Blueprint §1.4.6`):**
   * Verteilter Morton-SFC-Octree (`find_leaf` mit Halo-Austausch & `MPI_Exscan`), progressives `.mphys`-Chunk-Streaming über WebSocket/QUIC mit XOR-Delta + LZ4/ZFP und SPMD Zero-Copy C++-ML-Kopplung (`ONNX Runtime` / `LibTorch` nach dem RWTH `AIxeleratorService`-Prinzip, $2\,\text{ms}$ Overhead).
 * [ ] **Quantum-Ready CFD Research Bridge:**

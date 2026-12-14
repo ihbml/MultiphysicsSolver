@@ -78,6 +78,7 @@ from .binary_buffers import (
     unpack_geometry_buffer,
     unpack_mesh_quality_buffer,
 )
+from .async_endpoints import AsyncOptimizationController
 from .async_jobs import AsyncJobManager, JobRecord, JobStatus
 from .multiphysics_ipc import get_physics_capabilities, run_multiphysics_job
 from .optimization_ipc import get_optimization_capabilities, run_optimization_job
@@ -256,6 +257,10 @@ class IPCService:
         self.materials_db = MaterialDatabase(db_dir=materials_db_dir)
         self.job_manager = AsyncJobManager()
         self.telemetry = TelemetryStreamer(output_stream=self.stdout_stream)
+        self._event_publisher: Optional[Callable[[Dict[str, Any]], None]] = None
+        self.async_opt_controller = AsyncOptimizationController(
+            job_manager=self.job_manager,
+        )
 
         # In-memory session caches
         self._geometry_cache: Dict[str, Dict[str, Any]] = {}
@@ -279,6 +284,11 @@ class IPCService:
             "physics.capabilities": self.endpoint_physics_capabilities,
             "optimization.capabilities": self.endpoint_optimization_capabilities,
             "optimization.run": self.endpoint_optimization_run,
+            "optimization.start": self.endpoint_optimization_start,
+            "jobs.status": self.endpoint_jobs_status,
+            "jobs.list": self.endpoint_jobs_list,
+            "jobs.cancel": self.endpoint_jobs_cancel,
+            "telemetry.history": self.endpoint_telemetry_history,
             "solver.write_now": self.endpoint_solver_write_now,
             "solver.stop_graceful": self.endpoint_solver_stop_graceful,
             "solver.abort": self.endpoint_solver_abort,
@@ -752,11 +762,59 @@ class IPCService:
             raise ValueError("optimization.capabilities parameters must be an object")
         return get_optimization_capabilities()
 
+    def set_event_publisher(
+        self,
+        callback: Optional[Callable[[Dict[str, Any]], None]],
+    ) -> None:
+        """Registers a live telemetry broadcast callback (e.g. from CfdIpcServer)."""
+        self._event_publisher = callback
+        self.async_opt_controller.set_event_publisher(callback)
+
     def endpoint_optimization_run(self, params: Any) -> Dict[str, Any]:
         """Runs a Phase 4 optimization job with NDJSON telemetry and optional checkpointing."""
         if not isinstance(params, dict):
             raise ValueError("optimization.run parameters must be an object")
         return run_optimization_job(params)
+
+    def endpoint_optimization_start(self, params: Any) -> Dict[str, Any]:
+        """Starts a non-blocking Phase 4 optimization job with live telemetry push."""
+        if not isinstance(params, dict):
+            raise ValueError("optimization.start parameters must be an object")
+        return self.async_opt_controller.start_optimization(params)
+
+    def endpoint_jobs_status(self, params: Any) -> Dict[str, Any]:
+        """Returns status, progress, and result (if completed) of an async job."""
+        job_id = params.get("job_id") if isinstance(params, dict) else (params if isinstance(params, str) else None)
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("jobs.status requires a non-empty 'job_id'")
+        return self.async_opt_controller.get_job_status(job_id)
+
+    def endpoint_jobs_list(self, params: Any) -> Dict[str, Any]:
+        """Lists all jobs managed by the service."""
+        if params is not None and not isinstance(params, dict):
+            raise ValueError("jobs.list parameters must be an object")
+        return self.async_opt_controller.list_jobs()
+
+    def endpoint_jobs_cancel(self, params: Any) -> Dict[str, Any]:
+        """Cancels an active async job."""
+        job_id = params.get("job_id") if isinstance(params, dict) else (params if isinstance(params, str) else None)
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("jobs.cancel requires a non-empty 'job_id'")
+        return self.async_opt_controller.cancel_job(job_id)
+
+    def endpoint_telemetry_history(self, params: Any) -> Dict[str, Any]:
+        """Returns buffered live telemetry events for an optimization job."""
+        if isinstance(params, dict):
+            job_id = params.get("job_id")
+            since_index = int(params.get("since_index", 0))
+        elif isinstance(params, str):
+            job_id = params
+            since_index = 0
+        else:
+            raise ValueError("telemetry.history parameters must be an object")
+        if not isinstance(job_id, str) or not job_id:
+            raise ValueError("telemetry.history requires a non-empty 'job_id'")
+        return self.async_opt_controller.get_telemetry_history(job_id, since_index=since_index)
 
     def endpoint_solver_run_multiphysics(self, params: Any) -> Dict[str, Any]:
         """Runs a coupled Phase 3A-3G multiphysics job with optional OS-SHM v3 streaming."""

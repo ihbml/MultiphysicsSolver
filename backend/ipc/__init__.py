@@ -21,10 +21,16 @@ from .telemetry import (
     TimestepWrittenEvent,
     TelemetryStreamer,
 )
+from .async_endpoints import AsyncOptimizationController
 from .async_jobs import (
     JobStatus,
     JobRecord,
     AsyncJobManager,
+)
+from .client import (
+    CfdIpcClient,
+    IpcHttpError,
+    IpcRpcError,
 )
 from .protocol import (
     PARSE_ERROR,
@@ -41,6 +47,10 @@ from .service import IPCService
 
 __all__ = [
     "IPCService",
+    "AsyncOptimizationController",
+    "CfdIpcClient",
+    "IpcHttpError",
+    "IpcRpcError",
     "SI_BASE_UNITS",
     "STANDARD_FIELD_DIMENSIONS",
     "validate_si_dimensions",
