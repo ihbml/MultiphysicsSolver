@@ -34,6 +34,11 @@ from backend.solver.phase5c_mfg_visco_dem import (
     Phase5cInterfaceScheme,
     Phase5cViscosityModel,
 )
+from backend.solver.phase5d_special_physics import (
+    Phase5dBiotVibroMode,
+    Phase5dDugksMode,
+    Phase5dIcingRegime,
+)
 from backend.solver.hardware_autotuner import probe_hardware
 from backend.solver.insitu_postproc import get_cuda_info
 from backend.solver.multiphase_vof import CavitationModel, VofAdvectionMode, VofConfig
@@ -125,6 +130,13 @@ PHASE3_MODULE_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "viscosity_models": [v.name for v in Phase5cViscosityModel],
         "drag_models": [d.name for d in Phase5cDragModel],
         "fields_out": ["E", "T", "f_liq", "psi", "B", "tau", "particles", "moments"],
+    },
+    "phase5d_special_physics": {
+        "name": "Phase 5D Icing (faMesh), All-Knudsen AP-DUGKS & Charring Ablation, LTNE/Biot & Vibroacoustics",
+        "icing_regimes": [r.name for r in Phase5dIcingRegime],
+        "dugks_modes": [m.name for m in Phase5dDugksMode],
+        "biot_vibro_modes": [b.name for b in Phase5dBiotVibroMode],
+        "fields_out": ["b_ice", "t_surf", "f_freeze", "ux", "kn_gll", "t_ablation", "rho_char", "u_z", "p_pore", "u_vibro", "p_acoustic"],
     },
 }
 

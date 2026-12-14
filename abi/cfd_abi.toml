@@ -568,3 +568,76 @@ fields = [
   ["daughter_vol_frac", "f64", 104],
   ["log_variance", "f64", 112],
 ]
+
+[solver_struct.SolverPhase5dIcingConfigC]
+size = 128
+fields = [
+  ["n_sweeps", "i32", 0],
+  ["enable_runback", "i32", 4],
+  ["n_substeps", "i32", 8],
+  ["pad0", "i32", 12],
+  ["dt_accretion", "f64", 16],
+  ["t_inf_k", "f64", 24],
+  ["t_sub_k", "f64", 32],
+  ["p_inf_pa", "f64", 40],
+  ["v_inf_m_s", "f64", 48],
+  ["lwc_kg_m3", "f64", 56],
+  ["rh_inf", "f64", 64],
+  ["h_sub", "f64", 72],
+  ["r_rec", "f64", 80],
+  ["rho_ice", "f64", 88],
+  ["k_ice", "f64", 96],
+  ["l_f", "f64", 104],
+  ["mvd_um", "f64", 112],
+  ["chord_m", "f64", 120],
+]
+
+[solver_struct.SolverPhase5dDugksAblationConfigC]
+size = 144
+fields = [
+  ["mode", "i32", 0],
+  ["nx_gh", "i32", 4],
+  ["ny_half", "i32", 8],
+  ["n_steps", "i32", 12],
+  ["dt", "f64", 16],
+  ["knudsen", "f64", 24],
+  ["t_wall_k", "f64", 32],
+  ["a_x_drive", "f64", 40],
+  ["prandtl", "f64", 48],
+  ["kn_switch_hi", "f64", 56],
+  ["kn_switch_lo", "f64", 64],
+  ["rho_virgin", "f64", 72],
+  ["rho_char", "f64", 80],
+  ["c_h0", "f64", 88],
+  ["lambda_blow", "f64", 96],
+  ["h_recovery", "f64", 104],
+  ["slab_length_m", "f64", 112],
+  ["emissivity", "f64", 120],
+  ["k_virgin", "f64", 128],
+  ["k_char", "f64", 136],
+]
+
+[solver_struct.SolverPhase5dBiotVibroConfigC]
+size = 144
+fields = [
+  ["mode", "i32", 0],
+  ["n_cells_solid", "i32", 4],
+  ["n_cells_fluid", "i32", 8],
+  ["n_steps", "i32", 12],
+  ["dt", "f64", 16],
+  ["young_modulus", "f64", 24],
+  ["poisson_ratio", "f64", 32],
+  ["alpha_biot", "f64", 40],
+  ["m_biot", "f64", 48],
+  ["k_perm", "f64", 56],
+  ["mu_fluid", "f64", 64],
+  ["biot_stab_tau", "f64", 72],
+  ["rho_solid", "f64", 80],
+  ["eta_loss", "f64", 88],
+  ["rho_fluid", "f64", 96],
+  ["c_fluid", "f64", 104],
+  ["omega_rad_s", "f64", 112],
+  ["pml_length_m", "f64", 120],
+  ["pml_sigma_max", "f64", 128],
+  ["pml_3d_weight", "f64", 136],
+]
