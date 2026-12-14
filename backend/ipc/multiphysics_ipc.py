@@ -28,6 +28,12 @@ from backend.solver.phase5a_em_electrochem import (
     Phase5aEosType,
     Phase5aMhdMode,
 )
+from backend.solver.phase5c_mfg_visco_dem import (
+    Phase5cDragModel,
+    Phase5cElasticModel,
+    Phase5cInterfaceScheme,
+    Phase5cViscosityModel,
+)
 from backend.solver.hardware_autotuner import probe_hardware
 from backend.solver.insitu_postproc import get_cuda_info
 from backend.solver.multiphase_vof import CavitationModel, VofAdvectionMode, VofConfig
@@ -111,6 +117,14 @@ PHASE3_MODULE_SCHEMAS: Dict[str, Dict[str, Any]] = {
         "battery_modes": [b.name for b in Phase5aBatteryMode],
         "electrolyzer_modes": [e.name for e in Phase5aElectrolyzerMode],
         "fields_out": ["A_vec", "B", "phi_e", "J", "lorentz", "q_joule", "v_term", "s_l_cl", "n_dot_h2"],
+    },
+    "phase5c_mfg_visco_dem": {
+        "name": "Phase 5C LPBF Melting/Fresnel, High-Wi Log-Conformation, 4-Way CFD-DEM & QMOM/EQMOM",
+        "interface_schemes": [s.name for s in Phase5cInterfaceScheme],
+        "elastic_models": [m.name for m in Phase5cElasticModel],
+        "viscosity_models": [v.name for v in Phase5cViscosityModel],
+        "drag_models": [d.name for d in Phase5cDragModel],
+        "fields_out": ["E", "T", "f_liq", "psi", "B", "tau", "particles", "moments"],
     },
 }
 

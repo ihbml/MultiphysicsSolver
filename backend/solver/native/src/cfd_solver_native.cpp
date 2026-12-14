@@ -2,6 +2,7 @@
 #include "phase3_abi_layout.hpp"
 #include "phase4_abi_layout.hpp"
 #include "phase5a_abi_layout.hpp"
+#include "phase5c_abi_layout.hpp"
 #include "fvm_operators.hpp"
 #include "gpu_linear_solver.hpp"
 #include "gpu_radiation.hpp"
@@ -254,6 +255,7 @@ CFD_SOLVER_API const char* cfd_solver_abi_layout_json(void) {
         CFD_SOLVER_PHASE3_ABI_LAYOUT_JSON
         CFD_SOLVER_PHASE4_ABI_LAYOUT_JSON
         CFD_SOLVER_PHASE5A_ABI_LAYOUT_JSON
+        CFD_SOLVER_PHASE5C_ABI_LAYOUT_JSON
         "}}";
     return kLayoutJson;
 }

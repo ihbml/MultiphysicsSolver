@@ -88,6 +88,12 @@ PORT_HAMILTONIAN_INTERFACES: Dict[str, Dict[str, Any]] = {
         "flow_name": "molar_rate_mol_per_s",
         "flow_dim": (0, 0, -1, 0, 0, 1, 0),
     },
+    "viscoelastic_stress": {
+        "effort_name": "viscoelastic_stress_Pa",
+        "effort_dim": (1, -1, -2, 0, 0, 0, 0),
+        "flow_name": "strain_rate_vol_m3_per_s",
+        "flow_dim": (0, 3, -1, 0, 0, 0, 0),
+    },
 }
 
 
@@ -174,6 +180,7 @@ class MultiphysicsCouplingPlan:
     fsi_cfg: Optional[FsiConfig] = None
     cluster_c_cfg: Optional[ClusterCConfig] = None
     phase5a_cfg: Optional[Dict[str, Any]] = None
+    phase5c_cfg: Optional[Dict[str, Any]] = None
     shm_ring_name: Optional[str] = None
     shm_payload_bytes: int = 262_144
 

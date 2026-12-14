@@ -113,6 +113,11 @@ def verify_solver_abi_against_schema(require_dll: bool = True) -> Dict[str, Any]
         SolverPhase5aElectrolyzerConfigC,
         SolverPhase5aMhdConfigC,
     )
+    from backend.solver.phase5c_mfg_visco_dem import (
+        SolverPhase5cDemQmomConfigC,
+        SolverPhase5cLpbfConfigC,
+        SolverPhase5cViscoConfigC,
+    )
     from backend.solver.multiphase_vof import SolverVofConfigC
     from backend.solver.radiation_cht import SolverChtConfigC, SolverRadiationConfigC
     from backend.solver.solid_fsi import SolverFsiConfigC, SolverSolidConfigC
@@ -151,6 +156,9 @@ def verify_solver_abi_against_schema(require_dll: bool = True) -> Dict[str, Any]
         "SolverPhase5aMhdConfigC": SolverPhase5aMhdConfigC,
         "SolverPhase5aBatteryConfigC": SolverPhase5aBatteryConfigC,
         "SolverPhase5aElectrolyzerConfigC": SolverPhase5aElectrolyzerConfigC,
+        "SolverPhase5cLpbfConfigC": SolverPhase5cLpbfConfigC,
+        "SolverPhase5cViscoConfigC": SolverPhase5cViscoConfigC,
+        "SolverPhase5cDemQmomConfigC": SolverPhase5cDemQmomConfigC,
     }
 
     for sname, sdef in schema["solver_struct"].items():

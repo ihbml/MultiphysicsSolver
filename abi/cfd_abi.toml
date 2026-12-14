@@ -498,3 +498,73 @@ fields = [
   ["gdl_porosity", "f64", 80],
   ["gdl_permeability_m2", "f64", 88],
 ]
+
+[solver_struct.SolverPhase5cLpbfConfigC]
+size = 160
+fields = [
+  ["interface_scheme", "i32", 0],
+  ["max_ray_bounces", "i32", 4],
+  ["n_rays", "i32", 8],
+  ["n_steps", "i32", 12],
+  ["dt", "f64", 16],
+  ["rho_metal", "f64", 24],
+  ["cp_metal", "f64", 32],
+  ["k_metal", "f64", 40],
+  ["mu_metal", "f64", 48],
+  ["latent_heat", "f64", 56],
+  ["t_solidus", "f64", 64],
+  ["t_liquidus", "f64", 72],
+  ["mush_coeff", "f64", 80],
+  ["sigma0", "f64", 88],
+  ["dsigma_dt", "f64", 96],
+  ["t_boil", "f64", 104],
+  ["recoil_factor", "f64", 112],
+  ["opt_n", "f64", 120],
+  ["opt_k", "f64", 128],
+  ["laser_power_w", "f64", 136],
+  ["laser_radius_m", "f64", 144],
+  ["wall_t_k", "f64", 152],
+]
+
+[solver_struct.SolverPhase5cViscoConfigC]
+size = 112
+fields = [
+  ["elastic_model", "i32", 0],
+  ["viscosity_model", "i32", 4],
+  ["high_order_entropy", "i32", 8],
+  ["n_steps", "i32", 12],
+  ["dt", "f64", 16],
+  ["rho", "f64", 24],
+  ["lambda_relax", "f64", 32],
+  ["eta_polymer", "f64", 40],
+  ["mobility_alpha", "f64", 48],
+  ["extensibility_eps", "f64", 56],
+  ["mu_solvent", "f64", 64],
+  ["mu_inf", "f64", 72],
+  ["yield_stress", "f64", 80],
+  ["power_index", "f64", 88],
+  ["devss_gamma", "f64", 96],
+  ["grad_p", "f64", 104],
+]
+
+[solver_struct.SolverPhase5cDemQmomConfigC]
+size = 120
+fields = [
+  ["drag_model", "i32", 0],
+  ["n_steps", "i32", 4],
+  ["qmom_nodes", "i32", 8],
+  ["enable_eqmom", "i32", 12],
+  ["dt", "f64", 16],
+  ["young_eff", "f64", 24],
+  ["shear_eff", "f64", 32],
+  ["restitution", "f64", 40],
+  ["friction", "f64", 48],
+  ["rolling_angle", "f64", 56],
+  ["rho_gas", "f64", 64],
+  ["mu_gas", "f64", 72],
+  ["gravity_z", "f64", 80],
+  ["coalescence_rate", "f64", 88],
+  ["breakup_rate", "f64", 96],
+  ["daughter_vol_frac", "f64", 104],
+  ["log_variance", "f64", 112],
+]
