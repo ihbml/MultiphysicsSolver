@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(cfd_solver_native LANGUAGES CXX)
 
 option(CFD_ENABLE_CUDA "Enable optional CUDA 4-quadrant FVM backend" OFF)
+option(CFD_ENABLE_MPI "Enable optional MPI-4.0/3.1 distributed HPC backend" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -54,6 +55,7 @@ set(SOLVER_SOURCES
     src/phase5a_em_electrochem_solver.cpp
     src/phase5c_mfg_visco_dem_solver.cpp
     src/phase5d_special_physics_solver.cpp
+    src/mpi_hpc_layer.cpp
 )
 
 if(CFD_ENABLE_CUDA)
@@ -68,12 +70,21 @@ if(CFD_ENABLE_CUDA)
     endif()
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-    list(APPEND SOLVER_SOURCES cuda/fvm_cuda_kernels.cu cuda/fvm_gpu_precond.cu cuda/fvm_radiation_cuda.cu cuda/fvm_phase5a_cuda.cu cuda/fvm_phase5c_cuda.cu cuda/fvm_phase5d_cuda.cu)
+    list(APPEND SOLVER_SOURCES cuda/fvm_cuda_kernels.cu cuda/fvm_gpu_precond.cu cuda/fvm_radiation_cuda.cu cuda/fvm_phase5a_cuda.cu cuda/fvm_phase5c_cuda.cu cuda/fvm_phase5d_cuda.cu cuda/fvm_gpu_ipc_cuda.cu)
+endif()
+
+if(CFD_ENABLE_MPI)
+    find_package(MPI REQUIRED COMPONENTS CXX)
 endif()
 
 add_library(cfd_solver_native SHARED ${SOLVER_SOURCES})
 
 target_link_libraries(cfd_solver_native PRIVATE OpenMP::OpenMP_CXX)
+
+if(CFD_ENABLE_MPI)
+    target_compile_definitions(cfd_solver_native PRIVATE CFD_ENABLE_MPI=1)
+    target_link_libraries(cfd_solver_native PRIVATE MPI::MPI_CXX)
+endif()
 
 if(CFD_ENABLE_CUDA)
     target_compile_definitions(cfd_solver_native PRIVATE CFD_ENABLE_CUDA=1)

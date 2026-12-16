@@ -614,6 +614,7 @@ CFD_SOLVER_API int32_t cfd_solver_verify_gpu_radiation_parity(
 #include "cfd_solver_phase5a_abi.h"
 #include "cfd_solver_phase5c_abi.h"
 #include "cfd_solver_phase5d_abi.h"
+#include "cfd_solver_phase5e_abi.h"
 
 #ifdef __cplusplus
 }

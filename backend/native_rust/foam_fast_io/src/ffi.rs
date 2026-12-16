@@ -2,8 +2,9 @@
 
 use crate::mesh::FoamMesh;
 use crate::parser::load_poly_mesh;
+use crate::shm_slab::{ShmSlabPool, SlabLeaseHandle};
 use std::cell::RefCell;
-use std::ffi::{CStr, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -354,6 +355,259 @@ pub unsafe extern "C" fn foam_mesh_get_patch_info(
         0
     }))
     .unwrap_or(-99)
+}
+
+// =============================================================================
+// CFDFLD04 Variable-Size Zero-Copy SHM Slab Pool C-ABI (`foam_shm_slab_*`)
+// =============================================================================
+
+#[repr(C)]
+pub struct FoamSlabLeaseInfo {
+    pub seq: u64,
+    pub step_id: u64,
+    pub sim_time: f64,
+    pub extent_offset: u64,
+    pub extent_len: u64,
+    pub payload_len: u64,
+    pub data_ptr: *const u8,
+    pub desc_idx: u32,
+    pub lease_slot: u32,
+    pub num_fields: u32,
+    pub flags: u32,
+    pub crc32c: u32,
+    pub active_readers: u32,
+}
+
+#[repr(C)]
+pub struct FoamSlabStats {
+    pub pool_bytes: u64,
+    pub latest_seq: u64,
+    pub total_published: u64,
+    pub total_bytes_published: u64,
+    pub active_extents: u32,
+    pub reclaimed_leases: u32,
+    pub used_bytes: u64,
+    pub free_bytes: u64,
+}
+
+#[inline]
+unsafe fn write_lease_info(out: *mut FoamSlabLeaseInfo, h: SlabLeaseHandle) {
+    *out = FoamSlabLeaseInfo {
+        seq: h.seq, step_id: h.step_id, sim_time: h.sim_time,
+        extent_offset: h.extent_offset, extent_len: h.extent_len, payload_len: h.payload_len,
+        data_ptr: h.data_ptr, desc_idx: h.desc_idx, lease_slot: h.lease_slot,
+        num_fields: h.num_fields as u32, flags: h.flags as u32,
+        crc32c: h.crc32c, active_readers: h.active_readers,
+    };
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_create(name_utf8: *const c_char, pool_bytes: u64) -> *mut c_void {
+    catch_unwind(AssertUnwindSafe(|| {
+        if name_utf8.is_null() { set_last_error("null name"); return std::ptr::null_mut(); }
+        let Ok(name) = CStr::from_ptr(name_utf8).to_str() else { set_last_error("invalid UTF-8"); return std::ptr::null_mut(); };
+        match ShmSlabPool::create(name, pool_bytes as usize) {
+            Ok(p) => Box::into_raw(Box::new(p)) as *mut c_void,
+            Err(e) => { set_last_error(e); std::ptr::null_mut() }
+        }
+    })).unwrap_or_else(|_| { set_last_error("Panic in foam_shm_slab_create"); std::ptr::null_mut() })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_open(name_utf8: *const c_char) -> *mut c_void {
+    catch_unwind(AssertUnwindSafe(|| {
+        if name_utf8.is_null() { set_last_error("null name"); return std::ptr::null_mut(); }
+        let Ok(name) = CStr::from_ptr(name_utf8).to_str() else { set_last_error("invalid UTF-8"); return std::ptr::null_mut(); };
+        match ShmSlabPool::open(name) {
+            Ok(p) => Box::into_raw(Box::new(p)) as *mut c_void,
+            Err(e) => { set_last_error(e); std::ptr::null_mut() }
+        }
+    })).unwrap_or_else(|_| { set_last_error("Panic in foam_shm_slab_open"); std::ptr::null_mut() })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_close(handle: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !handle.is_null() { drop(Box::from_raw(handle as *mut ShmSlabPool)); }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_publish_bytes(
+    handle: *mut c_void, step_id: u64, sim_time: f64, flags: u32,
+    data: *const u8, len: u64, out_seq: *mut u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || (len > 0 && data.is_null()) { set_last_error("null pointer"); return -1; }
+        let slice = if len == 0 { &[][..] } else { std::slice::from_raw_parts(data, len as usize) };
+        match (&mut *(handle as *mut ShmSlabPool)).publish_bytes(step_id, sim_time, (flags & 0xFFFF) as u16, slice) {
+            Ok(seq) => { if !out_seq.is_null() { *out_seq = seq; } 0 }
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_begin_fields(
+    handle: *mut c_void, step_id: u64, sim_time: f64, flags: u32,
+    total_payload_bytes: u64, num_fields: u32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() { set_last_error("null handle"); return -1; }
+        let pool = &mut *(handle as *mut ShmSlabPool);
+        match pool.begin_fields(step_id, sim_time, (flags & 0xFFFF) as u16, total_payload_bytes as usize, num_fields as usize) {
+            Ok(di) => di as i32,
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_write_field(
+    handle: *mut c_void, desc_idx: i32, field_idx: u32, name_utf8: *const c_char,
+    dtype: u32, components: u32, count: u64, data: *const u8, byte_len: u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || name_utf8.is_null() || desc_idx < 0 || (byte_len > 0 && data.is_null()) {
+            set_last_error("invalid argument");
+            return -1;
+        }
+        let Ok(name) = CStr::from_ptr(name_utf8).to_str() else { set_last_error("invalid UTF-8"); return -1; };
+        let slice = if byte_len == 0 { &[][..] } else { std::slice::from_raw_parts(data, byte_len as usize) };
+        match (&mut *(handle as *mut ShmSlabPool)).write_field(desc_idx as usize, field_idx as usize, name, dtype, components, count, slice) {
+            Ok(()) => 0,
+            Err(e) => { set_last_error(e); -3 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_commit_fields(handle: *mut c_void, desc_idx: i32, out_seq: *mut u64) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || desc_idx < 0 { set_last_error("invalid argument"); return -1; }
+        match (&mut *(handle as *mut ShmSlabPool)).commit_fields(desc_idx as usize) {
+            Ok(seq) => { if !out_seq.is_null() { *out_seq = seq; } 0 }
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_wait_for_next(
+    handle: *const c_void, last_seq: u64, timeout_ms: u32, out_seq: *mut u64,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() { set_last_error("null handle"); return -1; }
+        match (&*(handle as *const ShmSlabPool)).wait_for_next(last_seq, timeout_ms) {
+            Ok(Some(seq)) => { if !out_seq.is_null() { *out_seq = seq; } 0 }
+            Ok(None) => 1,
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_acquire_latest(handle: *const c_void, out_info: *mut FoamSlabLeaseInfo) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_info.is_null() { set_last_error("null pointer"); return -1; }
+        match (&*(handle as *const ShmSlabPool)).acquire_latest() {
+            Ok(Some(info)) => { write_lease_info(out_info, info); 0 }
+            Ok(None) => 1,
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_acquire_seq(handle: *const c_void, target_seq: u64, out_info: *mut FoamSlabLeaseInfo) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_info.is_null() { set_last_error("null pointer"); return -1; }
+        match (&*(handle as *const ShmSlabPool)).acquire_seq(target_seq) {
+            Ok(Some(info)) => { write_lease_info(out_info, info); 0 }
+            Ok(None) => 1,
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_release_lease(handle: *const c_void, lease_slot: u32, desc_idx: u32) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() { return -1; }
+        match (&*(handle as *const ShmSlabPool)).release_lease(lease_slot, desc_idx) {
+            Ok(()) => 0,
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_verify_lease_crc(handle: *const c_void, desc_idx: u32) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() { return -1; }
+        match (&*(handle as *const ShmSlabPool)).verify_desc_crc(desc_idx as usize) {
+            Ok(true) => 0,
+            Ok(false) => -5,
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_lease_field_info(
+    handle: *const c_void, desc_idx: u32, field_idx: u32,
+    name_buf: *mut c_char, name_cap: u64, out_dtype: *mut u32,
+    out_components: *mut u32, out_count: *mut u64, out_byte_len: *mut u64, out_ptr: *mut *const u8,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() { return -1; }
+        match (&*(handle as *const ShmSlabPool)).field_view(desc_idx as usize, field_idx as usize) {
+            Ok(fv) => {
+                if !name_buf.is_null() && name_cap > 0 {
+                    let bytes = fv.name.as_bytes();
+                    let n = bytes.len().min((name_cap as usize).saturating_sub(1));
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), name_buf as *mut u8, n);
+                    *(name_buf as *mut u8).add(n) = 0;
+                }
+                if !out_dtype.is_null() { *out_dtype = fv.dtype; }
+                if !out_components.is_null() { *out_components = fv.components; }
+                if !out_count.is_null() { *out_count = fv.count; }
+                if !out_byte_len.is_null() { *out_byte_len = fv.byte_len; }
+                if !out_ptr.is_null() { *out_ptr = fv.data_ptr; }
+                0
+            }
+            Err(e) => { set_last_error(e); -2 }
+        }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_reclaim_dead(handle: *const c_void) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() { -1 } else { (&*(handle as *const ShmSlabPool)).reclaim_dead_readers() as i32 }
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_stats(handle: *const c_void, out_stats: *mut FoamSlabStats) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || out_stats.is_null() { return -1; }
+        let s = (&*(handle as *const ShmSlabPool)).stats();
+        *out_stats = FoamSlabStats {
+            pool_bytes: s.pool_bytes, latest_seq: s.latest_seq,
+            total_published: s.total_published, total_bytes_published: s.total_bytes_published,
+            active_extents: s.active_extents, reclaimed_leases: s.reclaimed_leases,
+            used_bytes: s.used_bytes, free_bytes: s.free_bytes,
+        };
+        0
+    })).unwrap_or(-99)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn foam_shm_slab_desc_refcount(handle: *const c_void, desc_idx: u32) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() { -1 } else { (&*(handle as *const ShmSlabPool)).count_live_readers(desc_idx as usize) as i32 }
+    })).unwrap_or(-99)
 }
 
 #[cfg(test)]

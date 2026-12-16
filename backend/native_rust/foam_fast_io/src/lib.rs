@@ -8,6 +8,7 @@ pub mod mphys;
 pub mod parser;
 pub mod shm_os;
 pub mod shm_ring;
+pub mod shm_slab;
 pub mod spmc_ring;
 
 pub use fields::{
