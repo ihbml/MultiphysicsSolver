@@ -531,6 +531,77 @@ inline SolveReport solve_fgmres_amg(
     return out;
 }
 
+inline SolveReport solve_sym_gs(
+    const CSR<double>& a,
+    const std::vector<double>& b,
+    double tol = 1e-8,
+    int max_iters = 20,
+    const std::vector<double>* x_init = nullptr,
+    double rel_drop = 0.1
+) {
+    const int n = a.n;
+    SolveReport out;
+    out.x = x_init ? *x_init : std::vector<double>(static_cast<size_t>(n), 0.0);
+    std::vector<double> inv_d(static_cast<size_t>(n), 1.0);
+    for (int i = 0; i < n; ++i) {
+        for (int k = a.row[static_cast<size_t>(i)]; k < a.row[static_cast<size_t>(i) + 1]; ++k) {
+            if (a.col[static_cast<size_t>(k)] == i) {
+                const double d = a.val[static_cast<size_t>(k)];
+                if (std::abs(d) > 1e-30) inv_d[static_cast<size_t>(i)] = 1.0 / d;
+                break;
+            }
+        }
+    }
+    const double b_norm = std::max(tree_norm(b), 1e-30);
+    std::vector<double> ax(static_cast<size_t>(n), 0.0);
+    auto calc_rnorm = [&]() -> double {
+        a.multiply_into(out.x, ax);
+        double s = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double ri = b[static_cast<size_t>(i)] - ax[static_cast<size_t>(i)];
+            s += ri * ri;
+        }
+        return std::sqrt(s);
+    };
+    const double r0 = calc_rnorm();
+    const double target = std::max(tol * b_norm, (rel_drop > 0.0) ? (rel_drop * r0) : 0.0);
+    if (r0 <= tol * b_norm) {
+        out.converged = true;
+        return out;
+    }
+    for (int it = 1; it <= max_iters; ++it) {
+        for (int i = 0; i < n; ++i) {
+            double s = b[static_cast<size_t>(i)];
+            const int r_beg = a.row[static_cast<size_t>(i)];
+            const int r_end = a.row[static_cast<size_t>(i) + 1];
+            for (int k = r_beg; k < r_end; ++k) {
+                const int j = a.col[static_cast<size_t>(k)];
+                if (j != i) s -= a.val[static_cast<size_t>(k)] * out.x[static_cast<size_t>(j)];
+            }
+            out.x[static_cast<size_t>(i)] = s * inv_d[static_cast<size_t>(i)];
+        }
+        for (int i = n - 1; i >= 0; --i) {
+            double s = b[static_cast<size_t>(i)];
+            const int r_beg = a.row[static_cast<size_t>(i)];
+            const int r_end = a.row[static_cast<size_t>(i) + 1];
+            for (int k = r_beg; k < r_end; ++k) {
+                const int j = a.col[static_cast<size_t>(k)];
+                if (j != i) s -= a.val[static_cast<size_t>(k)] * out.x[static_cast<size_t>(j)];
+            }
+            out.x[static_cast<size_t>(i)] = s * inv_d[static_cast<size_t>(i)];
+        }
+        out.iterations = it;
+        if (it == 1 || (it % 2 == 0) || it == max_iters) {
+            const double rn = calc_rnorm();
+            if (rn <= target) {
+                out.converged = true;
+                break;
+            }
+        }
+    }
+    return out;
+}
+
 inline SolveReport solve_pressure_system(
     const CSR<double>& a,
     const std::vector<double>& b,

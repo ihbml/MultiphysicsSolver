@@ -204,14 +204,15 @@ int32_t run_flow_ex_impl(
 
     const bool is_simple = (cfg.coupling_mode == SOLVER_MODE_SIMPLE);
     const bool fast_simple = is_simple && (n_cells >= 512);
-    const double mom_rel_drop = fast_simple ? 0.05 : 0.0;
-    const int mom_max_it = fast_simple ? 35 : 400;
-    const double p_rel_drop = fast_simple ? 0.02 : 0.0;
-    const int p_max_it = fast_simple ? 50 : 250;
+    const double mom_rel_drop = fast_simple ? 0.1 : 0.0;
+    const int mom_max_it = fast_simple ? 25 : 400;
+    const double p_rel_drop = fast_simple ? 0.1 : 0.0;
+    const int p_max_it = fast_simple ? 40 : 250;
     linear::CSR<double> mom_mat = sparsity.create_zero_matrix();
     std::vector<double> mom_rhs(nc, 0.0);
     linear::CSR<double> pmat = sparsity.create_zero_matrix();
     std::vector<double> prhs(nc, 0.0);
+    linear::CSR<double> turb_mat = sparsity.create_zero_matrix();
     std::vector<Vec3> u_bar_curr(nf);
     std::unique_ptr<linear::AMG> cached_p_amg;
 
@@ -364,20 +365,21 @@ int32_t run_flow_ex_impl(
                             diag_unrel += diff + std::max(mf, 0.0);
                             mat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(diff + std::max(-mf, 0.0));
 
-                            // Bounded 2nd-order linear deferred correction for convection
+                            // Bounded 2nd-order linearUpwind deferred correction for convection
+                            const auto& g_vec_f = (comp == 0) ? gux : (comp == 1 ? guy : guz);
                             {
                                 const auto& u_prev_c = *vel_prev_ptrs[comp];
                                 const double u_p = u_prev_c[static_cast<size_t>(pn)];
                                 const double u_n = u_prev_c[static_cast<size_t>(nb)];
                                 const double m_orig = face_mass[sf];
+                                const int64_t upw = (m_orig >= 0.0) ? pn : nb;
                                 const double u_upw = (m_orig >= 0.0) ? u_p : u_n;
-                                const double u_lin = (1.0 - beta) * u_p + beta * u_n;
-                                const double u_ho = std::clamp(u_lin, std::min(u_p, u_n), std::max(u_p, u_n));
-                                b_i -= sgn * m_orig * 0.75 * (u_ho - u_upw);
+                                const double u_lu = u_upw + dot(g_vec_f[static_cast<size_t>(upw)], mesh.fcenter(f) - mesh.cell(upw));
+                                const double u_ho = std::clamp(u_lu, std::min(u_p, u_n), std::max(u_p, u_n));
+                                b_i -= sgn * m_orig * (u_ho - u_upw);
                             }
 
                             // Non-orthogonal + Skewness correction (and implicit_wls balanced defect)
-                            const auto& g_vec_f = (comp == 0) ? gux : (comp == 1 ? guy : guz);
                             const Vec3 gf = g_vec_f[pn] * (1.0 - beta) + g_vec_f[nb] * beta;
                             b_i += sgn * mu_f * dot(gf, face_k_corr(mesh, f));
                             if (implicit_wls && af_eff > mesh.faces.alpha[sf]) {
@@ -404,7 +406,12 @@ int32_t run_flow_ex_impl(
                             const int32_t pi = mesh.faces.patch_idx[sf];
                             const auto bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
                             const double mf = sgn * face_mass[sf];
-                            const double diff = mu_eff[si] * mesh.faces.alpha[sf];
+                            const bool use_wf_face = (bt == BC_WALL_NOSLIP || bt == BC_MOVING_WALL) &&
+                                                     tbuf.is_wall_cell[si] &&
+                                                     (tcfg.wall_law == WALL_LAW_SPALDING_ALL_YPLUS) &&
+                                                     (tcfg.model != TURB_LAMINAR);
+                            const double mu_bnd = use_wf_face ? (mu_lam[si] + tbuf.wall_mu_t[si]) : mu_eff[si];
+                            const double diff = mu_bnd * mesh.faces.alpha[sf];
                             if (bt == BC_INLET_VELOCITY) {
                                 const double ubc = pm.patches[static_cast<size_t>(pi)].u_val[comp];
                                 diag_unrel += diff;
@@ -452,7 +459,8 @@ int32_t run_flow_ex_impl(
 
         // 3. PISO/SIMPLE All-Mach MPV Pressure-Correction Loop (Casulli-Zanolli psi term when psi > 0)
         for (int pass = 0; pass < n_piso; ++pass) {
-            const auto gp_now = compute_p_grad(p);
+            const std::vector<Vec3> gp_pass = (pass == 0) ? std::vector<Vec3>{} : compute_p_grad(p);
+            const std::vector<Vec3>& gp_now = (pass == 0) ? gp : gp_pass;
 
             std::atomic<bool> rc_failed{false};
             #pragma omp parallel for schedule(static) if (n_faces > 2048)
@@ -561,7 +569,7 @@ int32_t run_flow_ex_impl(
             }
             if (pmat_failed.load()) throw std::runtime_error("OpenMP failure in pmat assembly");
 
-            if (!cached_p_amg || (pass == 0 && (outer % 5 == 0))) {
+            if (!cached_p_amg || (pass == 0 && (outer == 5 || outer == 20 || (outer > 0 && outer % 50 == 0)))) {
                 cached_p_amg = std::make_unique<linear::AMG>(pmat);
             }
             const auto prep = dispatch_linear_solve(
@@ -615,7 +623,7 @@ int32_t run_flow_ex_impl(
         turb::solve_turbulence_equations_step(
             mesh, sparsity, pm, region, face_mass, tbuf, tcfg,
             k_init, w_init, nu_init, alpha_tb, dt_safe, has_transient, rho_cell,
-            tb1_old_n, tb2_old_n, turb1, turb2, turb_extra, cfg, exec_cfg, total_lin_iters
+            tb1_old_n, tb2_old_n, turb1, turb2, turb_extra, cfg, exec_cfg, total_lin_iters, &turb_mat
         );
 
         // 5. Optional Energy Equation (including Dp/Dt + tau : grad(u) + Jayatilleke thermal wall law)

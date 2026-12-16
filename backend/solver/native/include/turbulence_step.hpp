@@ -79,7 +79,7 @@ struct TurbulenceExtraState {
 };
 
 struct TurbulenceStepBuffers {
-    std::vector<double> wall_omega_val, wall_eps_val, wall_mu_t, wall_h_eff;
+    std::vector<double> wall_omega_val, wall_eps_val, wall_k_prod, wall_mu_t, wall_h_eff;
     std::vector<uint8_t> is_wall_cell;
     std::vector<double> tb1_diag, tb1_rhs, tb1_diff, tb2_diag, tb2_rhs, tb2_diff;
     std::vector<double> tb3_diag, tb3_rhs, tb3_diff, tb4_diag, tb4_rhs, tb4_diff;
@@ -149,6 +149,7 @@ inline void evaluate_turbulence_step(
     const size_t nc = static_cast<size_t>(mesh.n_cells);
     buf.wall_omega_val.assign(nc, w_init);
     buf.wall_eps_val.assign(nc, std::max(0.09 * 1e-3 * w_init, 1e-4));
+    buf.wall_k_prod.assign(nc, 0.0);
     buf.wall_mu_t.assign(nc, 0.0);
     buf.wall_h_eff.assign(nc, 0.0);
     buf.is_wall_cell.assign(nc, 0);
@@ -159,7 +160,7 @@ inline void evaluate_turbulence_step(
         evaluate_wall_law_cells(
             mesh, pm, region, ux, uy, uz, temp, rho_cell, mu_lam, cp_cell, kap_base,
             tcfg.pr_t, buf.wall_omega_val, buf.wall_mu_t, buf.wall_h_eff, buf.is_wall_cell,
-            &buf.wall_eps_val, is_sa ? nullptr : &turb1, c_mu_wall
+            &buf.wall_eps_val, is_sa ? nullptr : &turb1, c_mu_wall, &buf.wall_k_prod
         );
     }
 
@@ -237,12 +238,12 @@ inline void evaluate_turbulence_step(
             mu_t[i] = rs.mu_t;
             buf.tb1_rhs[i] = rs.rhs_1; buf.tb1_diag[i] = rs.diag_1; buf.tb1_diff[i] = rs.diff_1;
         } else if (tcfg.model == TURB_REALIZABLE_KE || tcfg.model == TURB_STANDARD_KE || tcfg.model == TURB_RNG_KE) {
-            const double eps_eval = (buf.is_wall_cell[i] && tcfg.wall_law == WALL_LAW_SPALDING_ALL_YPLUS)
-                ? std::max(turb2[i], buf.wall_eps_val[i])
-                : turb2[i];
+            const bool use_ke_wf = (buf.is_wall_cell[i] && tcfg.wall_law == WALL_LAW_SPALDING_ALL_YPLUS);
+            const double eps_eval = use_ke_wf ? buf.wall_eps_val[i] : turb2[i];
             const auto rs = eval_ke_family(tcfg, rho_cell[i], mu_rh, turb1[i], eps_eval, gd, om_mag, c_snd[i], mesh.volume[i]);
             mu_t[i] = rs.mu_t;
-            buf.tb1_rhs[i] = rs.rhs_1; buf.tb1_diag[i] = rs.diag_1; buf.tb1_diff[i] = rs.diff_1;
+            buf.tb1_rhs[i] = use_ke_wf ? (buf.wall_k_prod[i] * mesh.volume[i]) : rs.rhs_1;
+            buf.tb1_diag[i] = rs.diag_1; buf.tb1_diff[i] = rs.diff_1;
             buf.tb2_rhs[i] = rs.rhs_2; buf.tb2_diag[i] = rs.diag_2; buf.tb2_diff[i] = rs.diff_2;
         } else if (tcfg.model == TURB_TRANSITION_KKL_OMEGA) {
             const auto t3 = eval_transition_kkl_omega(rho_cell[i], mu_rh, turb1[i], ts.kl[i], turb2[i], wall_dist[i], gd, om_mag, d_sqrt_kt[i], d_sqrt_kl[i], mesh.volume[i]);
@@ -301,7 +302,7 @@ inline void evaluate_turbulence_step(
             buf.tb2_rhs[i] = rs.rhs_2; buf.tb2_diag[i] = rs.diag_2; buf.tb2_diff[i] = rs.diff_2;
         }
 
-        if (buf.is_wall_cell[i]) mu_t[i] = buf.wall_mu_t[i];
+        if (buf.is_wall_cell[i] && !is_k_epsilon_or_rsm(tcfg.model)) mu_t[i] = buf.wall_mu_t[i];
         mu_eff[i] = mu_rh + mu_t[i];
         if (need_qcr) {
             const SymTensor6 qcr = eval_qcr_aniso_stress(mu_t[i], tcfg.qcr_c_cr1, gux[i], guy[i], guz[i]);
@@ -358,36 +359,37 @@ inline void solve_turbulence_equations_step(
     TurbulenceExtraState& ts,
     const SolverConfigC& cfg,
     const SolverExecConfigC* exec_cfg,
-    int& total_lin_iters
+    int& total_lin_iters,
+    linear::CSR<double>* work_mat = nullptr
 ) {
     const int32_t m = tcfg.model;
     const bool wall_dir = (tcfg.wall_law == WALL_LAW_SPALDING_ALL_YPLUS);
     const std::vector<double> zero_w(static_cast<size_t>(mesh.n_cells), 0.0);
 
     if (m == TURB_SA_NOFT2 || m == TURB_SA_IDDES) {
-        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb1_diff, buf.tb1_diag, buf.tb1_rhs, zero_w, true, nu_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 0.0, total_lin_iters);
+        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb1_diff, buf.tb1_diag, buf.tb1_rhs, zero_w, true, nu_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 0.0, total_lin_iters, false, nullptr, work_mat);
         return;
     }
     if (is_omega_two_eq(m)) {
-        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb1_diff, buf.tb1_diag, buf.tb1_rhs, buf.wall_omega_val, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters);
-        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb2_diff, buf.tb2_diag, buf.tb2_rhs, buf.wall_omega_val, wall_dir, w_init, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-6, total_lin_iters);
+        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb1_diff, buf.tb1_diag, buf.tb1_rhs, buf.wall_omega_val, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters, false, nullptr, work_mat);
+        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb2_diff, buf.tb2_diag, buf.tb2_rhs, buf.wall_omega_val, wall_dir, w_init, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-6, total_lin_iters, false, nullptr, work_mat);
         if (m == TURB_TRANSITION_SST_4EQN) {
-            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb3_diff, buf.tb3_diag, buf.tb3_rhs, zero_w, false, 1.0, alpha_tb, dt_safe, has_transient, rho_cell, ts.gamma_old_n, ts.gamma_int, cfg, exec_cfg, 0.0, total_lin_iters);
+            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb3_diff, buf.tb3_diag, buf.tb3_rhs, zero_w, false, 1.0, alpha_tb, dt_safe, has_transient, rho_cell, ts.gamma_old_n, ts.gamma_int, cfg, exec_cfg, 0.0, total_lin_iters, false, nullptr, work_mat);
             for (double& g : ts.gamma_int) g = std::clamp(g, 0.0, 1.0);
-            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb4_diff, buf.tb4_diag, buf.tb4_rhs, zero_w, false, 500.0, alpha_tb, dt_safe, has_transient, rho_cell, ts.re_thetat_old_n, ts.re_thetat, cfg, exec_cfg, 20.0, total_lin_iters);
+            solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb4_diff, buf.tb4_diag, buf.tb4_rhs, zero_w, false, 500.0, alpha_tb, dt_safe, has_transient, rho_cell, ts.re_thetat_old_n, ts.re_thetat, cfg, exec_cfg, 20.0, total_lin_iters, false, nullptr, work_mat);
         }
         return;
     }
     if (m == TURB_TRANSITION_KKL_OMEGA) {
-        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb1_diff, buf.tb1_diag, buf.tb1_rhs, zero_w, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters);
-        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb3_diff, buf.tb3_diag, buf.tb3_rhs, zero_w, false, 0.5 * k_init, alpha_tb, dt_safe, has_transient, rho_cell, ts.kl_old_n, ts.kl, cfg, exec_cfg, 1e-12, total_lin_iters);
-        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb2_diff, buf.tb2_diag, buf.tb2_rhs, buf.wall_omega_val, wall_dir, w_init, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-6, total_lin_iters);
+        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb1_diff, buf.tb1_diag, buf.tb1_rhs, zero_w, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters, false, nullptr, work_mat);
+        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb3_diff, buf.tb3_diag, buf.tb3_rhs, zero_w, false, 0.5 * k_init, alpha_tb, dt_safe, has_transient, rho_cell, ts.kl_old_n, ts.kl, cfg, exec_cfg, 1e-12, total_lin_iters, false, nullptr, work_mat);
+        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb2_diff, buf.tb2_diag, buf.tb2_rhs, buf.wall_omega_val, wall_dir, w_init, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-6, total_lin_iters, false, nullptr, work_mat);
         return;
     }
     if (m == TURB_REALIZABLE_KE || m == TURB_STANDARD_KE || m == TURB_RNG_KE) {
         const double eps_in = std::max(0.09 * k_init * w_init, 1e-4);
-        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb1_diff, buf.tb1_diag, buf.tb1_rhs, zero_w, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters);
-        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb2_diff, buf.tb2_diag, buf.tb2_rhs, buf.wall_eps_val, false, eps_in, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-8, total_lin_iters, wall_dir, &buf.is_wall_cell);
+        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb1_diff, buf.tb1_diag, buf.tb1_rhs, zero_w, false, k_init, alpha_tb, dt_safe, has_transient, rho_cell, tb1_old_n, turb1, cfg, exec_cfg, 1e-12, total_lin_iters, false, nullptr, work_mat);
+        solve_transport_scalar(mesh, sparsity, pm, region, face_mass, buf.tb2_diff, buf.tb2_diag, buf.tb2_rhs, buf.wall_eps_val, false, eps_in, alpha_tb, dt_safe, has_transient, rho_cell, tb2_old_n, turb2, cfg, exec_cfg, 1e-8, total_lin_iters, wall_dir, &buf.is_wall_cell, work_mat);
         return;
     }
     if (is_rsm_model(m)) {

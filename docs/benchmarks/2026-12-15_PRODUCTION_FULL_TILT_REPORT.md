@@ -107,3 +107,34 @@ Getestet über `full_tilt_production_2026_12_15.py`: CAD-Import → `SurfaceAudi
 - Production-NDJSON-Telemetrie: [full_tilt_production_2026_12_15.ndjson](file:///C:/Users/Ben%20Ludwig/.gemini/antigravity/brain/c7bed8d8-c604-439c-92d3-94f31630430e/scratch/full_tilt_production_2026_12_15.ndjson)
 - Live Google Colab Tesla T4 JSON: [colab_gpu_2026_12_15_log.json](file:///C:/Users/Ben%20Ludwig/.gemini/antigravity/brain/c7bed8d8-c604-439c-92d3-94f31630430e/scratch/colab_gpu_2026_12_15_log.json)
 - OpenFOAM v2606 Baseline (2026-12-11): [openfoam_head_to_head_log_2026_12_11_baseline.json](file:///C:/Users/Ben%20Ludwig/.gemini/antigravity/brain/c7bed8d8-c604-439c-92d3-94f31630430e/scratch/openfoam_head_to_head_log_2026_12_11_baseline.json)
+
+
+---
+
+## Post-Fix Addendum (2026-12-16): `simpleFoam/pitzDaily` 8/8 Quantitative PASS
+
+### Root Causes Fixed
+1. **Turbulence Wall Functions & Scalar Outflow (`turbulence_rans.hpp`, `turbulence_step.hpp`, `flow_ex_helpers.hpp`, `flow_solver_ex.cpp`):**
+   - Implemented Launder–Spalding / OpenFOAM `nutkWallFunction` + `epsilonWallFunction` + wall `k`-production (`wall_k_prod`) for `k-epsilon` when `wall_law=1`, applied `wall_mu_t` strictly on wall faces (no interior `mu_t` overwrite), and averaged multi-face corner wall cells.
+   - Fixed missing `BC_OUTLET_PRESSURE` convective outflow + Patankar `div_m` boundedness in `solve_transport_scalar`.
+   - Upgraded momentum deferred correction to bounded `linearUpwind`, wired `solve_sym_gs` into `dispatch_linear_solve`, cached AMG across outer iterations, and eliminated duplicate `compute_p_grad(p)` on `pass == 0`.
+2. **`BACKEND_AUTO` PCIe Overhead (`flow_ex_helpers.hpp`):**
+   - Raised the `BACKEND_AUTO` GPU dispatch threshold from `256` to `100,000` cells so small/medium meshes stay on 20-core CPU OpenMP instead of paying per-solve PCIe/GTX-1070 overhead (**4.8×–9×** wall-time speedup on `pitzDaily`).
+3. **Matched Wall-Law Config (`openfoam_head_to_head.py`):**
+   - Enabled `wall_law=1` (`WALL_LAW_SPALDING_ALL_YPLUS`) for `case_2_pitzdaily` to match OpenFOAM's `nutkWallFunction` + `epsilonWallFunction`, with hard quantitative gates (`U_L2 < 10%`, `U_max err < 5%`, `res_u < 1e-3`).
+
+### Vorher vs. Nachher (`simpleFoam/pitzDaily`, 12,225 cells, live WSL2 OpenFOAM v2606)
+
+| Metrik | Vorher (`PARTIAL`) | Nachher (`PASS`) | OpenFOAM v2606 Ref |
+| :--- | :---: | :---: | :---: |
+| **`U` L2-Fehler (zellweise)** | `54,24 %` | **`3,12 %`** | `0,00 %` |
+| **`U_max` [m/s] (Rel. Fehler)** | `12,679` (`23,87 %`) | **`10,162`** (**`0,72 %`**) | `10,236` |
+| **Druckbereich `p` [m²/s²]** | `[2,76; 109,17]` | **`[-7,29; 15,60]`** | `[-8,23; 14,41]` |
+| **Residuum `res_u`** | `1,04e-3` | **`1,26e-4`** | `< 1e-4` |
+| **Laufzeit (C++20 vs. OF)** | `29,91 s` | **`6,20 s`** (800 it) | `5,04 s` (300 it) |
+| **Head-to-Head Gesamtscore** | `7/8 PASS + 1 PARTIAL` | **`8/8 PASS`** (33 s gesamt) | — |
+
+### Verification
+- `.\.venv\Scripts\python.exe tools/dev.py build` → `cfd_mesher_native & cfd_solver_native Release (cuda=ON)` built & ABI verified in `6.0 s`.
+- Live WSL2 OpenFOAM v2606 8-Case Head-to-Head → **`8/8 PASS`** (`0` regressions on cases #1, #3–#8).
+- Modern Pytest Suite (`tests/test_solver_*.py`, `tests/test_optimization_phase4_*.py`, `tests/test_phase5*.py`, `tests/test_ipc_*.py` `-m "not wsl_openfoam"`) → **`125 passed`** in `22.50 s` (including new `test_p3a_standard_ke_wall_law_and_outlet_transport`).

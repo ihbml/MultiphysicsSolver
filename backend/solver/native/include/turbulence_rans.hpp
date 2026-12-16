@@ -100,19 +100,43 @@ inline AllYplusWallState eval_all_yplus_wall(
     const double ut = solve_utau_spalding(u_tan, y, nus);
     const double yp = ut * y / nus;
     const double tau_w = rhos * ut * ut;
-    const double nut_log = std::max(tau_w * y / (rhos * std::max(u_tan, 1e-15)) - nus, 0.0);
-    const double blend_vis = std::exp(-yp / 11.0);
-    const double mu_t_w = rhos * nut_log * (1.0 - blend_vis);
 
     const double omega_vis = 6.0 * nus / (0.075 * y * y);
     const double omega_log = ut / (std::sqrt(0.09) * 0.41 * y);
     const double omega_w = std::hypot(omega_vis, omega_log);
     const double cmu_s = (c_mu > 0.0) ? c_mu : 0.09;
-    const double k_wall = std::max(k_p, ut * ut / std::sqrt(cmu_s));
-    const double eps_vis = 2.0 * std::max(k_wall, 1e-12) * nus / (y * y);
-    const double eps_log = std::pow(cmu_s, 0.75) * std::pow(std::max(k_wall, 1e-12), 1.5) / (0.41 * y);
-    const double eps_w = std::hypot(eps_vis, eps_log);
-    const double k_prod = tau_w * ut / (rhos * 0.41 * std::max(yp * nus / std::max(ut, 1e-12), y));
+    constexpr double kappa = 0.41;
+    constexpr double E_wall = 9.8;
+    constexpr double y_plus_lam = 11.06;
+
+    double mu_t_w = 0.0;
+    double eps_w = 0.0;
+    double k_prod = 0.0;
+    if (k_p > 0.0) {
+        // Standard Launder-Spalding / OpenFOAM nutkWallFunction + epsilonWallFunction
+        const double k_s = std::max(k_p, 1e-12);
+        const double cmu25 = std::pow(cmu_s, 0.25);
+        const double cmu75 = std::pow(cmu_s, 0.75);
+        const double y_star = cmu25 * std::sqrt(k_s) * y / nus;
+        eps_w = cmu75 * std::pow(k_s, 1.5) / (kappa * y);
+        if (y_star > y_plus_lam) {
+            const double nut_w = nus * std::max(y_star * kappa / std::log(E_wall * y_star) - 1.0, 0.0);
+            mu_t_w = rhos * nut_w;
+            k_prod = rhos * (nut_w + nus) * (std::max(u_tan, 0.0) / y) * cmu25 * std::sqrt(k_s) / (kappa * y);
+        } else {
+            mu_t_w = 0.0;
+            k_prod = 0.0;
+        }
+    } else {
+        const double nut_log = std::max(tau_w * y / (rhos * std::max(u_tan, 1e-15)) - nus, 0.0);
+        const double blend_vis = std::exp(-yp / 11.0);
+        mu_t_w = rhos * nut_log * (1.0 - blend_vis);
+        const double k_wall = std::max(ut * ut / std::sqrt(cmu_s), 1e-12);
+        const double eps_vis = 2.0 * k_wall * nus / (y * y);
+        const double eps_log = std::pow(cmu_s, 0.75) * std::pow(k_wall, 1.5) / (kappa * y);
+        eps_w = std::hypot(eps_vis, eps_log);
+        k_prod = tau_w * ut / (rhos * kappa * std::max(yp * nus / std::max(ut, 1e-12), y));
+    }
     const double t_plus = kader_T_plus(yp, pr, pr_t);
     const double q_w = (t_plus > 0.0) ? (rhos * cp * ut * (T_p - T_w) / t_plus) : 0.0;
 

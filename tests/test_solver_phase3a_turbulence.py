@@ -180,6 +180,42 @@ def test_p3a_transition_3eqn_and_4eqn() -> None:
         assert np.max(np.abs(r_high_tu["turb"] - r_low_tu["turb"])) > 1e-4
 
 
+def test_p3a_standard_ke_wall_law_and_outlet_transport() -> None:
+    """Regression test: STANDARD_KE with wall_law=1 + BC_OUTLET_PRESSURE convective outflow stays bounded and accurate."""
+    mesh, patches = _make_backward_step_mesh(nx_in=6, nx_out=18, ny_step=6)
+    solver = ExtendedFVMSolver()
+    cfg = NativeSolverConfig(
+        coupling_mode=SolverCouplingMode.SIMPLE,
+        max_iters=120,
+        rho=1.0,
+        mu=1e-5,
+        tol_rel=1e-5,
+        alpha_u=0.7,
+        alpha_p=0.3,
+    )
+    tcfg = TurbulenceConfig(
+        model=SolverTurbulenceModel.STANDARD_KE,
+        wall_law=1,
+        k_inlet=0.375,
+        omega_inlet=14.855 / (0.09 * 0.375),
+    )
+    res = solver.solve_flow_ex(mesh, patches, cfg, exec_cfg=ExecConfig(backend_mode=1), turb_cfg=tcfg)
+    u = res["u"]
+    p = res["p"]
+    k = res["turb"][:, 0]
+    eps = res["turb"][:, 1]
+    assert np.all(np.isfinite(u)) and np.all(np.isfinite(p))
+    assert np.all(np.isfinite(k)) and np.all(np.isfinite(eps))
+    assert float(np.min(k)) >= 0.0 and float(np.max(k)) < 25.0
+    assert float(np.min(eps)) >= 0.0 and float(np.max(eps)) < 5e4
+    assert float(np.max(np.linalg.norm(u, axis=1))) < 15.0
+    # Verify convective outflow at outlet cells (k does not pile up at outlet)
+    x_max = float(np.max(mesh.cell_centres[:, 0]))
+    outlet_mask = mesh.cell_centres[:, 0] > (x_max - 0.1 * (x_max - float(np.min(mesh.cell_centres[:, 0]))))
+    assert float(np.mean(k[outlet_mask])) > 1e-4
+    assert float(np.max(k[outlet_mask])) < 10.0
+
+
 def test_p3a_abi_and_line_budget() -> None:
     """Verify ABI compatibility + < 800 lines per Phase 3A file."""
     assert verify_solver_abi_against_schema(require_dll=True)["native_checked"]

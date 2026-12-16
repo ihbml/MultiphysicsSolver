@@ -97,7 +97,7 @@ inline linear::SolveReport dispatch_linear_solve(
 
 #ifdef CFD_ENABLE_CUDA
     const bool try_gpu = (backend == BACKEND_CUDA_FP32_AMG || backend == BACKEND_CUDA_FP64 ||
-                          (backend == BACKEND_AUTO && mesh.n_cells >= 256));
+                          (backend == BACKEND_AUTO && mesh.n_cells >= 100000));
     if (try_gpu) {
         std::vector<double> diag(static_cast<size_t>(mesh.n_cells), 1.0);
         std::vector<double> a_on(static_cast<size_t>(mesh.n_faces), 0.0);
@@ -129,7 +129,7 @@ inline linear::SolveReport dispatch_linear_solve(
         );
         const double bnorm = std::max(tree_norm(rhs), 1e-30);
         const double rel_res = gpu_res / bnorm;
-        if (rc == CFD_SOLVER_OK && std::isfinite(rel_res) && rel_res <= std::max(tol_rel * 10.0, 1e-8)) {
+        if (rc == CFD_SOLVER_OK && std::isfinite(rel_res) && rel_res <= std::max({tol_rel * 10.0, 1e-8, rel_drop})) {
             linear::SolveReport rep{};
             rep.x = std::move(xg);
             rep.iterations = gpu_iters;
@@ -144,6 +144,11 @@ inline linear::SolveReport dispatch_linear_solve(
 
     if (is_pressure) {
         return linear::solve_pressure_system(mat, rhs, cfg.linear_solver, tol_rel, max_iters, cached_amg, rel_drop);
+    }
+    if (!cached_amg && rel_drop > 0.0) {
+        auto srep = linear::solve_sym_gs(mat, rhs, tol_rel, std::min(max_iters, 16), x_init, rel_drop);
+        if (srep.converged) return srep;
+        return linear::solve_bicgstab(mat, rhs, nullptr, tol_rel, max_iters, &srep.x, rel_drop);
     }
     return linear::solve_bicgstab(mat, rhs, cached_amg, tol_rel, max_iters, x_init, rel_drop);
 }
@@ -171,11 +176,14 @@ inline void solve_transport_scalar(
     double floor_val,
     int& lin_iters_acc,
     bool fix_wall_cell = false,
-    const std::vector<uint8_t>* is_wall_cell = nullptr
+    const std::vector<uint8_t>* is_wall_cell = nullptr,
+    linear::CSR<double>* work_mat = nullptr
 ) {
     const int64_t n_cells = mesh.n_cells;
     const size_t nc = static_cast<size_t>(n_cells);
-    linear::CSR<double> mat = sparsity.create_zero_matrix();
+    linear::CSR<double> local_mat;
+    linear::CSR<double>& mat = work_mat ? *work_mat : (local_mat = sparsity.create_zero_matrix());
+    if (work_mat) std::fill(mat.val.begin(), mat.val.end(), 0.0);
     std::vector<double> rhs(nc, 0.0);
 
     std::atomic<bool> failed{false};
@@ -195,8 +203,17 @@ inline void solve_transport_scalar(
                 continue;
             }
             const double v_i = std::max(mesh.volume[si], 1e-30);
+            double div_m_i = 0.0;
+            {
+                int64_t r0d = 0, r1d = 0;
+                mesh.cell_faces.row_bounds(i, r0d, r1d);
+                for (int64_t kd = r0d; kd < r1d; ++kd) {
+                    const size_t skd = static_cast<size_t>(kd);
+                    div_m_i += static_cast<double>(mesh.cell_faces.signs[skd]) * face_mass[static_cast<size_t>(mesh.cell_faces.faces[skd])];
+                }
+            }
             const double a_time = has_transient ? (rho_cell[si] * v_i / dt_safe) : 0.0;
-            double diag_raw = a_time + std::max(src_diag[si], 0.0);
+            double diag_raw = a_time + std::max(src_diag[si], 0.0) + std::max(-div_m_i, 0.0);
             double b_i = a_time * phi_old_time[si] + std::max(src_rhs[si], 0.0);
 
             int64_t r0 = 0, r1 = 0;
@@ -227,6 +244,10 @@ inline void solve_transport_scalar(
                         const double c_in = df_diff + std::max(-mf, 0.0);
                         diag_raw += df_diff + std::max(mf, 0.0);
                         b_i += c_in * inlet_val;
+                    } else if (bt == BC_OUTLET_PRESSURE) {
+                        const double mf = sgn * face_mass[sf];
+                        diag_raw += std::max(mf, 0.0);
+                        b_i -= std::min(mf, 0.0) * phi_io[si];
                     } else if ((bt == BC_WALL_NOSLIP || bt == BC_MOVING_WALL) && fix_wall_dirichlet) {
                         const double df_diff = gamma_cell[si] * mesh.faces.alpha[sf];
                         diag_raw += df_diff;
@@ -248,7 +269,7 @@ inline void solve_transport_scalar(
     const bool fast_simple = (cfg.coupling_mode == SOLVER_MODE_SIMPLE) && (n_cells >= 512);
     const auto rep = dispatch_linear_solve(
         mesh, sparsity, mat, rhs, &phi_io, false, cfg, exec_cfg,
-        1e-8, fast_simple ? 40 : 250, nullptr, fast_simple ? 0.05 : 0.0
+        1e-8, fast_simple ? 25 : 250, nullptr, fast_simple ? 0.1 : 0.0
     );
     lin_iters_acc += rep.iterations;
     for (size_t i = 0; i < nc; ++i) {
@@ -275,8 +296,11 @@ inline void evaluate_wall_law_cells(
     std::vector<uint8_t>& is_wall_cell,
     std::vector<double>* wall_eps_val = nullptr,
     const std::vector<double>* k_cell = nullptr,
-    double c_mu_wall = 0.09
+    double c_mu_wall = 0.09,
+    std::vector<double>* wall_k_prod = nullptr
 ) {
+    const size_t nc = static_cast<size_t>(mesh.n_cells);
+    std::vector<int32_t> wall_cnt(nc, 0);
     for (int64_t f = 0; f < mesh.n_faces; ++f) {
         const size_t sf = static_cast<size_t>(f);
         if (mesh.faces.neighbor[sf] >= 0) continue;
@@ -300,11 +324,32 @@ inline void evaluate_wall_law_cells(
             pr_t > 0.0 ? pr_t : 0.85, norm(dut), yp, temp[sp], pbc.t_val,
             k_cell ? (*k_cell)[sp] : 0.0, c_mu_wall
         );
-        is_wall_cell[sp] = 1;
-        wall_omega_val[sp] = ws.omega_wall;
-        if (wall_eps_val) (*wall_eps_val)[sp] = ws.eps_wall;
-        wall_mu_t[sp] = ws.mu_t_wall;
-        wall_h_eff[sp] = (ws.t_plus > 0.0) ? (rho_cell[sp] * cp_cell[sp] * ws.utau / ws.t_plus) : 0.0;
+        const double h_eff = (ws.t_plus > 0.0) ? (rho_cell[sp] * cp_cell[sp] * ws.utau / ws.t_plus) : 0.0;
+        if (wall_cnt[sp] == 0) {
+            is_wall_cell[sp] = 1;
+            wall_omega_val[sp] = ws.omega_wall;
+            if (wall_eps_val) (*wall_eps_val)[sp] = ws.eps_wall;
+            if (wall_k_prod) (*wall_k_prod)[sp] = ws.k_prod_wall;
+            wall_mu_t[sp] = ws.mu_t_wall;
+            wall_h_eff[sp] = h_eff;
+        } else {
+            wall_omega_val[sp] += ws.omega_wall;
+            if (wall_eps_val) (*wall_eps_val)[sp] += ws.eps_wall;
+            if (wall_k_prod) (*wall_k_prod)[sp] += ws.k_prod_wall;
+            wall_mu_t[sp] += ws.mu_t_wall;
+            wall_h_eff[sp] += h_eff;
+        }
+        ++wall_cnt[sp];
+    }
+    for (size_t i = 0; i < nc; ++i) {
+        if (wall_cnt[i] > 1) {
+            const double inv_c = 1.0 / static_cast<double>(wall_cnt[i]);
+            wall_omega_val[i] *= inv_c;
+            if (wall_eps_val) (*wall_eps_val)[i] *= inv_c;
+            if (wall_k_prod) (*wall_k_prod)[i] *= inv_c;
+            wall_mu_t[i] *= inv_c;
+            wall_h_eff[i] *= inv_c;
+        }
     }
 }
 
