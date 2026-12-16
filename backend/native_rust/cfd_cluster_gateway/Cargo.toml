@@ -1,0 +1,49 @@
+[package]
+name = "cfd_cluster_gateway"
+version = "0.1.0"
+edition = "2021"
+authors = ["CFDSolver Architecture Team"]
+description = "High-performance Rust tokio/axum/mTLS IPC & Cluster Gateway + Headless Remote Worker Daemon for CFDSolver"
+
+[lib]
+name = "cfd_cluster_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cfd-gateway"
+path = "src/bin/gateway.rs"
+
+[[bin]]
+name = "cfd-worker"
+path = "src/bin/worker.rs"
+
+[dependencies]
+foam_fast_io = { path = "../foam_fast_io" }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws", "json"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server-auto"] }
+tower = "0.5"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+rcgen = "0.13"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+crc32fast = "1"
+adler2 = "2"
+half = "2"
+libloading = "0.8"
+uuid = { version = "1", features = ["v4"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
