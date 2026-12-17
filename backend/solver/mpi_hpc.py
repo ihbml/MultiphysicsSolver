@@ -347,6 +347,96 @@ def get_gicc_doorbell_contract(
     )
 
 
+@dataclass(frozen=True)
+class DistributedOctreeReport:
+    """Telemetry from Distributed Multi-Node Morton Octree (`MPI_Exscan` + `MPI_Alltoallv`)."""
+
+    rx: int
+    ry: int
+    rz: int
+    max_level: int
+    n_ranks: int
+    global_leaves_1r: int
+    global_leaves_nr: int
+    morton_key_mismatches: int
+    balance_violations: int
+    balance_rounds: int
+    global_faces_1r: int
+    global_faces_nr: int
+    seg2_halo_faces: int
+    seg3_halo_faces: int
+    imbalance_before: float
+    imbalance_after: float
+    max_flux_diff_vs_1rank: float
+    exscan_id_contiguous: bool
+    collective_bytes: int
+    elapsed_ms: float
+    mpi_compiled: bool
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+
+def verify_distributed_octree(
+    rx: int = 4,
+    ry: int = 4,
+    rz: int = 4,
+    max_level: int = 3,
+    n_ranks: int = 4,
+) -> DistributedOctreeReport:
+    """Verifies multi-rank Morton octree partitioning, 2:1 balance, MPI_Exscan IDs, and FVM parity."""
+    dll = get_solver_dll()
+    fn = dll.cfd_solver_mpi_verify_distributed_octree
+    fn.argtypes = [
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    fn.restype = ctypes.c_int32
+    tel = np.zeros(16, dtype=np.float64)
+    rc = int(
+        fn(
+            int(rx),
+            int(ry),
+            int(rz),
+            int(max_level),
+            int(n_ranks),
+            tel.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"cfd_solver_mpi_verify_distributed_octree failed with rc={rc}")
+    return DistributedOctreeReport(
+        rx=int(rx),
+        ry=int(ry),
+        rz=int(rz),
+        max_level=int(max_level),
+        n_ranks=int(n_ranks),
+        global_leaves_1r=int(round(tel[0])),
+        global_leaves_nr=int(round(tel[1])),
+        morton_key_mismatches=int(round(tel[2])),
+        balance_violations=int(round(tel[3])),
+        balance_rounds=int(round(tel[4])),
+        global_faces_1r=int(round(tel[5])),
+        global_faces_nr=int(round(tel[6])),
+        seg2_halo_faces=int(round(tel[7])),
+        seg3_halo_faces=int(round(tel[8])),
+        imbalance_before=float(tel[9]),
+        imbalance_after=float(tel[10]),
+        max_flux_diff_vs_1rank=float(tel[11]),
+        exscan_id_contiguous=bool(tel[12] >= 0.5),
+        collective_bytes=int(round(tel[13])),
+        elapsed_ms=float(tel[14]),
+        mpi_compiled=bool(tel[15] >= 0.5),
+    )
+
+
 def run_mpi_hpc_self_check(
     nx: int = 8,
     ny: int = 8,

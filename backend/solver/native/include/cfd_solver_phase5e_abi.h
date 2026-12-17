@@ -91,3 +91,32 @@ CFD_SOLVER_API int32_t cfd_solver_mpi_verify_repartition_crux(
     int32_t n_gpu_ranks,
     double* telemetry_out
 );
+
+/* Distributed Multi-Node Linear Morton Octree (MPI_Exscan + MPI_Alltoallv +
+ * 1-layer ghost exchange + iterative cross-rank 2:1 balance + FvmMeshLayout Seg0..3).
+ *  telemetry_out: optional [16]:
+ *    [0]  global_leaves_1r
+ *    [1]  global_leaves_nr
+ *    [2]  morton_key_mismatches
+ *    [3]  balance_violations
+ *    [4]  balance_rounds
+ *    [5]  global_faces_1r
+ *    [6]  global_faces_nr
+ *    [7]  seg2_halo_faces
+ *    [8]  seg3_halo_faces
+ *    [9]  imbalance_before
+ *    [10] imbalance_after
+ *    [11] max_flux_diff_vs_1rank
+ *    [12] exscan_id_contiguous (1.0/0.0)
+ *    [13] collective_bytes
+ *    [14] elapsed_ms
+ *    [15] mpi_compiled (1.0 if CFD_ENABLE_MPI else 0.0)
+ */
+CFD_SOLVER_API int32_t cfd_solver_mpi_verify_distributed_octree(
+    int32_t rx,
+    int32_t ry,
+    int32_t rz,
+    int32_t max_level,
+    int32_t n_ranks,
+    double* telemetry_out
+);

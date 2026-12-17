@@ -15,6 +15,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -273,6 +274,65 @@ public:
         return deterministic_rank_tree_sum(rank_partials);
     }
 
+    // Exclusive prefix sum across ranks (exact MPI_Exscan semantics: rank 0 receives 0).
+    std::vector<int64_t> exscan_sum_i64(const std::vector<int64_t>& local_vals) const {
+        if (static_cast<int32_t>(local_vals.size()) != n_ranks_) {
+            throw std::invalid_argument("exscan_sum_i64 size mismatch with n_ranks");
+        }
+        std::vector<int64_t> out(static_cast<size_t>(n_ranks_), 0);
+        int64_t acc = 0;
+        for (int32_t r = 0; r < n_ranks_; ++r) {
+            out[static_cast<size_t>(r)] = acc;
+            acc += local_vals[static_cast<size_t>(r)];
+        }
+        collective_bytes_.fetch_add(
+            static_cast<uint64_t>(n_ranks_) * sizeof(int64_t), std::memory_order_relaxed);
+        return out;
+    }
+
+    int64_t allreduce_sum_i64(const std::vector<int64_t>& local_vals) const {
+        if (static_cast<int32_t>(local_vals.size()) != n_ranks_) {
+            throw std::invalid_argument("allreduce_sum_i64 size mismatch with n_ranks");
+        }
+        int64_t acc = 0;
+        for (int64_t v : local_vals) acc += v;
+        collective_bytes_.fetch_add(
+            static_cast<uint64_t>(n_ranks_) * sizeof(int64_t), std::memory_order_relaxed);
+        return acc;
+    }
+
+    // Variable-count Alltoallv across ranks: send_by_src_dst[src][dst] -> recv_by_dst[dst].
+    template <typename T>
+    std::vector<std::vector<T>> alltoallv_buckets(
+        const std::vector<std::vector<std::vector<T>>>& send_by_src_dst) const {
+        if (static_cast<int32_t>(send_by_src_dst.size()) != n_ranks_) {
+            throw std::invalid_argument("alltoallv_buckets src size mismatch");
+        }
+        std::vector<std::vector<T>> recv_by_dst(static_cast<size_t>(n_ranks_));
+        uint64_t bytes = 0;
+        for (int32_t src = 0; src < n_ranks_; ++src) {
+            if (static_cast<int32_t>(send_by_src_dst[static_cast<size_t>(src)].size()) != n_ranks_) {
+                throw std::invalid_argument("alltoallv_buckets dst size mismatch");
+            }
+            for (int32_t dst = 0; dst < n_ranks_; ++dst) {
+                const auto& bucket = send_by_src_dst[static_cast<size_t>(src)][static_cast<size_t>(dst)];
+                if (!bucket.empty()) {
+                    auto& out = recv_by_dst[static_cast<size_t>(dst)];
+                    out.insert(out.end(), bucket.begin(), bucket.end());
+                    if (src != dst) {
+                        bytes += static_cast<uint64_t>(bucket.size()) * sizeof(T);
+                    }
+                }
+            }
+        }
+        collective_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        return recv_by_dst;
+    }
+
+    uint64_t collective_bytes() const noexcept {
+        return collective_bytes_.load(std::memory_order_relaxed);
+    }
+
     uint64_t total_bytes_by_tag(int32_t tag) const noexcept {
         uint64_t total = 0;
         for (const auto& kv : mailboxes_) {
@@ -287,6 +347,7 @@ public:
         for (auto& kv : mailboxes_) {
             kv.second->bytes_transferred.store(0, std::memory_order_relaxed);
         }
+        collective_bytes_.store(0, std::memory_order_relaxed);
     }
 
 private:
@@ -313,6 +374,7 @@ private:
 
     int32_t n_ranks_ = 1;
     std::unordered_map<ChannelKey, std::unique_ptr<LocalMailbox>, ChannelKeyHash> mailboxes_;
+    mutable std::atomic<uint64_t> collective_bytes_{0};
 };
 
 #ifdef CFD_ENABLE_MPI
@@ -434,6 +496,75 @@ public:
         std::vector<double> all_partials(static_cast<size_t>(size_), 0.0);
         MPI_Allgather(&local_partial, 1, MPI_DOUBLE, all_partials.data(), 1, MPI_DOUBLE, comm_);
         return deterministic_rank_tree_sum(all_partials);
+    }
+
+    int64_t exscan_sum_i64(int64_t local_val) const {
+        int64_t out = 0;
+        MPI_Exscan(&local_val, &out, 1, MPI_INT64_T, MPI_SUM, comm_);
+        if (rank_ == 0) out = 0;
+        return out;
+    }
+
+    int64_t allreduce_sum_i64(int64_t local_val) const {
+        int64_t out = 0;
+        MPI_Allreduce(&local_val, &out, 1, MPI_INT64_T, MPI_SUM, comm_);
+        return out;
+    }
+
+    template <typename T>
+    std::vector<T> allgather_pod_vec(const std::vector<T>& local_buf) const {
+        static_assert(std::is_trivially_copyable_v<T>, "POD type required");
+        const int send_bytes = static_cast<int>(local_buf.size() * sizeof(T));
+        std::vector<int> recv_bytes(static_cast<size_t>(size_), 0);
+        MPI_Allgather(&send_bytes, 1, MPI_INT, recv_bytes.data(), 1, MPI_INT, comm_);
+        std::vector<int> displs(static_cast<size_t>(size_), 0);
+        int total_bytes = 0;
+        for (int32_t r = 0; r < size_; ++r) {
+            displs[static_cast<size_t>(r)] = total_bytes;
+            total_bytes += recv_bytes[static_cast<size_t>(r)];
+        }
+        std::vector<T> out(static_cast<size_t>(total_bytes) / sizeof(T));
+        const void* sptr = local_buf.empty() ? nullptr : static_cast<const void*>(local_buf.data());
+        void* rptr = out.empty() ? nullptr : static_cast<void*>(out.data());
+        MPI_Allgatherv(sptr, send_bytes, MPI_BYTE, rptr, recv_bytes.data(), displs.data(), MPI_BYTE, comm_);
+        return out;
+    }
+
+    template <typename T>
+    std::vector<T> alltoallv_pod_buckets(const std::vector<std::vector<T>>& send_buckets) const {
+        static_assert(std::is_trivially_copyable_v<T>, "POD type required");
+        if (static_cast<int32_t>(send_buckets.size()) != size_) {
+            throw std::invalid_argument("alltoallv_pod_buckets size mismatch");
+        }
+        std::vector<int> send_bytes(static_cast<size_t>(size_), 0);
+        std::vector<int> sdispls(static_cast<size_t>(size_), 0);
+        int total_send = 0;
+        for (int32_t r = 0; r < size_; ++r) {
+            send_bytes[static_cast<size_t>(r)] = static_cast<int>(send_buckets[static_cast<size_t>(r)].size() * sizeof(T));
+            sdispls[static_cast<size_t>(r)] = total_send;
+            total_send += send_bytes[static_cast<size_t>(r)];
+        }
+        std::vector<T> flat_send;
+        flat_send.reserve(static_cast<size_t>(total_send) / sizeof(T));
+        for (int32_t r = 0; r < size_; ++r) {
+            const auto& b = send_buckets[static_cast<size_t>(r)];
+            flat_send.insert(flat_send.end(), b.begin(), b.end());
+        }
+        std::vector<int> recv_bytes(static_cast<size_t>(size_), 0);
+        MPI_Alltoall(send_bytes.data(), 1, MPI_INT, recv_bytes.data(), 1, MPI_INT, comm_);
+        std::vector<int> rdispls(static_cast<size_t>(size_), 0);
+        int total_recv = 0;
+        for (int32_t r = 0; r < size_; ++r) {
+            rdispls[static_cast<size_t>(r)] = total_recv;
+            total_recv += recv_bytes[static_cast<size_t>(r)];
+        }
+        std::vector<T> flat_recv(static_cast<size_t>(total_recv) / sizeof(T));
+        const void* sptr = flat_send.empty() ? nullptr : static_cast<const void*>(flat_send.data());
+        void* rptr = flat_recv.empty() ? nullptr : static_cast<void*>(flat_recv.data());
+        MPI_Alltoallv(
+            sptr, send_bytes.data(), sdispls.data(), MPI_BYTE,
+            rptr, recv_bytes.data(), rdispls.data(), MPI_BYTE, comm_);
+        return flat_recv;
     }
 
 private:
