@@ -95,13 +95,10 @@ def pack_geometry_buffer(
     n_arr = np.ascontiguousarray(normals, dtype=np.float32)
     if n_arr.shape != (n_v, 3):
         if len(n_arr) == len(triangles):
-            # Face normals provided -> compute per-vertex normals via accumulator
-            t_idx = np.ascontiguousarray(triangles, dtype=np.uint32)
+            # Face normals provided -> vectorized per-vertex normal accumulation
+            t_idx = np.ascontiguousarray(triangles, dtype=np.intp)
             v_norm = np.zeros((n_v, 3), dtype=np.float32)
-            for f in range(len(t_idx)):
-                fn = n_arr[f]
-                for node in t_idx[f]:
-                    v_norm[node] += fn
+            np.add.at(v_norm, t_idx, n_arr[:, None, :])
             lens = np.linalg.norm(v_norm, axis=1, keepdims=True)
             lens[lens < 1e-12] = 1.0
             n_arr = np.ascontiguousarray(v_norm / lens, dtype=np.float32)

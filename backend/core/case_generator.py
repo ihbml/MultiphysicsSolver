@@ -29,6 +29,23 @@ _INCOMPRESSIBLE_SOLVERS = frozenset({
 })
 
 
+def _write_if_changed(path: Path, content: str) -> bool:
+    """Write UTF-8 text to *path* only when missing or byte-different.
+
+    Preserves mtimes and avoids redundant disk churn across repeated setup or
+    optimization iterations. Returns True if the file was written.
+    """
+    if path.is_file():
+        try:
+            if path.read_text(encoding="utf-8") == content:
+                return False
+        except OSError:
+            pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return True
+
+
 def _foam_dict_header(object_name: str, location: str = "constant", class_name: str = "dictionary") -> str:
     """Return a standard OpenFOAM FoamFile header block."""
     return (
@@ -106,8 +123,7 @@ class CaseGenerator:
                         rel_p = Path(rel_path)
                         loc = rel_p.parent.as_posix() or "constant"
                         content = _foam_dict_header(rel_p.name, location=loc) + content
-                    with open(target_file, "w", encoding="utf-8") as f:
-                        f.write(content)
+                    _write_if_changed(target_file, content)
                     written_rel_paths.add(rel_path.replace("\\", "/"))
 
         # 6. Basis-Material/Turbulenz-Dictionaries für inkompressible Solver sicherstellen
@@ -134,16 +150,14 @@ class CaseGenerator:
             + "transportModel  Newtonian;\n\n"
             + f"nu              [0 2 -1 0 0 0 0] {nu:g};\n"
         )
-        with open(constant_dir / "transportProperties", "w", encoding="utf-8") as f:
-            f.write(content)
+        _write_if_changed(constant_dir / "transportProperties", content)
 
     def _write_laminar_turbulence_properties(self, constant_dir: Path, location: str = "constant") -> None:
         content = (
             _foam_dict_header("turbulenceProperties", location=location)
             + "simulationType  laminar;\n"
         )
-        with open(constant_dir / "turbulenceProperties", "w", encoding="utf-8") as f:
-            f.write(content)
+        _write_if_changed(constant_dir / "turbulenceProperties", content)
 
     def _write_multiregion_case_files(
         self,
@@ -167,8 +181,7 @@ class CaseGenerator:
             + f"    solid ( {' '.join(solid_regions)} )\n"
             + ");\n"
         )
-        with open(case_path / "constant" / "regionProperties", "w", encoding="utf-8") as f:
-            f.write(reg_props)
+        _write_if_changed(case_path / "constant" / "regionProperties", reg_props)
 
         init_conds = dict(initial_conditions or {})
         all_region_names = list(regions.keys())
@@ -221,8 +234,7 @@ class CaseGenerator:
                 )
                 self._write_laminar_turbulence_properties(reg_const, location=f"constant/{rname}")
 
-            with open(reg_const / "thermophysicalProperties", "w", encoding="utf-8") as f:
-                f.write(thermo)
+            _write_if_changed(reg_const / "thermophysicalProperties", thermo)
 
             # system/<region>/{fvSchemes, fvSolution}
             self._write_fv_schemes(reg_sys, solver_name="chtMultiRegionFoam", is_solid=is_solid, location=f"system/{rname}")
@@ -345,8 +357,7 @@ runTimeModifiable true;
 adjustTimeStep  {adjust_ts};
 maxCo           0.8;
 """
-        with open(system_dir / "controlDict", "w", encoding="utf-8") as f:
-            f.write(content)
+        _write_if_changed(system_dir / "controlDict", content)
 
     def _write_decompose_par_dict(self, system_dir: Path, ranks: int, p_weight: float, e_weight: float):
         if ranks <= 0:
@@ -391,8 +402,7 @@ scotchCoeffs
     );
 }}
 """
-        with open(system_dir / "decomposeParDict", "w", encoding="utf-8") as f:
-            f.write(content)
+        _write_if_changed(system_dir / "decomposeParDict", content)
 
     def _write_fv_schemes(
         self,
@@ -461,8 +471,7 @@ snGradSchemes
 }}
 """
         )
-        with open(system_dir / "fvSchemes", "w", encoding="utf-8") as f:
-            f.write(content)
+        _write_if_changed(system_dir / "fvSchemes", content)
 
     def _write_fv_solution(
         self,
@@ -601,8 +610,7 @@ relaxationFactors
 }
 """
             )
-        with open(system_dir / "fvSolution", "w", encoding="utf-8") as f:
-            f.write(content)
+        _write_if_changed(system_dir / "fvSolution", content)
 
     def _write_initial_fields(
         self,
@@ -996,5 +1004,4 @@ boundaryField
 
 // ************************************************************************* //
 """
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(file_content)
+        _write_if_changed(file_path, file_content)

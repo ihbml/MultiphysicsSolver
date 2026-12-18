@@ -180,29 +180,19 @@ def compute_angle_weighted_pseudonormals(
     if np.any(v_zero):
         vertex_pseudonormals[v_zero] = np.array([0.0, 0.0, 1.0])
 
-    edge_map: Dict[Tuple[int, int], int] = {}
-    face_edge_map = np.zeros((n_faces, 3), dtype=np.int32)
-    edge_normal_list: List[np.ndarray] = []
+    # Vectorized undirected edge deduplication & angle-free edge pseudonormal accumulation
+    n0 = f_arr[:, 0].astype(np.int64)
+    n1 = f_arr[:, 1].astype(np.int64)
+    n2 = f_arr[:, 2].astype(np.int64)
+    e_u = np.stack([np.minimum(n0, n1), np.minimum(n1, n2), np.minimum(n2, n0)], axis=1).ravel()
+    e_v = np.stack([np.maximum(n0, n1), np.maximum(n1, n2), np.maximum(n2, n0)], axis=1).ravel()
+    stride = np.int64(max(n_verts, 1) + 1)
+    edge_keys = e_u * stride + e_v
+    uniq_keys, inv = np.unique(edge_keys, return_inverse=True)
+    face_edge_map = inv.reshape(n_faces, 3).astype(np.int32)
 
-    for f_idx in range(n_faces):
-        nodes = f_arr[f_idx]
-        e_pairs = [
-            (min(nodes[0], nodes[1]), max(nodes[0], nodes[1])),
-            (min(nodes[1], nodes[2]), max(nodes[1], nodes[2])),
-            (min(nodes[2], nodes[0]), max(nodes[2], nodes[0])),
-        ]
-        fn = face_normals[f_idx]
-        for loc_idx, pair in enumerate(e_pairs):
-            if pair not in edge_map:
-                edge_id = len(edge_normal_list)
-                edge_map[pair] = edge_id
-                edge_normal_list.append(fn.copy())
-            else:
-                edge_id = edge_map[pair]
-                edge_normal_list[edge_id] += fn
-            face_edge_map[f_idx, loc_idx] = edge_id
-
-    edge_pseudonormals = np.array(edge_normal_list, dtype=np.float64)
+    edge_pseudonormals = np.zeros((len(uniq_keys), 3), dtype=np.float64)
+    np.add.at(edge_pseudonormals, inv, np.repeat(face_normals, 3, axis=0))
     e_norms = np.linalg.norm(edge_pseudonormals, axis=1, keepdims=True)
     e_norms_safe = np.where(e_norms < 1e-6, 1.0, e_norms)
     edge_pseudonormals = edge_pseudonormals / e_norms_safe
@@ -271,12 +261,12 @@ class TriangleAABBTree:
         if extent[axis] <= 1e-15:
             return _AABBNode(bmin, bmax, tri_indices=indices)
 
-        sorted_order = np.argsort(self.tri_centroids[indices, axis])
-        sorted_indices = indices[sorted_order]
         mid = len(indices) // 2
+        part_order = np.argpartition(self.tri_centroids[indices, axis], mid)
+        part_indices = indices[part_order]
 
-        left_node = self._build(sorted_indices[:mid], leaf_size)
-        right_node = self._build(sorted_indices[mid:], leaf_size)
+        left_node = self._build(part_indices[:mid], leaf_size)
+        right_node = self._build(part_indices[mid:], leaf_size)
         return _AABBNode(bmin, bmax, left=left_node, right=right_node)
 
     def _point_to_tri(self, p: np.ndarray, tid: int) -> Tuple[np.ndarray, np.ndarray, float]:

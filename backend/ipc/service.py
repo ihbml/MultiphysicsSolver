@@ -85,6 +85,33 @@ from .optimization_ipc import get_optimization_capabilities, run_optimization_jo
 from .telemetry import TelemetryStreamer
 
 
+def _build_face_group_ids(mesh: SurfaceMesh) -> Tuple[np.ndarray, Dict[str, int]]:
+    """Map SurfaceMesh named patches deterministically to uint32 face_group_id values."""
+    n_t = len(mesh.faces)
+    fg = np.zeros(n_t, dtype=np.uint32)
+    patch_id_map: Dict[str, int] = {}
+    if not mesh.patches:
+        patch_id_map["default_patch"] = 0
+        return fg, patch_id_map
+
+    for pid, (pname, face_indices) in enumerate(mesh.patches.items()):
+        patch_id_map[str(pname)] = int(pid)
+        idx = np.asarray(face_indices, dtype=np.int64)
+        valid = idx[(idx >= 0) & (idx < n_t)]
+        if len(valid) > 0:
+            fg[valid] = np.uint32(pid)
+    return fg, patch_id_map
+
+
+def _atomic_write_bytes(path_str: str, data: bytes) -> str:
+    out_p = Path(str(path_str)).resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_suffix(out_p.suffix + ".tmp")
+    tmp_p.write_bytes(data)
+    os.replace(tmp_p, out_p)
+    return str(out_p)
+
+
 def _generate_mesh_payload(
     surf_mesh: Optional[SurfaceMesh] = None,
     cad_path: Optional[str] = None,
@@ -372,6 +399,7 @@ class IPCService:
                 "super_elements_23_class",
                 "c_abi_soa_lake",
                 "mphys_chunked_container",
+                "ml_bridge_aixelerator",
             ],
             "supported_formats": ["step", "stp", "stl", "obj", "prt", "mphys", "polyMesh", "openfoam"],
             "si_base_units": list(SI_BASE_UNITS),
@@ -409,6 +437,7 @@ class IPCService:
         chordal_tol = float(params.get("chordal_tolerance_m", 0.0001))
         angular_tol = float(params.get("angular_deflection_deg", 10.0))
         is_async = bool(params.get("async", False))
+        output_buffer_path = params.get("output_buffer_path")
 
         def _do_import(job_rec: Optional[JobRecord] = None) -> Dict[str, Any]:
             p = Path(file_path).resolve()
@@ -431,13 +460,16 @@ class IPCService:
             geo_id = f"geo_{uuid.uuid4().hex[:8]}"
             rev = 1
 
-            # Pack Paket 1 binary buffer
+            # Pack Paket 1 binary buffer with deterministic patch face_group_id
+            fg_ids, patch_id_map = _build_face_group_ids(mesh)
+            audit_dict = audit.to_dict()
+            audit_dict["patch_id_map"] = patch_id_map
             buf, descriptor = pack_geometry_buffer(
                 vertices=mesh.vertices,
                 normals=mesh.normals if mesh.normals is not None else mesh.compute_face_normals(),
                 triangles=mesh.faces,
-                face_group_id=None,
-                audit_report=audit.to_dict(),
+                face_group_id=fg_ids,
+                audit_report=audit_dict,
                 dataset_id=geo_id,
                 geometry_revision=rev,
             )
@@ -455,7 +487,7 @@ class IPCService:
 
             patch_names = list(mesh.patches.keys()) if mesh.patches else ["default_patch"]
 
-            return {
+            resp: Dict[str, Any] = {
                 "geometry_id": geo_id,
                 "geometry_revision": rev,
                 "bounding_box": {
@@ -470,9 +502,15 @@ class IPCService:
                 "n_vertices": len(mesh.vertices),
                 "n_triangles": len(mesh.faces),
                 "patches": patch_names,
+                "patch_id_map": patch_id_map,
                 "binary_descriptor": descriptor.to_dict(),
                 "binary_buffer_bytes": len(buf),
             }
+
+            if output_buffer_path:
+                resp["binary_buffer_path"] = _atomic_write_bytes(str(output_buffer_path), buf)
+
+            return resp
 
         if is_async:
             job = self.job_manager.create_job("geometry.import", _do_import)
@@ -518,30 +556,40 @@ class IPCService:
                     errors.append(f"Patch '{pname}' contains out-of-bounds face indices")
                 updated_patches[pname] = f_arr
 
+        output_buffer_path = params.get("output_buffer_path")
+        patch_id_map: Dict[str, int] = {}
         if not errors:
             mesh.patches = updated_patches
             entry["geometry_revision"] += 1
 
-            # Update Paket 1 binary buffer
+            # Update Paket 1 binary buffer with updated patch face_group_id
+            fg_ids, patch_id_map = _build_face_group_ids(mesh)
+            audit_dict = entry["audit"].to_dict()
+            audit_dict["patch_id_map"] = patch_id_map
             buf, descriptor = pack_geometry_buffer(
                 vertices=mesh.vertices,
                 normals=mesh.normals if mesh.normals is not None else mesh.compute_face_normals(),
                 triangles=mesh.faces,
-                face_group_id=None,
-                audit_report=entry["audit"].to_dict(),
+                face_group_id=fg_ids,
+                audit_report=audit_dict,
                 dataset_id=geo_id,
                 geometry_revision=entry["geometry_revision"],
             )
             entry["buffer"] = buf
             entry["descriptor"] = descriptor
 
-        return {
+        resp: Dict[str, Any] = {
             "geometry_id": geo_id,
             "geometry_revision": entry["geometry_revision"],
             "patches": {k: len(v) for k, v in mesh.patches.items()},
+            "patch_id_map": patch_id_map,
             "errors": errors,
             "binary_descriptor": entry["descriptor"].to_dict(),
+            "binary_buffer_bytes": len(entry["buffer"]),
         }
+        if output_buffer_path and not errors:
+            resp["binary_buffer_path"] = _atomic_write_bytes(str(output_buffer_path), entry["buffer"])
+        return resp
 
     # -------------------------------------------------------------------------
     # 5. mesh.generate
@@ -557,6 +605,7 @@ class IPCService:
         domain_mode = str(params.get("domain_mode", "internal_fluid"))
         is_async = bool(params.get("async", False))
         isolated = bool(params.get("isolated", False))
+        output_buffer_path = params.get("output_buffer_path")
         raw_max_ram = params.get("max_ram_mb")
         max_ram_mb = float(raw_max_ram) if raw_max_ram is not None else None
 
@@ -606,6 +655,8 @@ class IPCService:
                 "buffer": buf,
                 "descriptor": descriptor,
             }
+            if output_buffer_path:
+                payload["binary_buffer_path"] = _atomic_write_bytes(str(output_buffer_path), buf)
             return payload
 
         if is_async:

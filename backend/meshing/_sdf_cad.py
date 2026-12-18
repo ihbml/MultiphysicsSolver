@@ -75,15 +75,15 @@ class CADMeshSDF(BaseSDF):
         lengths[lengths < 1e-20] = 1.0
         self.normals = cross / lengths
         self.centroids = (self.tri_v0 + self.tri_v1 + self.tri_v2) / 3.0
-        self.tree = cKDTree(self.centroids)
 
-        (
-            self.face_normals,
-            self.vertex_pseudonormals,
-            self.edge_pseudonormals,
-            self.face_edge_map,
-        ) = compute_angle_weighted_pseudonormals(self.vertices, self.faces)
-        self.aabb_tree = TriangleAABBTree(self.vertices, self.faces)
+        # Lazy Python acceleration structures (skipped when native C++ SDF is active)
+        self._tree: Optional[cKDTree] = None
+        self._aabb_tree: Optional[TriangleAABBTree] = None
+        self._pseudonormals_ready: bool = False
+        self._face_normals: Optional[np.ndarray] = None
+        self._vertex_pseudonormals: Optional[np.ndarray] = None
+        self._edge_pseudonormals: Optional[np.ndarray] = None
+        self._face_edge_map: Optional[np.ndarray] = None
 
         if self.use_native:
             dll = _get_sdf_dll()
@@ -97,6 +97,52 @@ class CADMeshSDF(BaseSDF):
                     )
                 except Exception:
                     self._native_engine = None
+
+    @property
+    def tree(self) -> cKDTree:
+        if self._tree is None:
+            self._tree = cKDTree(self.centroids)
+        return self._tree
+
+    @property
+    def aabb_tree(self) -> TriangleAABBTree:
+        if self._aabb_tree is None:
+            self._aabb_tree = TriangleAABBTree(self.vertices, self.faces)
+        return self._aabb_tree
+
+    def _ensure_pseudonormals(self) -> None:
+        if not self._pseudonormals_ready:
+            (
+                self._face_normals,
+                self._vertex_pseudonormals,
+                self._edge_pseudonormals,
+                self._face_edge_map,
+            ) = compute_angle_weighted_pseudonormals(self.vertices, self.faces)
+            self._pseudonormals_ready = True
+
+    @property
+    def face_normals(self) -> np.ndarray:
+        self._ensure_pseudonormals()
+        assert self._face_normals is not None
+        return self._face_normals
+
+    @property
+    def vertex_pseudonormals(self) -> np.ndarray:
+        self._ensure_pseudonormals()
+        assert self._vertex_pseudonormals is not None
+        return self._vertex_pseudonormals
+
+    @property
+    def edge_pseudonormals(self) -> np.ndarray:
+        self._ensure_pseudonormals()
+        assert self._edge_pseudonormals is not None
+        return self._edge_pseudonormals
+
+    @property
+    def face_edge_map(self) -> np.ndarray:
+        self._ensure_pseudonormals()
+        assert self._face_edge_map is not None
+        return self._face_edge_map
 
     def __del__(self) -> None:
         if getattr(self, "_native_engine", None):

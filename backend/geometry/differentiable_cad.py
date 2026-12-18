@@ -344,17 +344,16 @@ class CadComputationDAG:
         E_bh = float(np.sum(D ** 2))
         dE_bh_dx = 2.0 * D
 
-        # Volume calculation via Gauss divergence sum: Vol = (1/6) * sum x_a . (x_b x x_c)
-        vol = 0.0
+        # Vectorized volume calculation via Gauss divergence sum: Vol = (1/6) * sum x_a . (x_b x x_c)
+        v0 = v_curr[f_curr[:, 0]]
+        v1 = v_curr[f_curr[:, 1]]
+        v2 = v_curr[f_curr[:, 2]]
+        cross_bc = np.cross(v1, v2)
+        vol = float(np.sum(np.einsum("ij,ij->i", v0, cross_bc)) / 6.0)
         dvol_dx = np.zeros_like(v_curr)
-        for tri in f_curr:
-            a, b, c = v_curr[tri[0]], v_curr[tri[1]], v_curr[tri[2]]
-            cross_bc = np.cross(b, c)
-            vol += float(np.dot(a, cross_bc)) / 6.0
-            # Gradients with respect to vertices
-            dvol_dx[tri[0]] += cross_bc / 6.0
-            dvol_dx[tri[1]] += np.cross(c, a) / 6.0
-            dvol_dx[tri[2]] += np.cross(a, b) / 6.0
+        np.add.at(dvol_dx, f_curr[:, 0], cross_bc / 6.0)
+        np.add.at(dvol_dx, f_curr[:, 1], np.cross(v2, v0) / 6.0)
+        np.add.at(dvol_dx, f_curr[:, 2], np.cross(v0, v1) / 6.0)
 
         vol_0 = target_volume if target_volume is not None else vol
         vol_err = vol - vol_0

@@ -56,6 +56,7 @@ set(SOLVER_SOURCES
     src/phase5c_mfg_visco_dem_solver.cpp
     src/phase5d_special_physics_solver.cpp
     src/mpi_hpc_layer.cpp
+    src/ml_bridge_solver.cpp
 )
 
 if(CFD_ENABLE_CUDA)
@@ -110,6 +111,22 @@ target_include_directories(cfd_solver_native PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>
 )
+
+# Optional Phase 5H ONNX Runtime C-API header detection (dynamic runtime LoadLibrary/dlopen;
+# zero link-time dependency on onnxruntime.lib).
+set(_CFD_ORT_INCLUDE_DIR "")
+if(DEFINED ENV{ONNXRUNTIME_ROOT} AND EXISTS "$ENV{ONNXRUNTIME_ROOT}/include/onnxruntime_c_api.h")
+    set(_CFD_ORT_INCLUDE_DIR "$ENV{ONNXRUNTIME_ROOT}/include")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../.cache/onnxruntime/include/onnxruntime_c_api.h")
+    set(_CFD_ORT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../.cache/onnxruntime/include")
+endif()
+if(_CFD_ORT_INCLUDE_DIR)
+    message(STATUS "CFDSolver Phase 5H: ONNX Runtime C-API header found at ${_CFD_ORT_INCLUDE_DIR}")
+    target_include_directories(cfd_solver_native PRIVATE "${_CFD_ORT_INCLUDE_DIR}")
+    target_compile_definitions(cfd_solver_native PRIVATE CFD_HAS_ORT_HEADER=1)
+else()
+    message(STATUS "CFDSolver Phase 5H: ONNX Runtime C-API header not found (stub mode; run tools/fetch_onnxruntime.py)")
+endif()
 
 set_target_properties(cfd_solver_native PROPERTIES
     PREFIX ""
