@@ -1,0 +1,139 @@
+//! Reference-faithful Blender/nTop top workflow bar:
+//! Left: Brand + compact File/View menus; Center: truly centered workflow tabs with 2px #004AFD underline;
+//! Right: Primary Electric Blue `▶ Run Solver` CTA + subtle status dot.
+
+use egui::{Color32, CornerRadius, RichText, Stroke};
+
+use crate::state::{BackendStatus, CockpitState, WorkspaceTab};
+use crate::ui::theme::{
+    ACTIVE_PILL, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE, EMERALD_OK, HAIRLINE, OBSIDIAN,
+    TEXT_MUTED, TEXT_PRIMARY,
+};
+
+#[derive(Debug, Default)]
+pub struct TopBarActions {
+    pub import_cad_clicked: bool,
+    pub run_solver_clicked: bool,
+}
+
+pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActions {
+    let mut actions = TopBarActions::default();
+
+    egui::TopBottomPanel::top("cfd_top_bar")
+        .exact_height(34.0)
+        .frame(
+            egui::Frame::new()
+                .fill(OBSIDIAN)
+                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .inner_margin(egui::Margin::symmetric(10, 4)),
+        )
+        .show(ctx, |ui| {
+            let full_rect = ui.max_rect();
+
+            ui.horizontal_centered(|ui| {
+                // Left zone: Brand + File/View menus (keeps workflow tabs cleanly centered)
+                ui.label(
+                    RichText::new("CFDSolver")
+                        .strong()
+                        .size(13.0)
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(RichText::new("v0.1").monospace().size(10.0).color(TEXT_MUTED));
+                ui.add_space(6.0);
+
+                ui.menu_button(RichText::new("File").size(11.5).color(TEXT_MUTED), |ui| {
+                    if ui.button("Import CAD (.step / .stl / .obj / .prt)...").clicked() {
+                        actions.import_cad_clicked = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("Import Source Unit").size(10.5).color(TEXT_MUTED));
+                    for u in ["mm", "m", "cm", "in"] {
+                        if ui
+                            .selectable_label(state.import_unit == u, format!("Unit: {u}"))
+                            .clicked()
+                        {
+                            state.import_unit = u.to_string();
+                            ui.close_menu();
+                        }
+                    }
+                });
+
+                ui.menu_button(RichText::new("View").size(11.5).color(TEXT_MUTED), |ui| {
+                    ui.checkbox(&mut state.show_right_panel, "Scene Outliner");
+                    ui.checkbox(&mut state.show_graph_drawer, "Multiphysics Coupling Graph");
+                    ui.checkbox(&mut state.show_log_drawer, "Backend IPC Log");
+                    if ui.checkbox(&mut state.zen_mode, "Zen Inspect (Shift+Space)").changed() {
+                        state.viewport_dirty = true;
+                    }
+                });
+
+                // Right zone: Primary Run Solver CTA + status dot
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (dot_col, label) = match &state.backend_status {
+                        BackendStatus::Ready(_) => (EMERALD_OK, "Ready"),
+                        BackendStatus::Connecting => (AMBER_GOLD, "Connecting"),
+                        BackendStatus::Error(_) => (CRIMSON_RED, "Offline"),
+                    };
+                    ui.label(RichText::new(label).size(11.0).color(dot_col));
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.5, dot_col);
+                    ui.add_space(6.0);
+
+                    let run_btn = egui::Button::new(
+                        RichText::new("▶ Run Solver").strong().size(11.5).color(Color32::WHITE),
+                    )
+                    .fill(ELECTRIC_BLUE)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(2));
+                    if ui.add(run_btn).clicked() {
+                        actions.run_solver_clicked = true;
+                    }
+                });
+            });
+
+            // Truly centered workflow tabs strip (independent of left/right widths!)
+            let tabs_w = 450.0_f32;
+            let tabs_rect = egui::Rect::from_center_size(
+                full_rect.center(),
+                egui::vec2(tabs_w, full_rect.height()),
+            );
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for tab in WorkspaceTab::ALL {
+                        let active = state.tab == tab;
+                        let fill = if active { ACTIVE_PILL } else { Color32::TRANSPARENT };
+                        let txt = RichText::new(tab.label()).size(11.5).color(if active {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        });
+                        let resp = ui.add(
+                            egui::Button::new(txt)
+                                .fill(fill)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(2)),
+                        );
+                        if active {
+                            let r = resp.rect;
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(r.left() + 2.0, r.bottom() + 1.0),
+                                    egui::pos2(r.right() - 2.0, r.bottom() + 1.0),
+                                ],
+                                Stroke::new(2.0_f32, ELECTRIC_BLUE),
+                            );
+                        }
+                        if resp.clicked() {
+                            state.set_tab(tab);
+                        }
+                    }
+                });
+            });
+        });
+
+    actions
+}

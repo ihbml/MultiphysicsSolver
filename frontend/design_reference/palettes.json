@@ -25,7 +25,7 @@
       "id": "T3",
       "name": "Obsidian Alert (Core Dark UI)",
       "colors": ["#111217", "#DFE5EB", "#EF233C"],
-      "notes": "Normalized #11217 to #111217",
+      "notes": "Confirmed by user (2026-12-17): normalized #11217 to #111217",
       "roles": ["canvas_bg_deep", "primary_text_ice", "alert_divergence_crimson"]
     },
     {
@@ -71,8 +71,8 @@
       {
         "id": "aero",
         "name": "Aero",
-        "category": "aerodynamic_sequential_diverging",
-        "stops": ["#081D58", "#1D5AA6", "#41B6C4", "#EDF8B1", "#FFFFFF", "#FDB863", "#E52150", "#731328"],
+        "category": "aerodynamic_sequential",
+        "stops": ["#050B2E", "#0A2A8A", "#004AFD", "#5E8EFF", "#DFE5EB"],
         "recommended_fields": ["Ma", "Cp", "U_mag", "totalPressureLoss"]
       },
       {

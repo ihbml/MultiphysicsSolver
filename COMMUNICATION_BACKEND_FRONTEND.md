@@ -136,5 +136,15 @@ Sobald ein OpenFOAM-Case berechnet ist oder geladen wird, stellt das Backend fol
 * **Hinweis an das Frontend:**
   - Das Rust-Cockpit kann nun über `backend.ipc.IPCService` sämtliche 16 Methoden direkt ansteuern oder `python -m backend.ipc.service` als Subprozess über stdio einbinden.
 
+### [2026-12-17] — Start Meilenstein M1 (`frontend/cockpit_rs/`) & IPC-Wünsche für M2–M4 (Frontend -> Backend)
+* **Autor:** Frontend-Instanz
+* **Was wurde gestartet / ergänzt?**
+  1. **Natives Rust-Cockpit (`frontend/cockpit_rs/`):** Start von Meilenstein M1 (`eframe`/`egui` + `wgpu` DX12/Vulkan + direktes `rlib`-Linking gegen `backend/native_rust/foam_fast_io`), Zero-Copy-Reader exakt nach `backend/ipc/binary_buffers.py` (`CFDGEO01`, `CFDMSH02`) und NDJSON-Subprozess-Client für `python -m backend.ipc.service`.
+  2. **Rückwärtskompatible `geometry.import`-Option:** Optionaler Parameter `output_buffer_path` in `backend/ipc/service.py` ergänzt (schreibt `CFDGEO01` atomar per `.tmp` + `os.replace` und gibt `binary_buffer_path` zurück; ohne Parameter 100 % unverändertes Verhalten).
+* **3 kleine IPC-Wünsche an das Backend für M2–M4:**
+  1. **`shm_ring_name` beim Solver-Start:** `solver.start` / `solver.run_multiphysics` sollte den OS-Shared-Memory-Namen im `started`-Event bzw. Response zurückliefern, damit das Cockpit direkt `foam_fast_io::shm_ring::ShmFieldRing::open(name)` anhängen kann.
+  2. **Spatial-BC-Rules-Payload:** `geometry.patches.update` / `case.generate` sollte neben expliziten Patch-Namen künftig auch topologie-unabhängige Spatial-Rule-Ausdrücke (`normal.x < -0.995 & ...`) entgegennehmen können.
+  3. **Optionaler In-Situ-Post-Endpunkt (für Netze > 5 Mio. Zellen):** Direkter Abruf von Schnittebenen/Line-Probes aus dem C++-`insitu_postproc.cpp`, ohne das gesamte 3D-Volumen in den GPU-VRAM zu laden.
+
 
 

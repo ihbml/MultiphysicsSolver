@@ -66,7 +66,7 @@ Alle Colormaps werden in `wgpu` als **1D-Lookup-Texturen (256–1024 Stützstell
 | :--- | :--- | :--- | :--- |
 | **1. Inferno** | Sequenziell *(Perceptually Uniform)* | Tiefschwarz $\rightarrow$ Violett $\rightarrow$ Feuerrot $\rightarrow$ Gelbweiß (monoton steigende Helligkeit $L^*$) | Temperatur $T$, Enthalpie $h$, Wärmestromdichte $\dot{q}_w$, Strahlungsintensität |
 | **2. Ampel (Traffic Light)** | Semantisch / Schwellenwert | Smaragdgrün $\rightarrow$ Amber Gold (`#FEC40B`) $\rightarrow$ Crimson (`#EF233C`) *(helligkeitsoptimiert gegen Rot-Grün-Blindheit)* | **Gitterqualität** ($y^+$-Zielbereich, Skewness, Non-Orthogonality), Sicherheitsfaktor, Batterie-Zelltemperatur-Limits |
-| **3. Aero** | Sequenziell / Divergierend | Tief-Marineblau $\rightarrow$ Eis-Cyan $\rightarrow$ Reinweiß $\rightarrow$ Warm-Orange $\rightarrow$ Karminrot | Aerodynamik: Mach-Zahl $Ma$, Druckbeiwert $c_p$, Geschwindigkeitsbetrag $\|\mathbf{U}\|$, Totaldruckverlust |
+| **3. Aero** | Sequenziell *(Aerodynamik)* | Nachtblau (`#050B2E`) $\rightarrow$ Electric Blue (`#004AFD`) $\rightarrow$ Cloud (`#DFE5EB`) *(divergierende Größen nutzen Moreland Cool-Warm)* | Aerodynamik: Mach-Zahl $Ma$, Druckbeiwert $c_p$, Geschwindigkeitsbetrag $\|\mathbf{U}\|$, Totaldruckverlust |
 | **4. Grün – Weiß** | Sequenziell *(Monochromatisch)* | Dunkel-Waldgrün $\rightarrow$ Smaragd $\rightarrow$ Mint $\rightarrow$ Reinweiß (bzw. invertierbar Weiß $\rightarrow$ Grün) | Spezies-Massenanteile (`H2`, `CH4`, `CO`), Wandfilmdicke (`filmHeight`), Porosität, katalytische Umsatzrate |
 | **5. Dark Ember (10-Step)** | Sequenziell / Diskret *(Referenzbild 1)* | `#03071E` $\rightarrow$ `#370617` $\rightarrow$ `#6A040F` $\rightarrow$ `#9D0208` $\rightarrow$ `#D00000` $\rightarrow$ `#DC2F02` $\rightarrow$ `#E85D04` $\rightarrow$ `#F48C06` $\rightarrow$ `#FAA307` $\rightarrow$ `#FBB539` | Hochtemperatur-Gasturbinenschaufeln (CHT), Ablations-Wärmelasten, glühende Festkörperzonen |
 | **6. Fire Scheme (6-Step)** | Sequenziell *(Referenzbild 2)* | `#801100` $\rightarrow$ `#B62203` $\rightarrow$ `#D73502` $\rightarrow$ `#FC6400` $\rightarrow$ `#FF7500` $\rightarrow$ `#FAC000` | Verbrennungszonen, Exothermie-Quellterme, Thermal-Runaway-Hotspots |
@@ -156,9 +156,9 @@ Aus der mathematischen Überprüfung der Paletten (CIE $L^*$, Oklab $\Delta E$, 
 7. **Feste Wertebereiche, symmetrischer Null-Lock (`zeroLock`) & eingebettete Legende:**
    * Bei divergenten Maps (*Smooth Cool Warm*, *Fast*) auf vorzeichenbehafteten Größen ($c_p$, $p - p_\infty$, $U_x$) hält ein `zeroLock`-Schalter $[\text{Min}, \text{Max}]$ automatisch symmetrisch um $0$.
    * Jeder Screenshot-/Bildexport bettet Feldname, Einheit, Zahlenbereich, Colormap und Zeitschritt direkt ins Bild ein.
-8. **Offene Bestätigungspunkte durch den User:**
-   * `#11217` $\rightarrow$ normiert als `#111217` (*Deep Obsidian*) – bitte kurz bestätigen.
-   * **Aero-Colormap:** Aktuell als *Nachtblau (`#050B2E`) $\rightarrow$ Electric Blue (`#004AFD`) $\rightarrow$ Cloud (`#DFE5EB`)* definiert (oder alternativ klassisch divergierend Blau–Weiß–Rot) – bitte gewünschte Variante bestätigen.
+8. **Bestätigte Festlegungen (2026-12-17):**
+   * `#11217` $\rightarrow$ normiert als `#111217` (*Deep Obsidian*) — **bestätigt**.
+   * **Aero-Colormap:** Sequenziell als *Nachtblau (`#050B2E`) $\rightarrow$ Electric Blue (`#004AFD`) $\rightarrow$ Cloud (`#DFE5EB`)* festgelegt (für vorzeichenbehaftete divergierende Größen wird *Moreland Cool-Warm* verwendet) — **bestätigt**.
 
 ---
 
@@ -199,3 +199,77 @@ Aus der mathematischen Überprüfung der Paletten (CIE $L^*$, Oklab $\Delta E$, 
    * `cad_surface.wgsl` wendet pauschal `aces_tonemap()` an. Das darf **nur** im CAD-Studio-Modus aktiv sein; unser CFD-Modus (`Unlit Scientific`) umgeht Tonemapping komplett.
 5. **Reaktiver Event-Loop statt Dauer-Redraw:**
    * `app.rs` in `Qwen38maxCADRender1` feuert in `about_to_wait` ununterbrochen `window.request_redraw()`. Wir erzwingen wie in Abschnitt 4.3 definiert `ControlFlow::Wait` (0 % GPU-Last im Idle).
+
+---
+
+## 7. Verbindliche UI/UX-Zielbilder & Erweiterte Cockpit-Spezifikation (Stand: 2026-12-17)
+
+> **Status:** Design-Freeze für Meilenstein M0 abgeschlossen. Statt konkurrierender UI-Philosophien (Web-Dashboard vs. ANSYS vs. Node-Graph) vereint das Cockpit **ein einziges, konsistentes Chassis** aus kompaktem **nTop-Block-Stack** und **Blender-Workspace-Ergonomie**.
+
+### 7.1 Galerie der 5 verbindlichen UI-Zielbilder
+
+| 1. `CAD & Physics Setup` — nTop-Block-Stack + MatCap + Outliner | 2. `Physics` — X-Ray Volumen-/Fluss-Previz + Multiphysics Coupling Graph |
+| :---: | :---: |
+| ![Target Setup MatCap](assets/target_setup_matcap.jpg) | ![Target Physics X-Ray & Coupling Graph](assets/target_physics_xray_graph.jpg) |
+| **Leitbild für Setup:** Nur aktive Blöcke mit 4px Farbstreifen links + `+ Add Block (Ctrl+K)`, plastisches MatCap-CAD-Shading mit scharfen Kanten, `#004AFD`-Patch-Selektion, rechter `Scene Outliner` + `Patch Inspector`. | **Leitbild für gekoppelte Physik:** X-Ray-Vorschau zeigt innere Fluid-/Solid-Volumen & Strömungs-/Wärmeflusspfeile *vor* dem Solver-Start; synchroner **Multiphysics Coupling Graph** unten + `Node Inspector` rechts. |
+
+| 3. `Solve` — 60 µm Grenzschicht-Zoom + Diskrete Ampel + Residuen | 4. `Post-Processing` — Capped Section Cut + Unlit `Inferno` + Line Probe |
+| :---: | :---: |
+| ![Target Solve Boundary Layer Zoom](assets/target_solve_bl_zoom.jpg) | ![Target Post-Processing Slice & Plots](assets/target_post_slice_plots.jpg) |
+| **Leitbild für Solve & Qualität:** Zoom-Scale-HUD (`5m → 1µm`), flache Pro-Zelle-Ampelqualität mit Acid-Lime-Defektzellen-Callout (`#B9F500`), Qualitäts-Histogramme rechts, log10-Residuen + Live-Telemetrie unten. | **Leitbild für Post:** Echte geschlossene, schraffierte Schnittebene mit Amber-Kante, unverfälschtes `Inferno` (16 Iso-Bänder + dünne Iso-Linien, bitgenau zur Legende), ziehbare 3D-Sonde `pA ↔ pB` synchron zu `Cp(x/c)` & `u+(y+)`. |
+
+**5. `Compare` & `Zen Inspect (Shift+Space)` — Synchronisierter A/B-Wipe, Surface-LIC, Moreland-ΔT, Pie-Menu & Pareto-Front:**
+
+![Target Compare & Zen Inspect](assets/target_compare_zen_wipe.jpg)
+
+---
+
+### 7.2 Workspace-Layout-Matrix (Ein konsistentes Cockpit für alle Phasen)
+
+| Workspace-Tab | Linkes Panel | 3D-Viewport-Modus | Rechtes Panel (einklappbar) | Unterer Kontext-Drawer |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. `CAD & Domain`** | Kompakter Block-Stack (`CAD`, `Audit`, `Domain-Box`, `Spatial Rules`) | Studio-MatCap + Cavity + B-Rep/Boundary-Kanten + `R32Uint`-Picking | `Scene Outliner` (Bauteile/Patches) + `Patch Inspector` | *(standardmäßig eingeklappt; optional Geometry-Audit-Log)* |
+| **2. `Meshing`** | Block-Stack (`Octree HexCore`, `Boundary Layers`, `Refinements`) | Wireframe / Flat-Quality (`CFDMSH02`) + Extreme-Zoom `5m → 1µm` | `Mesh Metrics` (Histogramme: Skewness, Non-Ortho, Aspect Ratio) | *(eingeklappt; optional Mesher-Fortschritt/Log)* |
+| **3. `Physics`** | Block-Stack (nur aktive Physik- & BC-Blöcke + `+ Add Block`) | **X-Ray Previz** (Fluid/Solid-Volumen + 3D-Richtungspfeile) & BC-HUD | `Node Inspector` bzw. `Patch/Material Inspector` | **Bidirektionaler `Multiphysics Coupling Graph`** (Workflow & Kopplungen) |
+| **4. `Solve`** | Kompakt oder eingeklappt (Fokus auf Netz & Konvergenz) | Live-SHM-Feld (`CFDFLD03`) oder Flat-Quality-Zoom + `NaN`-Detektor | `Mesh Quality` + `Solver Controls` (`Pause`, `Write Now`, `Stop`) | **`Solve Monitor`:** log10-Residuenplot + Live-Telemetrie-Tabelle |
+| **5. `Post`** | Post-Operator-Stack (`Field`, `Colormap`, `Section Plane`, `Line Probe`, `SI Calc`) | **Unlit Scientific LUT** (ohne ACES) + Capped Section Cut + 3D-Sonden | Vertikale Legende im Viewport + `Probe / Calculator Inspector` | **`Post Plot Drawer`:** `Cp(x/c)`, `Tw(x/c)`, `y+(x/c)`, `u+(y+)`, Zeitleiste |
+| **6. `Compare`** | Eingeklappt (oder Run-Auswahl A/B + Sweep-Liste) | Synchronisierter **A/B-Wipe / Split** (MatCap+LIC vs. Moreland-Δφ) | Nullzentrierte Δ-Legende + KPI-Delta-Vergleich | Pareto-Front (`Δp0` vs. `Cd`) & Run-KPI-Tabelle |
+| **`Zen Inspect` (`Shift+Space`)** | Ausgeblendet | 95 % Vollbild-Viewport + `Ctrl+K` Palette + Radial-Pie-Menu + Scale-HUD | Ausgeblendet (nur minimale Legende/KPI-Leiste) | Ausgeblendet |
+
+---
+
+### 7.3 X-Ray Physics- & Volumen-Previz (Setup-Vorschau vor dem Solver-Start)
+Im `Physics`-Workspace bietet der Viewport einen umschaltbaren **X-Ray-Previz-Modus** (`X-Ray` in der Viewport-Header-Leiste), damit der Ingenieur die physikalische Konfiguration *vor* dem Starten einer teuren Rechnung visuell prüfen kann:
+1. **Außenschale (Gehäuse / Festkörperhülle):** Fresnel-X-Ray-Shading (halbtransparente Konturen, hohe Kantenlesbarkeit).
+2. **Innere Volumen & Interfaces:** Semantisch getönte Volumen-Vorschau (z. B. Kühlkanal / Fluid-Region in Electric Blue `#004AFD`, beheizter Festkörperkern / CHT-Zone in Amber Gold `#FEC40B`).
+3. **3D-Fluss- & Kopplungspfeile:** GPU-instanzierte 3D-Pfeil-Overlays direkt an Einlässen ($\mathbf{U}_{\text{in}}$), Auslässen, CHT-Grenzflächen ($\dot{q}_{\text{CHT}}$), Strahlungswänden und MRF-Rotationszonen.
+4. **Harte Abgrenzung zu Abschnitt 5.6:** X-Ray-Transparenz ist **ausschließlich** im CAD-/Physics-Setup-Modus zulässig — niemals auf aktiven wissenschaftlichen Skalarfeldern im `Post`-Modus (dort gelten strikt opake Unlit-Flächen und geschlossene Schnittebenen).
+
+---
+
+### 7.4 Bidirektionaler Workflow-, Multiphysik- & Optimierungs-Node-Graph
+Der untere **Node-Graph** im `Physics`-Workspace ist kein separates Spielzeug, sondern bildet gemeinsam mit dem linken **Block-Stack** eine **Single Source of Truth**:
+* **Bidirektionale Synchronität:** Aktivieren, Deaktivieren, Hinzufügen oder Ändern eines Moduls im linken Block-Stack aktualisiert sofort die Knoten und Leitungen im Node-Graph — und umgekehrt (analog zu Blender Modifier-Stack ↔ Geometry Nodes).
+* **Typisierte, farbcodierte Kopplungs-Ports:** Jede Verbindung trägt ihren physikalischen Datentyp (`Geometry`, `Mesh`, `U, p`, `T_wall, q_cht`, `q_rad`, `Species`, `SHM State`). Ungültige oder unvollständige Kopplungen (z. B. Strahlung aktiv ohne Energiegleichung) werden sofort an der Leitung markiert.
+* **Kontextsensitiver `Node Inspector` (rechts unten):** Klick auf einen Knoten oder ein Kopplungs-Interface öffnet gezielt dessen Kopplungs- und Numerikparameter (z. B. `CHT Interface`: `Aitken-Delta2 Robin-Robin`, `R_contact = 1.2e-4 m²K/W`, `Under-relaxation = 0.75`).
+* **Erweiterbarkeit zum Workflow- & Optimierungs-Graph (Phase 4):** Derselbe DAG-Canvas unterstützt zukünftig geschlossene Optimierungsschleifen:
+  `Design-Variablen (CAD/NURBS / SIMP)` $\rightarrow$ `Morph / Remesh` $\rightarrow$ `Primal Solver` $\rightarrow$ `Zielfunktionen (Cd, Δp0, Tmax) & Nebenbedingungen` $\rightarrow$ `Adjoint / MMA / Pareto`.
+
+---
+
+### 7.5 Kontextsensitive 3D-HUD-Overlays für Rand- & Anfangsbedingungen (`Overlays: On/Off`)
+Um Rand- und Anfangsbedingungen direkt an der 3D-Geometrie sichtbar zu machen, ohne den Viewport zu überladen, gilt ein **dreistufiges HUD-Modell**:
+1. **Stufe 0 (`Overlays: Off`):** Reiner 3D-Viewport ohne Text- oder Pin-Overlays.
+2. **Stufe 1 (Anker-Pins — Standard bei `Overlays: On`):** Kompakte, unaufdringliche Mini-Pins direkt am Patch-Schwerpunkt (`IN`, `OUT`, `WALL`, `CHT`, `IC`) in der jeweiligen Kategorie-Farbe.
+3. **Stufe 2 (Expandierte 3D-Leader-Karte — bei Hover, Klick oder `Overlays: BCs`):** Der aktive Pin klappt sich direkt am Objekt zu einer schlanken Matte-Carbon-Karte mit abgeknickter Führungslinie auf (z. B. `Inlet_01 · Velocity Inlet · v = 45.0 m/s · T = 850 K` bzw. für Zonen `Initial: T0 = 300 K · p0 = 101.3 kPa`).
+   * **Anti-Overlap-Regel:** Ein leichtgewichtiger 2D-Screen-Space-Abstandslöser verhindert, dass sich mehrere geöffnete Karten gegenseitig verdecken.
+   * **Quick-Edit:** Ein Klick auf die Karte selektiert das zugehörige Patch/Modul im Inspector bzw. Block-Stack.
+
+---
+
+### 7.6 Chassis- & Ergonomie-Leitlinien (Anti-Web-Dashboard-Regeln)
+1. **Hohe Engineering-Dichte:** Kompakte Zeilenhöhen (`22–26px`), scharfe `2px`-Eckenradien, feine `1px`-Hairlines (`#282B36`), **keine** Web-Card-Schlagschatten und **keine** überdimensionierten runden Toggle-Pillen.
+2. **Nur aktive Blöcke im Stack:** Keine Listen mit 10+ ausgegrauten `OFF`-Modulen. Ganz oben im Block-Stack sitzt ein einziges `+ Add Block (Ctrl+K)`-Suchfeld; der Stack wächst exakt mit dem Case.
+3. **Angedockte Viewport-Steuerung:** Alle Viewport-Steuerungen (Shading, Wireframe, X-Ray, Section Cut, Kamera-Presets, `Overlays: On/Off`) sitzen in einer **schmalen, angedockten `26px`-Kopfleiste** am oberen Rand des 3D-Fensters — **kein** schwimmender Kasten über dem unteren Teil des Bauteils.
+4. **Ruhiger Studio-Hintergrund im Setup:** Statt pechschwarzem `#000000` nutzt der 3D-Viewport im CAD-/Setup-/Post-Modus eine neutrale dunkle Studio-Vignette (`#24262D` Mitte $\rightarrow$ `#15171C` Rand), damit sowohl dunkle B-Rep-Kanten als auch die dunklen Enden von `Inferno`/`Dark Ember` sauber lesbar bleiben.
+5. **Statuszeile ganz unten:** Kompakte einzeilige Telemetrie am unteren Fensterrand (Zellzahl, Graph-Status, `wgpu`-Backend DX12/Vulkan, FPS, VRAM, 3D-Cursor-Koordinaten `X/Y/Z` in Tabular Mono).

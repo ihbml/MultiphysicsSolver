@@ -1,0 +1,11 @@
+pub mod binary_buffers;
+pub mod foam_adapter;
+pub mod materials;
+
+pub use binary_buffers::{
+    build_demo_turbine_blade, extract_crease_and_boundary_edges, pack_cfdgeo01, pack_cfdmsh02,
+    parse_cfdgeo01, parse_cfdmsh02, BufferError, CfdGeo01Owned, CfdMsh02Owned, EdgeKind,
+    EdgeSegment, SurfaceRenderData, HEADER_SIZE, MAGIC_CFDGEO01, MAGIC_CFDMSH02,
+};
+pub use foam_adapter::{foam_mesh_to_surface, open_shm_ring};
+pub use materials::{load_materials_db, MaterialEntry};

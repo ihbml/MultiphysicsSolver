@@ -1,0 +1,539 @@
+//! Main `eframe::App` wiring together `CockpitState`, `IpcClient`, `ViewportRenderer`, and `src/ui/`.
+
+use std::path::PathBuf;
+
+use eframe::egui_wgpu;
+use glam::Vec2;
+
+use crate::io::{parse_cfdgeo01, SurfaceRenderData};
+use crate::ipc::{IpcClient, IpcEvent};
+use crate::render::{nan_linear_rgba, CameraPreset, CameraState, SciUniforms, ViewportRenderer};
+use crate::state::{BackendStatus, CockpitState, WorkspaceTab};
+use crate::ui::{
+    bc_hud::draw_bc_hud_overlays,
+    block_stack::draw_block_stack,
+    node_graph::draw_workflow_graph_drawer,
+    outliner::draw_outliner_and_inspector,
+    post_drawer::{draw_post_legend_overlay, draw_post_plot_drawer},
+    solve_drawer::{
+        draw_defect_cell_callout, draw_solve_monitor_drawer, draw_solve_right_inspector,
+    },
+    theme::apply_cockpit_theme,
+    top_bar::draw_top_bar,
+    viewcube::{draw_viewcube, ViewCubeAction},
+    viewport_chrome::{
+        draw_arrow_legend_pill, draw_command_palette, draw_scale_jump_hud, draw_status_bar,
+        draw_viewport_header,
+    },
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct LaunchConfig {
+    pub screenshot_path: Option<PathBuf>,
+    pub initial_tab: Option<crate::state::WorkspaceTab>,
+    pub initial_shading: Option<crate::state::ShadingMode>,
+    pub initial_overlays: Option<crate::state::OverlayMode>,
+    pub show_gizmos: Option<bool>,
+}
+
+pub struct CfdCockpitApp {
+    state: CockpitState,
+    camera: CameraState,
+    viewport: Option<ViewportRenderer>,
+    render_state: Option<egui_wgpu::RenderState>,
+    ipc: Option<IpcClient>,
+    pending_import_file: Option<PathBuf>,
+    screenshot_path: Option<PathBuf>,
+    screenshot_requested: bool,
+    frame_counter: u32,
+}
+
+impl CfdCockpitApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
+        apply_cockpit_theme(&cc.egui_ctx);
+
+        let mut state = CockpitState::default();
+        if let Some(t) = cfg.initial_tab {
+            state.set_tab(t);
+        }
+        if let Some(s) = cfg.initial_shading {
+            state.shading = s;
+        }
+        if let Some(o) = cfg.initial_overlays {
+            state.overlay_mode = o;
+        }
+        if let Some(g) = cfg.show_gizmos {
+            state.gizmos.show_any = g;
+        }
+        let mut camera = CameraState::default();
+        camera.fit_aabb(state.surface.aabb_min, state.surface.aabb_max);
+
+        let render_state = cc.wgpu_render_state.clone();
+        let viewport = render_state.as_ref().map(|rs| {
+            let info = rs.adapter.get_info();
+            state.adapter_name = format!("{} ({:?})", info.name, info.backend);
+            let mut vp = ViewportRenderer::new(rs, 1280, 720);
+            vp.upload_surface(&rs.device, &state.surface);
+            vp.update_face_styles(&rs.queue, &state.spatial_rules.face_styles);
+            vp.update_previz(
+                &rs.device,
+                &state.surface,
+                &state.spatial_rules,
+                &state.gizmos,
+                &state.post,
+            );
+            vp.upload_sci_lut(&rs.queue, state.post.colormap, state.post.discrete_bands);
+            vp.upload_sci_scalars(
+                &rs.device,
+                &state.post.vertex_scalars,
+                &state.post.cell_scalars,
+            );
+            state.surface_dirty = false;
+            state.face_style_dirty = false;
+            state.previz_dirty = false;
+            state.sci_lut_dirty = false;
+            state.sci_field_dirty = false;
+            vp
+        });
+
+        let ipc = match IpcClient::spawn_default() {
+            Ok(client) => {
+                let _ = client.request_hello();
+                let _ = client.request_schema();
+                Some(client)
+            }
+            Err(err) => {
+                state.backend_status = BackendStatus::Error(err.clone());
+                state.last_status_msg = format!("Offline mode: {err}");
+                None
+            }
+        };
+
+        Self {
+            state,
+            camera,
+            viewport,
+            render_state,
+            ipc,
+            pending_import_file: None,
+            screenshot_path: cfg.screenshot_path,
+            screenshot_requested: false,
+            frame_counter: 0,
+        }
+    }
+
+    fn poll_ipc(&mut self) {
+        let Some(ipc) = &self.ipc else { return };
+        for ev in ipc.poll_events() {
+            match ev {
+                IpcEvent::Hello(h) => {
+                    self.state.backend_status = BackendStatus::Ready(h.backend_version.clone());
+                    self.state.last_status_msg = format!(
+                        "Connected to backend v{} ({} capabilities)",
+                        h.backend_version,
+                        h.capabilities.len()
+                    );
+                    self.state.hello = Some(h);
+                }
+                IpcEvent::SchemaLoaded(schemas) => {
+                    let count = schemas.len();
+                    self.state.install_schema(schemas);
+                    self.state.last_status_msg =
+                        format!("Loaded {count} multiphysics modules from schema.get");
+                }
+                IpcEvent::GeometryImported(res) => {
+                    if let Some(buf_path) = res.binary_buffer_path.as_deref() {
+                        match std::fs::read(buf_path).and_then(|bytes| {
+                            parse_cfdgeo01(&bytes)
+                                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                        }) {
+                            Ok(geo) => {
+                                let name = self
+                                    .pending_import_file
+                                    .as_ref()
+                                    .and_then(|p| p.file_name())
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| res.geometry_id.clone());
+                                let surf = SurfaceRenderData::from_cfdgeo01(
+                                    name,
+                                    geo,
+                                    res.patches.clone(),
+                                );
+                                self.camera.fit_aabb(surf.aabb_min, surf.aabb_max);
+                                self.state.set_surface(surf);
+                                self.state.last_status_msg = format!(
+                                    "Imported {} ({} tris, watertight={})",
+                                    res.geometry_id, res.n_triangles, res.is_watertight
+                                );
+                            }
+                            Err(e) => {
+                                self.state.last_status_msg =
+                                    format!("Failed to read CFDGEO01 buffer: {e}");
+                            }
+                        }
+                    }
+                }
+                IpcEvent::RpcError { method, message } => {
+                    self.state.last_status_msg = format!("IPC error in {method}: {message}");
+                }
+                IpcEvent::Disconnected(reason) => {
+                    self.state.backend_status = BackendStatus::Error(reason.clone());
+                    self.state.last_status_msg = format!("Backend IPC disconnected: {reason}");
+                }
+            }
+        }
+    }
+
+    fn trigger_import_dialog(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("CAD Geometry", &["step", "stp", "stl", "obj", "prt"])
+            .pick_file();
+        let Some(path) = picked else { return };
+        self.pending_import_file = Some(path.clone());
+        if let Some(ipc) = &self.ipc {
+            let tmp = std::env::temp_dir().join("cfdsolver_import_latest.cfdgeo01");
+            match ipc.request_geometry_import(&path, &self.state.import_unit, &tmp) {
+                Ok(_) => {
+                    self.state.last_status_msg =
+                        format!("Importing {} via backend...", path.display());
+                }
+                Err(e) => {
+                    self.state.last_status_msg = format!("Import RPC failed: {e}");
+                }
+            }
+        } else {
+            self.state.last_status_msg = "Backend IPC not connected — cannot import CAD".into();
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        ctx.input(|i| {
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::K) {
+                self.state.command_palette_open = !self.state.command_palette_open;
+                self.state.command_palette_query.clear();
+            }
+            if i.modifiers.shift && i.key_pressed(egui::Key::Space) {
+                self.state.zen_mode = !self.state.zen_mode;
+                self.state.viewport_dirty = true;
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
+                if i.modifiers.shift {
+                    self.state.redo();
+                } else {
+                    self.state.undo();
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
+                self.state.redo();
+            }
+            if !i.modifiers.any() && i.key_pressed(egui::Key::F) && !ctx.wants_keyboard_input() {
+                self.camera
+                    .fit_aabb(self.state.surface.aabb_min, self.state.surface.aabb_max);
+                self.state.viewport_dirty = true;
+            }
+        });
+    }
+}
+
+impl eframe::App for CfdCockpitApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        self.poll_ipc();
+        self.handle_shortcuts(ctx);
+
+        // Built-in self-screenshot mode (`--screenshot <out.png>`) for automated visual comparison
+        if let Some(out_path) = self.screenshot_path.clone() {
+            let captured = ctx.input(|i| {
+                i.events.iter().find_map(|ev| match ev {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(img) = captured {
+                if let Err(e) = save_color_image_png(&out_path, &img) {
+                    eprintln!("Screenshot save failed: {e}");
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            if !self.screenshot_requested && self.frame_counter >= 6 {
+                self.screenshot_requested = true;
+                self.state.viewport_dirty = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::UserData::default(),
+                ));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+
+        // Poll lightly while waiting for async backend responses or live demo solver; otherwise 0% idle!
+        if self.state.solve.running && !self.state.solve.paused {
+            self.state.solve.step_demo_iteration();
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        } else if self.ipc.as_ref().is_some_and(|c| c.has_pending()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        let top_actions = draw_top_bar(ctx, &mut self.state);
+        if top_actions.import_cad_clicked {
+            self.trigger_import_dialog();
+        }
+        if top_actions.run_solver_clicked {
+            self.state.set_tab(WorkspaceTab::Solve);
+            self.state.solve.running = true;
+            self.state.solve.paused = false;
+            self.state.last_status_msg = format!(
+                "Solving coupled FVM (iter {}/{})",
+                self.state.solve.iteration, self.state.solve.max_iterations
+            );
+        }
+
+        let logs = self
+            .ipc
+            .as_ref()
+            .map(|c| c.recent_stderr_logs())
+            .unwrap_or_default();
+        draw_status_bar(ctx, &mut self.state, &logs);
+        draw_block_stack(ctx, &mut self.state);
+        draw_outliner_and_inspector(ctx, &mut self.state);
+        if matches!(self.state.tab, WorkspaceTab::Solve | WorkspaceTab::Meshing) {
+            draw_solve_right_inspector(ctx, &mut self.state);
+        }
+        draw_workflow_graph_drawer(ctx, &mut self.state);
+        if self.state.tab == WorkspaceTab::Post {
+            draw_post_plot_drawer(ctx, &mut self.state);
+        } else if self.state.tab == WorkspaceTab::Solve {
+            draw_solve_monitor_drawer(ctx, &mut self.state);
+        }
+        draw_command_palette(ctx, &mut self.state);
+
+        // Central 3D Viewport Panel
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let hdr = draw_viewport_header(ui, &mut self.state);
+                if let Some(p) = hdr.preset {
+                    self.camera.apply_preset(p);
+                    self.state.viewport_dirty = true;
+                }
+                if hdr.fit_requested {
+                    self.camera
+                        .fit_aabb(self.state.surface.aabb_min, self.state.surface.aabb_max);
+                    self.state.viewport_dirty = true;
+                }
+
+                let avail = ui.available_size().max(egui::vec2(64.0, 64.0));
+                let ppp = ctx.pixels_per_point();
+                let target_w = (avail.x * ppp).round().max(1.0) as u32;
+                let target_h = (avail.y * ppp).round().max(1.0) as u32;
+
+                if let (Some(vp), Some(rs)) = (&mut self.viewport, &self.render_state) {
+                    if vp.resize_if_needed(rs, target_w, target_h) {
+                        self.state.viewport_dirty = true;
+                    }
+                    if self.state.surface_dirty {
+                        vp.upload_surface(&rs.device, &self.state.surface);
+                        self.state.surface_dirty = false;
+                        self.state.face_style_dirty = true;
+                        self.state.previz_dirty = true;
+                        self.state.viewport_dirty = true;
+                    }
+                    if self.state.face_style_dirty {
+                        vp.update_face_styles(&rs.queue, &self.state.spatial_rules.face_styles);
+                        self.state.face_style_dirty = false;
+                        self.state.viewport_dirty = true;
+                    }
+                    if self.state.previz_dirty {
+                        vp.update_previz(
+                            &rs.device,
+                            &self.state.surface,
+                            &self.state.spatial_rules,
+                            &self.state.gizmos,
+                            &self.state.post,
+                        );
+                        self.state.previz_dirty = false;
+                        self.state.viewport_dirty = true;
+                    }
+                    if self.state.sci_lut_dirty {
+                        vp.upload_sci_lut(
+                            &rs.queue,
+                            self.state.post.colormap,
+                            self.state.post.discrete_bands,
+                        );
+                        self.state.sci_lut_dirty = false;
+                        self.state.viewport_dirty = true;
+                    }
+                    if self.state.sci_field_dirty {
+                        self.state.post.rebuild_field_buffers(&self.state.surface);
+                        vp.upload_sci_scalars(
+                            &rs.device,
+                            &self.state.post.vertex_scalars,
+                            &self.state.post.cell_scalars,
+                        );
+                        self.state.sci_field_dirty = false;
+                        self.state.viewport_dirty = true;
+                    }
+                    if self.state.viewport_dirty {
+                        let sci_u = build_sci_uniforms(&self.state);
+                        vp.write_sci_uniforms(&rs.queue, &sci_u);
+                        vp.render(
+                            &rs.device,
+                            &rs.queue,
+                            &self.camera,
+                            self.state.shading,
+                            self.state.show_grid,
+                            self.state.show_open_edge_warnings,
+                            self.state.show_flow_arrows,
+                            self.state.gizmos.show_any,
+                            self.state.selected_patch,
+                            self.state.hovered_patch,
+                        );
+                        self.state.viewport_dirty = false;
+                    }
+
+                    let img = egui::Image::new(egui::load::SizedTexture::new(
+                        vp.texture_id(),
+                        avail,
+                    ))
+                    .sense(egui::Sense::click_and_drag());
+                    let resp = ui.add(img);
+                    let vp_rect = resp.rect;
+
+                    // Camera interaction (Orbit = Left/Middle drag, Pan = Right or Shift+drag, Dolly = Wheel)
+                    if resp.dragged_by(egui::PointerButton::Secondary)
+                        || (resp.dragged_by(egui::PointerButton::Primary)
+                            && ctx.input(|i| i.modifiers.shift))
+                    {
+                        let d = resp.drag_delta();
+                        self.camera.pan(Vec2::new(d.x, d.y));
+                        self.state.viewport_dirty = true;
+                    } else if resp.dragged_by(egui::PointerButton::Primary)
+                        || resp.dragged_by(egui::PointerButton::Middle)
+                    {
+                        let d = resp.drag_delta();
+                        self.camera.orbit(Vec2::new(d.x, d.y));
+                        self.state.viewport_dirty = true;
+                    }
+
+                    if resp.hovered() {
+                        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+                        if scroll.abs() > 0.01 {
+                            self.camera.dolly(scroll);
+                            self.state.viewport_dirty = true;
+                        }
+                    }
+
+                    // 1-Pixel GPU R32Uint Patch Picking on click
+                    if resp.clicked() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let local = pos - vp_rect.min;
+                            let px = (local.x * ppp).round().max(0.0) as u32;
+                            let py = (local.y * ppp).round().max(0.0) as u32;
+                            let picked = vp.pick_pixel(&rs.device, &rs.queue, &self.camera, px, py);
+                            self.state.select_patch(picked);
+                        }
+                    }
+
+                    // Contextual 3D overlays: BC HUD (CAD/Physics), Defect Cell (Solve), Legend (Post), ViewCube + Home
+                    let render_origin = vp.render_origin();
+                    if matches!(self.state.tab, WorkspaceTab::CadDomain | WorkspaceTab::Physics) {
+                        draw_bc_hud_overlays(
+                            ui,
+                            vp_rect,
+                            &self.camera,
+                            render_origin,
+                            &mut self.state,
+                        );
+                        draw_arrow_legend_pill(ui, vp_rect, self.state.show_flow_arrows);
+                    } else if self.state.tab == WorkspaceTab::Solve {
+                        draw_defect_cell_callout(
+                            ui,
+                            vp_rect,
+                            &self.camera,
+                            render_origin,
+                            &self.state,
+                        );
+                    } else if self.state.tab == WorkspaceTab::Post {
+                        draw_post_legend_overlay(ui, vp_rect, &self.state);
+                    }
+
+                    if let Some(action) = draw_viewcube(ui, vp_rect, &self.camera) {
+                        match action {
+                            ViewCubeAction::Preset(preset) => {
+                                self.camera.apply_preset(preset);
+                            }
+                            ViewCubeAction::Home => {
+                                self.camera.apply_preset(CameraPreset::Iso);
+                                self.camera.fit_aabb(
+                                    self.state.surface.aabb_min,
+                                    self.state.surface.aabb_max,
+                                );
+                            }
+                        }
+                        self.state.viewport_dirty = true;
+                    }
+                    if let Some(scale_m) = draw_scale_jump_hud(ui, vp_rect, &self.camera) {
+                        self.camera.jump_to_scale(scale_m);
+                        self.state.viewport_dirty = true;
+                    }
+                }
+            });
+    }
+}
+
+fn build_sci_uniforms(state: &CockpitState) -> SciUniforms {
+    let p = &state.post;
+    let mut flags = 0u32;
+    if p.flat_per_cell {
+        flags |= 1;
+    }
+    if p.show_iso_lines {
+        flags |= 2;
+    }
+    if p.oor_hatching {
+        flags |= 4;
+    }
+    if p.section_plane.enabled {
+        flags |= 8;
+    }
+    if p.section_plane.cap_hatched {
+        flags |= 16;
+    }
+    let ext = (state.surface.aabb_max[1] - state.surface.aabb_min[1]).max(0.01) as f32;
+    let rim_w = if p.section_plane.amber_rim {
+        ext * 0.012_f32
+    } else {
+        0.0_f32
+    };
+    let n = glam::Vec3::from(p.section_plane.normal).normalize_or(glam::Vec3::Y);
+    SciUniforms {
+        range: [p.min_val, p.max_val, p.discrete_bands as f32, rim_w],
+        flags: [flags, 0, 0, 0],
+        plane_origin: [
+            p.section_plane.origin[0],
+            p.section_plane.origin[1],
+            p.section_plane.origin[2],
+            0.0,
+        ],
+        plane_normal: [n.x, n.y, n.z, 0.0],
+        nan_color: nan_linear_rgba(p.colormap),
+    }
+}
+
+fn save_color_image_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let w = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, image.size[0] as u32, image.size[1] as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+    let mut raw = Vec::with_capacity(image.pixels.len() * 4);
+    for p in &image.pixels {
+        raw.extend_from_slice(&p.to_array());
+    }
+    writer.write_image_data(&raw).map_err(|e| e.to_string())?;
+    Ok(())
+}
