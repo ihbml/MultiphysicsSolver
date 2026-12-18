@@ -301,6 +301,7 @@ class IPCService:
             "schema.get": self.endpoint_schema_get,
             "geometry.import": self.endpoint_geometry_import,
             "geometry.patches.update": self.endpoint_geometry_patches_update,
+            "geometry.preview_globe": self.endpoint_geometry_preview_globe,
             "mesh.generate": self.endpoint_mesh_generate,
             "job.cancel": self.endpoint_job_cancel,
             "materials.list": self.endpoint_materials_list,
@@ -400,6 +401,9 @@ class IPCService:
                 "c_abi_soa_lake",
                 "mphys_chunked_container",
                 "ml_bridge_aixelerator",
+                "globe_premesh_preview",
+                "cda_resolvent_adjoint",
+                "native_prt_jt_parser",
             ],
             "supported_formats": ["step", "stp", "stl", "obj", "prt", "mphys", "polyMesh", "openfoam"],
             "si_base_units": list(SI_BASE_UNITS),
@@ -590,6 +594,57 @@ class IPCService:
         if output_buffer_path and not errors:
             resp["binary_buffer_path"] = _atomic_write_bytes(str(output_buffer_path), entry["buffer"])
         return resp
+
+    # -------------------------------------------------------------------------
+    # 4b. geometry.preview_globe
+    # -------------------------------------------------------------------------
+    def endpoint_geometry_preview_globe(self, params: Any) -> Dict[str, Any]:
+        """Run native GLOBE Karras-Morton Barnes-Hut pre-mesh aero preview on cached geometry."""
+        if not isinstance(params, dict):
+            raise ValueError("geometry.preview_globe parameters must be an object")
+
+        geo_id = params.get("geometry_id")
+        if not geo_id or geo_id not in self._geometry_cache:
+            raise KeyError(f"Geometry ID '{geo_id}' not found in active session")
+
+        from backend.solver.globe_preview import preview_cad_aerodynamics
+
+        mesh: SurfaceMesh = self._geometry_cache[geo_id]["mesh"]
+        u_inf = tuple(float(x) for x in params.get("u_inf", (10.0, 0.0, 0.0)))
+        rho = float(params.get("rho", 1.225))
+        nu = float(params.get("nu", 1.5e-5))
+        p_inf = float(params.get("p_inf", 101325.0))
+        theta_mac = float(params.get("theta_mac", 0.5))
+        q_raw = params.get("query_points")
+        query_pts = np.asarray(q_raw, dtype=np.float64) if q_raw is not None else None
+
+        res = preview_cad_aerodynamics(
+            vertices=mesh.vertices,
+            faces=mesh.faces,
+            u_inf=u_inf,
+            rho=rho,
+            nu=nu,
+            p_inf=p_inf,
+            query_points=query_pts,
+            theta_mac=theta_mac,
+        )
+        return {
+            "geometry_id": geo_id,
+            "n_faces": int(len(mesh.faces)),
+            "cp_surf": res.cp_surf.tolist(),
+            "tau_w_surf": res.tau_w_surf.tolist(),
+            "u_query": res.u_query.tolist() if res.u_query is not None else None,
+            "cp_query": res.cp_query.tolist() if res.cp_query is not None else None,
+            "cl_est": float(res.cl_est),
+            "cd_p_est": float(res.cd_p_est),
+            "cd_f_est": float(res.cd_f_est),
+            "reynolds_num": float(res.reynolds_num),
+            "avg_tree_visits": float(res.avg_tree_visits),
+            "tree_build_ms": float(res.tree_build_ms),
+            "surf_eval_ms": float(res.surf_eval_ms),
+            "query_eval_ms": float(res.query_eval_ms),
+            "elapsed_ms": float(res.tree_build_ms + res.surf_eval_ms + res.query_eval_ms),
+        }
 
     # -------------------------------------------------------------------------
     # 5. mesh.generate

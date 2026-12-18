@@ -69,10 +69,24 @@ from backend.optimization.topopt_to_cad_bridge import (
     DensityFieldLevelSet,
     TopOptBodyFittedBridge,
 )
+from backend.optimization.topopt_advanced import (
+    BrinkmanSstConfig,
+    BrinkmanSstResult,
+    ConnectivityConfig,
+    ConnectivityResult,
+    eval_brinkman_sst,
+    eval_connectivity,
+    verify_brinkman_sst_cs,
+    verify_connectivity_cs,
+)
 
 __all__ = [
     "BodyFittedBridgeResult",
     "BrinkmanOptConfig",
+    "BrinkmanSstConfig",
+    "BrinkmanSstResult",
+    "ConnectivityConfig",
+    "ConnectivityResult",
     "ContinuationSchedule",
     "ContinuationStage",
     "DensityFieldLevelSet",
@@ -110,6 +124,8 @@ __all__ = [
     "UncertainParameter",
     "WendlandRbfMorpher",
     "compute_grayness_m_nd",
+    "eval_brinkman_sst",
+    "eval_connectivity",
     "native_brinkman_eval",
     "native_gcmma_subsolve",
     "native_helmholtz_adjoint",
@@ -117,4 +133,6 @@ __all__ = [
     "native_shape_eval",
     "native_shape_verify_complex_step",
     "native_verify_complex_step",
+    "verify_brinkman_sst_cs",
+    "verify_connectivity_cs",
 ]

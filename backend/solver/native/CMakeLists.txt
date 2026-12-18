@@ -57,6 +57,7 @@ set(SOLVER_SOURCES
     src/phase5d_special_physics_solver.cpp
     src/mpi_hpc_layer.cpp
     src/ml_bridge_solver.cpp
+    src/phase5i_advanced_kernels.cpp
 )
 
 if(CFD_ENABLE_CUDA)

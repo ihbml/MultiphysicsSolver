@@ -12,6 +12,7 @@ from backend.geometry.exporter.openfoam_exporter import OpenFOAMExporter
 from backend.geometry.models import AuditReport, BoundingBox, SurfaceMesh
 from backend.geometry.parsers.base_parser import BaseParser
 from backend.geometry.parsers.obj_parser import OBJParser
+from backend.geometry.parsers.prt_parser import PRTParser
 from backend.geometry.parsers.step_parser import STEPParser
 from backend.geometry.parsers.stl_parser import STLParser
 from backend.geometry.transformation.scaler import GeometryScaler
@@ -56,6 +57,7 @@ class CADGeometryEngine:
         max_edge: float = 0.05,
         weld_tolerance: float = 1e-7,
         allow_cad_fallback: bool = True,
+        prt_mode: str = "native_jt",
     ) -> CADGeometryEngine:
         """Load and parse any supported CAD geometry format (.stp, .stl, .obj, .prt).
 
@@ -80,7 +82,18 @@ class CADGeometryEngine:
         lower_name = path.name.lower()
         ext = path.suffix.lower()
 
-        # Step 1: If native format (.prt), route through CAD bridge
+        # Step 1: For Siemens NX .prt, try license-free native SPLMSSTR+JT parser first
+        # unless caller explicitly requested NX B-Rep translation.
+        if ext == ".prt" and prt_mode != "nx_brep":
+            try:
+                prt_parser = PRTParser()
+                self.current_mesh = prt_parser.parse(path, source="auto")
+                self.audit_report = None
+                return self
+            except Exception as ex:
+                logger.warning("Native PRT/JT parse failed for %s (%s); falling back to CADBridge.", path.name, ex)
+
+        # Step 1b: Route remaining native formats (or fallback) through CAD bridge
         if ext in self.cad_bridge.NATIVE_FORMATS:
             logger.info("Routing native CAD format %s through CADBridge...", ext)
             translated_path = self.cad_bridge.translate(
