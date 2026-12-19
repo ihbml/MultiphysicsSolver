@@ -378,8 +378,19 @@ impl PrevizPass {
             push_line(&mut lines, a, b, pink);
             let m = 0.004_f32.max(span_x * 0.035_f32);
             for pt in [a, b] {
-                push_line(&mut lines, pt - Vec3::Y * m, pt + Vec3::Y * m, pink);
-                push_line(&mut lines, pt - Vec3::Z * m, pt + Vec3::Z * m, pink);
+                let px = pt + Vec3::X * m;
+                let nx = pt - Vec3::X * m;
+                let py = pt + Vec3::Y * m;
+                let ny = pt - Vec3::Y * m;
+                let pz = pt + Vec3::Z * m;
+                let nz = pt - Vec3::Z * m;
+                for (u, v) in [
+                    (px, pz), (pz, nx), (nx, nz), (nz, px),
+                    (py, px), (py, pz), (py, nx), (py, nz),
+                    (ny, px), (ny, pz), (ny, nx), (ny, nz),
+                ] {
+                    push_line(&mut lines, u, v, pink);
+                }
             }
             if let Some(hi_idx) = post.line_probe.hovered_sample {
                 let n = post.line_probe.n_samples.max(2);
@@ -661,8 +672,8 @@ fn build_arrow_instances(
     let y1 = max.y - ext_v.y * 0.12;
 
     if has_inlet {
-        let n = 6usize;
-        let x_in = min.x - (arrow_scale as f64) * 1.18;
+        let n = 5usize;
+        let x_in = min.x - (arrow_scale as f64) * 1.95;
         for i in 0..n {
             let t = i as f64 / (n - 1) as f64;
             let p = DVec3::new(x_in, y0 + (y1 - y0) * t, z_mid);
@@ -693,17 +704,18 @@ fn build_arrow_instances(
     }
 
     if has_cht {
-        let n = 6usize;
-        let x_cht = min.x + ext_v.x * 0.14;
+        let n = 5usize;
+        let x_cht = min.x + ext_v.x * 0.24;
+        let cht_dir = Vec3::new(-0.25_f32, 0.0_f32, 0.968_f32).normalize().to_array();
         for i in 0..n {
-            let t = i as f64 / (n - 1) as f64;
+            let t = (i as f64 + 0.5_f64) / n as f64;
             let y = y0 + (y1 - y0) * t;
-            // Anchor cleanly on front/heated surface pointing outward along -X/-Z
-            let p = DVec3::new(x_cht, y, max.z + (arrow_scale as f64) * 0.08);
+            // Anchor on front/suction surface mid-chord, staggered cleanly from upstream Flow In
+            let p = DVec3::new(x_cht, y, max.z + (arrow_scale as f64) * 0.14);
             insts.push(ArrowInstanceGpu {
                 origin: camera_relative_f32(p, origin),
                 scale: arrow_scale * 0.78,
-                dir: [-0.82_f32, 0.0_f32, 0.57_f32],
+                dir: cht_dir,
                 _pad: 0.0_f32,
                 color: [0.99_f32, 0.36_f32, 0.02_f32, 1.0_f32], // Vivid Orange Heat Flux q_w
             });

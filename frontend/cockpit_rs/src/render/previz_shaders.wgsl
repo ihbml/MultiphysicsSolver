@@ -126,8 +126,8 @@ struct GizmoOut {
 fn vs_gizmo(in: GizmoIn) -> GizmoOut {
     var out: GizmoOut;
     var clip = frame.view_proj * vec4<f32>(in.pos, 1.0);
-    // Slight Reverse-Z pull so gizmo lines stay crisp over coincident planes
-    clip.z += 0.00018 * clip.w;
+    // Scale-invariant multiplicative Reverse-Z pull so gizmo lines stay crisp over coincident planes
+    clip.z *= 1.0015;
     out.clip_pos = clip;
     out.color = in.color;
     return out;

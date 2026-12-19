@@ -8,10 +8,11 @@ use glam::Vec2;
 use crate::io::{parse_cfdgeo01, SurfaceRenderData};
 use crate::ipc::{IpcClient, IpcEvent};
 use crate::render::{nan_linear_rgba, CameraPreset, CameraState, SciUniforms, ViewportRenderer};
-use crate::state::{BackendStatus, CockpitState, WorkspaceTab};
+use crate::state::{BackendStatus, CockpitState, OverlayMode, WorkspaceTab};
 use crate::ui::{
     bc_hud::draw_bc_hud_overlays,
     block_stack::draw_block_stack,
+    compare_hud::draw_compare_overlays,
     node_graph::draw_workflow_graph_drawer,
     outliner::draw_outliner_and_inspector,
     post_drawer::{draw_post_legend_overlay, draw_post_plot_drawer},
@@ -34,6 +35,7 @@ pub struct LaunchConfig {
     pub initial_shading: Option<crate::state::ShadingMode>,
     pub initial_overlays: Option<crate::state::OverlayMode>,
     pub show_gizmos: Option<bool>,
+    pub open_pie_menu: bool,
 }
 
 pub struct CfdCockpitApp {
@@ -65,8 +67,16 @@ impl CfdCockpitApp {
         if let Some(g) = cfg.show_gizmos {
             state.gizmos.show_any = g;
         }
+        if cfg.open_pie_menu {
+            state.compare.pie_menu_open = true;
+        }
         let mut camera = CameraState::default();
         camera.fit_aabb(state.surface.aabb_min, state.surface.aabb_max);
+        if cfg.initial_tab == Some(WorkspaceTab::Post) {
+            let hy = state.surface.aabb_max[1] - state.surface.aabb_min[1];
+            camera.target.y -= hy * 0.18;
+            camera.distance *= 0.92;
+        }
 
         let render_state = cc.wgpu_render_state.clone();
         let viewport = render_state.as_ref().map(|rs| {
@@ -184,6 +194,46 @@ impl CfdCockpitApp {
         }
     }
 
+    fn trigger_save_project(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("CFDSolver Project Intent", &["toml"])
+            .set_file_name("project.toml")
+            .save_file()
+        else {
+            return;
+        };
+        let intent = crate::io::ProjectIntent {
+            schema_version: 1,
+            geometry_name: self.state.surface.name.clone(),
+            import_unit: self.state.import_unit.clone(),
+            fluid_material: self.state.selected_fluid_material.clone(),
+            solid_material: self.state.selected_solid_material.clone(),
+            active_modules: self
+                .state
+                .active_blocks
+                .iter()
+                .map(|b| (b.module_id.clone(), b.variant.clone()))
+                .collect(),
+            cht_scheme: self.state.graph.cht_params.scheme.clone(),
+            cht_r_contact: self.state.graph.cht_params.r_contact_m2kw,
+            spatial_rules_count: self.state.spatial_rules.rules.len(),
+            farfield_multipliers: [
+                self.state.gizmos.farfield.upstream_l,
+                self.state.gizmos.farfield.downstream_l,
+                self.state.gizmos.farfield.lateral_l,
+            ],
+            mrf_rpm: self.state.gizmos.mrf.rpm,
+        };
+        match intent.save_to_path(&path) {
+            Ok(()) => {
+                self.state.last_status_msg = format!("Saved {}", path.display());
+            }
+            Err(e) => {
+                self.state.last_status_msg = format!("Save project.toml failed: {e}");
+            }
+        }
+    }
+
     fn trigger_import_dialog(&mut self) {
         let picked = rfd::FileDialog::new()
             .add_filter("CAD Geometry", &["step", "stp", "stl", "obj", "prt"])
@@ -230,6 +280,9 @@ impl CfdCockpitApp {
                 self.camera
                     .fit_aabb(self.state.surface.aabb_min, self.state.surface.aabb_max);
                 self.state.viewport_dirty = true;
+            }
+            if !i.modifiers.any() && i.key_pressed(egui::Key::Tab) && !ctx.wants_keyboard_input() {
+                self.state.compare.pie_menu_open = !self.state.compare.pie_menu_open;
             }
         });
     }
@@ -278,6 +331,9 @@ impl eframe::App for CfdCockpitApp {
         if top_actions.import_cad_clicked {
             self.trigger_import_dialog();
         }
+        if top_actions.save_project_clicked {
+            self.trigger_save_project();
+        }
         if top_actions.run_solver_clicked {
             self.state.set_tab(WorkspaceTab::Solve);
             self.state.solve.running = true;
@@ -295,6 +351,10 @@ impl eframe::App for CfdCockpitApp {
             .unwrap_or_default();
         draw_status_bar(ctx, &mut self.state, &logs);
         draw_block_stack(ctx, &mut self.state);
+        if self.state.import_cad_requested {
+            self.state.import_cad_requested = false;
+            self.trigger_import_dialog();
+        }
         draw_outliner_and_inspector(ctx, &mut self.state);
         if matches!(self.state.tab, WorkspaceTab::Solve | WorkspaceTab::Meshing) {
             draw_solve_right_inspector(ctx, &mut self.state);
@@ -363,6 +423,16 @@ impl eframe::App for CfdCockpitApp {
                         self.state.sci_lut_dirty = false;
                         self.state.viewport_dirty = true;
                     }
+                    if self.state.custom_field_upload_pending {
+                        vp.upload_sci_scalars(
+                            &rs.device,
+                            &self.state.post.vertex_scalars,
+                            &self.state.post.cell_scalars,
+                        );
+                        self.state.custom_field_upload_pending = false;
+                        self.state.sci_field_dirty = false;
+                        self.state.viewport_dirty = true;
+                    }
                     if self.state.sci_field_dirty {
                         self.state.post.rebuild_field_buffers(&self.state.surface);
                         vp.upload_sci_scalars(
@@ -374,7 +444,7 @@ impl eframe::App for CfdCockpitApp {
                         self.state.viewport_dirty = true;
                     }
                     if self.state.viewport_dirty {
-                        let sci_u = build_sci_uniforms(&self.state);
+                        let sci_u = build_sci_uniforms(&self.state, vp.size().0);
                         vp.write_sci_uniforms(&rs.queue, &sci_u);
                         vp.render(
                             &rs.device,
@@ -436,7 +506,7 @@ impl eframe::App for CfdCockpitApp {
 
                     // Contextual 3D overlays: BC HUD (CAD/Physics), Defect Cell (Solve), Legend (Post), ViewCube + Home
                     let render_origin = vp.render_origin();
-                    if matches!(self.state.tab, WorkspaceTab::CadDomain | WorkspaceTab::Physics) {
+                    if self.state.tab == WorkspaceTab::Physics {
                         draw_bc_hud_overlays(
                             ui,
                             vp_rect,
@@ -445,6 +515,16 @@ impl eframe::App for CfdCockpitApp {
                             &mut self.state,
                         );
                         draw_arrow_legend_pill(ui, vp_rect, self.state.show_flow_arrows);
+                    } else if self.state.tab == WorkspaceTab::CadDomain {
+                        if self.state.overlay_mode == OverlayMode::ExpandedBcs {
+                            draw_bc_hud_overlays(
+                                ui,
+                                vp_rect,
+                                &self.camera,
+                                render_origin,
+                                &mut self.state,
+                            );
+                        }
                     } else if self.state.tab == WorkspaceTab::Solve {
                         draw_defect_cell_callout(
                             ui,
@@ -455,6 +535,8 @@ impl eframe::App for CfdCockpitApp {
                         );
                     } else if self.state.tab == WorkspaceTab::Post {
                         draw_post_legend_overlay(ui, vp_rect, &self.state);
+                    } else if self.state.tab == WorkspaceTab::Compare {
+                        draw_compare_overlays(ui, vp_rect, &mut self.state);
                     }
 
                     if let Some(action) = draw_viewcube(ui, vp_rect, &self.camera) {
@@ -481,7 +563,7 @@ impl eframe::App for CfdCockpitApp {
     }
 }
 
-fn build_sci_uniforms(state: &CockpitState) -> SciUniforms {
+fn build_sci_uniforms(state: &CockpitState, vp_width_px: u32) -> SciUniforms {
     let p = &state.post;
     let mut flags = 0u32;
     if p.flat_per_cell {
@@ -499,6 +581,18 @@ fn build_sci_uniforms(state: &CockpitState) -> SciUniforms {
     if p.section_plane.cap_hatched {
         flags |= 16;
     }
+    let wipe_on = state.tab == WorkspaceTab::Compare
+        && state.compare.mode == crate::state::compare_state::CompareMode::Wipe;
+    if wipe_on {
+        flags |= 32;
+    }
+    if state.compare.show_surface_lic {
+        flags |= 64;
+    }
+    if matches!(state.tab, WorkspaceTab::Solve | WorkspaceTab::Meshing) {
+        flags |= 128;
+    }
+    let wipe_x_px = (state.compare.wipe_pos * (vp_width_px as f32)).round().max(1.0) as u32;
     let ext = (state.surface.aabb_max[1] - state.surface.aabb_min[1]).max(0.01) as f32;
     let rim_w = if p.section_plane.amber_rim {
         ext * 0.012_f32
@@ -508,7 +602,7 @@ fn build_sci_uniforms(state: &CockpitState) -> SciUniforms {
     let n = glam::Vec3::from(p.section_plane.normal).normalize_or(glam::Vec3::Y);
     SciUniforms {
         range: [p.min_val, p.max_val, p.discrete_bands as f32, rim_w],
-        flags: [flags, 0, 0, 0],
+        flags: [flags, wipe_x_px, 0, 0],
         plane_origin: [
             p.section_plane.origin[0],
             p.section_plane.origin[1],

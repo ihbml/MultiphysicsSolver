@@ -75,8 +75,8 @@ pub fn apply_cockpit_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
 
-    visuals.widgets.inactive.bg_fill = ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, HAIRLINE);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x13, 0x15, 0x1B);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x36, 0x3C, 0x4C));
     visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
 
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x27, 0x2A, 0x36);
@@ -86,6 +86,8 @@ pub fn apply_cockpit_theme(ctx: &egui::Context) {
     visuals.widgets.active.bg_fill = ACTIVE_PILL;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ELECTRIC_BLUE_TINT);
     visuals.widgets.active.corner_radius = CornerRadius::same(2);
+
+    visuals.slider_trailing_fill = true;
 
     ctx.set_visuals(visuals);
 

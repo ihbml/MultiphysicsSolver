@@ -1,6 +1,7 @@
 pub mod binary_buffers;
 pub mod foam_adapter;
 pub mod materials;
+pub mod project;
 
 pub use binary_buffers::{
     build_demo_turbine_blade, extract_crease_and_boundary_edges, pack_cfdgeo01, pack_cfdmsh02,
@@ -9,3 +10,4 @@ pub use binary_buffers::{
 };
 pub use foam_adapter::{foam_mesh_to_surface, open_shm_ring};
 pub use materials::{load_materials_db, MaterialEntry};
+pub use project::ProjectIntent;

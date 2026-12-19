@@ -201,9 +201,10 @@ fn draw_patch_and_rules_inspector(ui: &mut egui::Ui, state: &mut CockpitState) {
     // Live Spatial-Rule DSL Editor (adapted from `CAEVisOpus55Max.txt` rules/dsl.rs)
     ui.label(RichText::new("Spatial Rule DSL (live preview)").size(10.0).color(TEXT_MUTED));
     let dsl_resp = ui.add(
-        egui::TextEdit::singleline(&mut state.spatial_rules.custom_dsl_text)
+        egui::TextEdit::multiline(&mut state.spatial_rules.custom_dsl_text)
             .font(egui::FontId::monospace(9.5))
             .hint_text("normal.x < -0.9 and abs(x - bbox.x_min) < 1e-2")
+            .desired_rows(2)
             .desired_width(ui.available_width()),
     );
     if dsl_resp.changed() {

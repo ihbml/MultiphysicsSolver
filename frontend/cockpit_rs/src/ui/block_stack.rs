@@ -18,7 +18,7 @@ use crate::ui::theme::{
 };
 
 pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
-    if state.zen_mode {
+    if state.zen_mode || state.tab == WorkspaceTab::Solve {
         return;
     }
 
@@ -44,7 +44,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                 let heading = if state.tab == WorkspaceTab::Physics {
                     "Active Physics Pipeline"
                 } else {
-                    "Block Stack"
+                    "Simulation Setup"
                 };
                 ui.label(RichText::new(heading).strong().size(12.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -57,13 +57,9 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                 });
             });
             ui.label(
-                RichText::new(if state.tab == WorkspaceTab::Physics {
-                    "Click block to edit & focus node in Graph"
-                } else {
-                    "Top-to-bottom setup · synced with Outliner"
-                })
-                .size(9.5)
-                .color(TEXT_MUTED),
+                RichText::new("Ordered recipe: CAD -> Mesh -> Physics -> BCs (click to edit)")
+                    .size(9.5)
+                    .color(TEXT_MUTED),
             );
             ui.add_space(4.0);
 
@@ -81,9 +77,30 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
             ui.add_space(6.0);
 
             egui::ScrollArea::vertical().show(ui, |ui| {
+                let mut changed = false;
                 if show_core_blocks {
+                    let tab_key = state.tab as u8;
+                    let geo_exp_id = ui.id().with(("blk_01_geo_expanded", tab_key));
+                    let mut geo_expanded = ui.data_mut(|d| {
+                        *d.get_temp_mut_or(geo_exp_id, state.tab == WorkspaceTab::CadDomain)
+                    });
+
                     draw_striped_card(ui, ELECTRIC_BLUE, |ui| {
                         ui.horizontal(|ui| {
+                            let (chev_r, chev_resp) = ui.allocate_exact_size(
+                                egui::vec2(10.0, 14.0),
+                                egui::Sense::click(),
+                            );
+                            paint_chevron(ui.painter(), chev_r.center(), geo_expanded, TEXT_MUTED);
+                            let hdr_resp = ui.add(
+                                egui::Label::new(
+                                    RichText::new("01 Geometry").strong().size(11.5),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if chev_resp.clicked() || hdr_resp.clicked() {
+                                geo_expanded = !geo_expanded;
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -99,25 +116,18 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                             .size(9.5)
                                             .color(badge_col),
                                     );
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(format!(
-                                                        "CAD — {}",
-                                                        state.surface.name
-                                                    ))
-                                                    .strong()
-                                                    .size(11.5),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
                                 },
                             );
                         });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&state.surface.name)
+                                    .size(10.5)
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&state.surface.name);
                         ui.label(
                             RichText::new(format!(
                                 "{} verts · {} tris · {} patches",
@@ -126,15 +136,68 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 state.patches.len()
                             ))
                             .monospace()
-                            .size(10.0)
+                            .size(9.5)
                             .color(TEXT_MUTED),
                         );
+
+                        if geo_expanded {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Import Unit").size(10.0).color(TEXT_MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(&state.import_unit)
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(TEXT_PRIMARY),
+                                        );
+                                    },
+                                );
+                            });
+                            ui.add_space(2.0);
+                            let import_btn = egui::Button::new(
+                                RichText::new("Import CAD...")
+                                    .size(10.5)
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .min_size(egui::vec2(ui.available_width(), 22.0))
+                            .fill(ACTIVE_PILL)
+                            .stroke(Stroke::new(1.0_f32, HAIRLINE));
+                            if ui.add(import_btn).clicked() {
+                                state.import_cad_requested = true;
+                            }
+                        }
                     });
+                    ui.data_mut(|d| d.insert_temp(geo_exp_id, geo_expanded));
                     ui.add_space(5.0);
+
+                    let mesh_exp_id = ui.id().with(("blk_02_mesh_expanded", tab_key));
+                    let mut mesh_expanded = ui.data_mut(|d| {
+                        *d.get_temp_mut_or(mesh_exp_id, state.tab == WorkspaceTab::Meshing)
+                    });
+                    let base_cell_id = ui.id().with("blk_02_base_cell_mm");
+                    let bl_layers_id = ui.id().with("blk_02_bl_layers");
+                    let yplus_tmp_id = ui.id().with("blk_02_target_y_plus");
+                    let mut base_cell_mm = ui.data_mut(|d| *d.get_temp_mut_or(base_cell_id, 4.0_f64));
+                    let mut bl_layers = ui.data_mut(|d| *d.get_temp_mut_or(bl_layers_id, 12_u32));
+                    let linked_yplus = state.active_blocks.iter().find_map(|b| {
+                        if b.module_id == "Viscous" {
+                            if let Some(ParamValue::Float(v)) = b.values.get("target_y_plus") {
+                                return Some(*v);
+                            }
+                        }
+                        None
+                    });
+                    let mut target_y_plus = linked_yplus.unwrap_or_else(|| {
+                        ui.data_mut(|d| *d.get_temp_mut_or(yplus_tmp_id, 0.9_f64))
+                    });
 
                     draw_striped_card(ui, ACID_LIME, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Octree HexCore + BL").strong().size(11.5));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -144,18 +207,101 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                             .size(9.5)
                                             .color(TEXT_MUTED),
                                     );
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let (chev_r, chev_resp) = ui.allocate_exact_size(
+                                                egui::vec2(10.0, 14.0),
+                                                egui::Sense::click(),
+                                            );
+                                            paint_chevron(
+                                                ui.painter(),
+                                                chev_r.center(),
+                                                mesh_expanded,
+                                                TEXT_MUTED,
+                                            );
+                                            let hdr_resp = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "02 Mesh · Octree HexCore + BL",
+                                                        )
+                                                        .strong()
+                                                        .size(11.0),
+                                                    )
+                                                    .truncate()
+                                                    .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text("02 Mesh · Octree HexCore + BL");
+                                            if chev_resp.clicked() || hdr_resp.clicked() {
+                                                mesh_expanded = !mesh_expanded;
+                                            }
+                                        },
+                                    );
                                 },
                             );
                         });
                         draw_chips(ui, &["Strategy C", "16B Morton Octree", "y+ < 1.0"]);
+
+                        if mesh_expanded {
+                            ui.add_space(4.0);
+                            draw_mesh_drag_row(ui, "Base Cell [mm]", &mut base_cell_mm, 0.05..=200.0, 0.1, 2);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut bl_layers)
+                                                .range(0..=40)
+                                                .speed(0.25),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new("BL Layers")
+                                                        .size(10.0)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                            if draw_mesh_drag_row(ui, "Target y+", &mut target_y_plus, 0.05..=300.0, 0.05, 2) {
+                                if let Some(visc) = state
+                                    .active_blocks
+                                    .iter_mut()
+                                    .find(|b| b.module_id == "Viscous")
+                                {
+                                    if let Some(ParamValue::Float(v)) = visc.values.get_mut("target_y_plus") {
+                                        *v = target_y_plus;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    ui.data_mut(|d| {
+                        d.insert_temp(mesh_exp_id, mesh_expanded);
+                        d.insert_temp(base_cell_id, base_cell_mm);
+                        d.insert_temp(bl_layers_id, bl_layers);
+                        d.insert_temp(yplus_tmp_id, target_y_plus);
                     });
                     ui.add_space(5.0);
+
+                    ui.label(
+                        RichText::new("03 Physics Modules")
+                            .strong()
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(2.0);
                 }
 
                 let schemas: Vec<ModuleSchema> = state.schema_catalog.clone();
                 let mut remove_id: Option<String> = None;
                 let mut select_node: Option<String> = None;
-                let mut changed = false;
 
                 for block in &mut state.active_blocks {
                     let stripe = category_stripe_color(&block.ui_category);
@@ -236,8 +382,19 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                         } else if !block.values.is_empty() {
                             // Offline built-in editable parameters so cards work immediately without backend
                             for (param_key, val) in &mut block.values {
-                                let label = param_key.replace('_', " ");
-                                changed |= draw_param_row(ui, &block.module_id, param_key, &label, "Active solver parameter (synced)", "", None, None, &[], val);
+                                let (label, unit, min, max) = offline_param_meta(param_key);
+                                changed |= draw_param_row(
+                                    ui,
+                                    &block.module_id,
+                                    param_key,
+                                    &label,
+                                    "Active solver parameter (synced)",
+                                    unit,
+                                    min,
+                                    max,
+                                    &[],
+                                    val,
+                                );
                             }
                         }
                     });
@@ -259,7 +416,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                         paint_chevron(ui.painter(), chev_r.center(), show_expr, TEXT_MUTED);
                         let hdr_resp = ui.add(
                             egui::Label::new(
-                                RichText::new("Boundary Conditions (Rules)").strong().size(11.0),
+                                RichText::new("04 Boundary Conditions").strong().size(11.0),
                             )
                             .sense(egui::Sense::click()),
                         );
@@ -281,7 +438,6 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                         .rules
                         .iter()
                         .filter(|r| r.enabled)
-                        .take(4)
                         .map(|r| format!("{}: {}", r.kind.short_tag(), r.name))
                         .collect();
                     let refs: Vec<&str> = rule_chips.iter().map(String::as_str).collect();
@@ -295,11 +451,14 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 .color(TEXT_MUTED),
                         );
                         for r in &state.spatial_rules.rules {
-                            ui.label(
-                                RichText::new(format!("{} -> {}", r.name, r.rhai_preview))
-                                    .monospace()
-                                    .size(8.8)
-                                    .color(TEXT_MUTED),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("{} -> {}", r.name, r.rhai_preview))
+                                        .monospace()
+                                        .size(8.8)
+                                        .color(TEXT_MUTED),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
                             );
                         }
                     }
@@ -341,8 +500,6 @@ fn draw_param_row(
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(10.0).color(TEXT_MUTED))
-            .on_hover_text(desc);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !unit.is_empty() && unit != "-" {
                 ui.label(RichText::new(unit).monospace().size(9.5).color(TEXT_MUTED));
@@ -386,9 +543,54 @@ fn draw_param_row(
                     }
                 }
             }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(label).size(10.0).color(TEXT_MUTED)).truncate(),
+                )
+                .on_hover_text(desc);
+            });
         });
     });
     changed
+}
+
+fn draw_mesh_drag_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f64,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    max_decimals: usize,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            changed = ui
+                .add(
+                    egui::DragValue::new(value)
+                        .range(range)
+                        .speed(speed)
+                        .max_decimals(max_decimals),
+                )
+                .changed();
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(label).size(10.0).color(TEXT_MUTED));
+            });
+        });
+    });
+    changed
+}
+
+fn offline_param_meta(key: &str) -> (String, &'static str, Option<f64>, Option<f64>) {
+    match key {
+        "turbulence_intensity_pct" => ("Turbulence Intensity".into(), "%", Some(0.1), Some(50.0)),
+        "target_y_plus" => ("Target y+".into(), "", Some(0.05), Some(300.0)),
+        "r_contact_m2kw" => ("Contact Resistance".into(), "m²K/W", Some(0.0), Some(1.0)),
+        "wall_temp_k" => ("Wall Temperature".into(), "K", Some(100.0), Some(3500.0)),
+        "emissivity" => ("Emissivity".into(), "", Some(0.01), Some(1.0)),
+        "activation_ea_kj" => ("Activation Ea".into(), "kJ/mol", Some(1.0), Some(500.0)),
+        _ => (key.replace('_', " "), "", None, None),
+    }
 }
 
 fn block_role_badge(module_id: &str) -> (&'static str, Color32) {

@@ -1,5 +1,6 @@
 pub mod bc_hud;
 pub mod block_stack;
+pub mod compare_hud;
 pub mod node_graph;
 pub mod node_inspector;
 pub mod outliner;

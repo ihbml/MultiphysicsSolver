@@ -184,7 +184,7 @@ impl ViewportRenderer {
                 buffers: &[],
             },
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(revz_depth(true)),
+            depth_stencil: Some(revz_depth(false)),
             multisample: msaa_state,
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -266,7 +266,7 @@ impl ViewportRenderer {
                 topology: wgpu::PrimitiveTopology::LineList,
                 ..Default::default()
             },
-            depth_stencil: Some(revz_depth(true)),
+            depth_stencil: Some(revz_depth(false)),
             multisample: msaa_state,
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
@@ -403,6 +403,7 @@ impl ViewportRenderer {
         let origin = self.render_origin();
         self.previz.update_scene(device, surf, rules, gizmos, origin);
         self.previz.update_post_overlays(device, surf, post, origin);
+        self.scientific.update_slice(device, surf, post, origin);
     }
 
     pub fn upload_sci_lut(&self, queue: &wgpu::Queue, cmap: crate::render::colormaps::ColormapId, bands: u32) {
@@ -512,7 +513,7 @@ impl ViewportRenderer {
             edge_vb,
             edge_vertex_count,
             render_origin: origin,
-            floor_y_rel: (surf.aabb_min[1] - origin.y) as f32,
+            floor_y_rel: (surf.aabb_min[1] - origin.y - (surf.aabb_max[1] - surf.aabb_min[1]).max(0.01) * 0.015) as f32,
         });
     }
 
@@ -640,41 +641,28 @@ impl ViewportRenderer {
                 occlusion_query_set: None,
             });
 
-            // Draw floor grid before translucent X-Ray shells so grid never punches through glass
-            if show_grid {
+            // Draw floor grid before translucent X-Ray volumes/shells so grid never punches through glass
+            if show_grid && shading == ShadingMode::XRay {
                 pass.set_pipeline(&self.grid_pipeline);
                 pass.set_bind_group(0, &self.frame_bg, &[]);
                 pass.draw(0..3, 0..1);
             }
-
             if let Some(surf) = &self.gpu_surface {
                 if shading == ShadingMode::UnlitScientific {
-                    self.scientific.render(
-                        &mut pass,
-                        &self.frame_bg,
-                        &surf.bind_group,
-                        surf.vertex_draw_count,
-                    );
+                    self.scientific.render(&mut pass, &self.frame_bg, &surf.bind_group, surf.vertex_draw_count);
+                    self.scientific.render_slice(&mut pass, &self.frame_bg, &surf.bind_group);
                     self.previz.render_post_overlays(&mut pass, &self.frame_bg);
                 } else {
                     if shading == ShadingMode::XRay {
                         self.previz.render_volumes(&mut pass, &self.frame_bg);
                     }
-
-                    let pipe = if shading == ShadingMode::XRay {
-                        &self.xray_pipeline
-                    } else {
-                        &self.surface_pipeline
-                    };
+                    let pipe = if shading == ShadingMode::XRay { &self.xray_pipeline } else { &self.surface_pipeline };
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, &self.frame_bg, &[]);
                     pass.set_bind_group(1, &surf.bind_group, &[]);
                     pass.draw(0..surf.vertex_draw_count, 0..1);
 
-                    let draw_edges = matches!(
-                        shading,
-                        ShadingMode::MatCapEdges | ShadingMode::Wireframe | ShadingMode::XRay
-                    ) || show_open_warn;
+                    let draw_edges = matches!(shading, ShadingMode::MatCapEdges | ShadingMode::Wireframe | ShadingMode::XRay) || show_open_warn;
                     if draw_edges {
                         if let Some(evb) = &surf.edge_vb {
                             pass.set_pipeline(&self.edges_pipeline);
@@ -685,13 +673,13 @@ impl ViewportRenderer {
                     }
                 }
             }
-
-            self.previz.render_arrows_and_gizmos(
-                &mut pass,
-                &self.frame_bg,
-                show_flow_arrows,
-                show_gizmos,
-            );
+            // Draw floor grid after opaque surface/scientific/slice passes (before arrows/gizmos)
+            if show_grid && shading != ShadingMode::XRay {
+                pass.set_pipeline(&self.grid_pipeline);
+                pass.set_bind_group(0, &self.frame_bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.previz.render_arrows_and_gizmos(&mut pass, &self.frame_bg, show_flow_arrows, show_gizmos);
         }
 
         queue.submit(std::iter::once(enc.finish()));

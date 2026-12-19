@@ -1,5 +1,6 @@
 //! Central Single-Source-of-Truth state for the CFDSolver Cockpit.
 
+pub mod compare_state;
 pub mod gizmos;
 pub mod post_state;
 pub mod rule_dsl;
@@ -12,6 +13,7 @@ use std::collections::BTreeMap;
 use crate::io::{build_demo_turbine_blade, load_materials_db, MaterialEntry, SurfaceRenderData};
 use crate::ipc::{ModuleSchema, RevisionClock, SystemHelloResult};
 use crate::render::colormaps::ColormapId;
+use crate::state::compare_state::CompareState;
 use crate::state::gizmos::ActorGizmoState;
 use crate::state::post_state::{PostState, ScalarFieldId};
 use crate::state::solve_state::SolveState;
@@ -216,6 +218,7 @@ pub struct CockpitState {
     pub command_palette_open: bool,
     pub command_palette_query: String,
     pub import_unit: String,
+    pub import_cad_requested: bool,
 
     pub backend_status: BackendStatus,
     pub hello: Option<SystemHelloResult>,
@@ -234,6 +237,7 @@ pub struct CockpitState {
     pub face_style_dirty: bool,
     pub sci_lut_dirty: bool,
     pub sci_field_dirty: bool,
+    pub custom_field_upload_pending: bool,
     pub patches: Vec<PatchEntry>,
     pub selected_patch: Option<u32>,
     pub hovered_patch: Option<u32>,
@@ -244,6 +248,7 @@ pub struct CockpitState {
     pub graph: WorkflowGraphState,
     pub post: PostState,
     pub solve: SolveState,
+    pub compare: CompareState,
 
     pub adapter_name: String,
     pub last_status_msg: String,
@@ -269,7 +274,7 @@ fn seed_default_physics_blocks() -> Vec<ActivePhysicsBlock> {
             display_name: "Fluid Flow · k-omega SST".into(),
             ui_category: "flow_turbulence".into(),
             variant: "SST k-omega".into(),
-            expanded: false,
+            expanded: true,
             values: v_params,
         },
         ActivePhysicsBlock {
@@ -322,6 +327,7 @@ impl Default for CockpitState {
         let revisions = RevisionClock::default();
         let post = PostState::from_surface(&surface);
         let solve = SolveState::from_surface(&surface);
+        let compare = CompareState::from_surface(&surface);
         let mut graph = WorkflowGraphState::default();
         graph.sync_from_cockpit(
             &surface.name,
@@ -345,6 +351,7 @@ impl Default for CockpitState {
             command_palette_open: false,
             command_palette_query: String::new(),
             import_unit: "mm".into(),
+            import_cad_requested: false,
 
             backend_status: BackendStatus::Connecting,
             hello: None,
@@ -363,6 +370,7 @@ impl Default for CockpitState {
             face_style_dirty: true,
             sci_lut_dirty: true,
             sci_field_dirty: true,
+            custom_field_upload_pending: false,
             patches,
             selected_patch: None,
             hovered_patch: None,
@@ -373,6 +381,7 @@ impl Default for CockpitState {
             graph,
             post,
             solve,
+            compare,
 
             adapter_name: "wgpu".into(),
             last_status_msg: "Ready — demo blade loaded".into(),
@@ -386,6 +395,7 @@ impl CockpitState {
     /// Applies the Workspace-Layout-Matrix from `DESIGN_REFERENCE.md` §7.2.
     pub fn set_tab(&mut self, tab: WorkspaceTab) {
         self.tab = tab;
+        self.zen_mode = matches!(tab, WorkspaceTab::Compare);
         match tab {
             WorkspaceTab::CadDomain => {
                 self.show_right_panel = true;
@@ -447,7 +457,22 @@ impl CockpitState {
             }
             WorkspaceTab::Compare => {
                 self.show_graph_drawer = false;
-                self.show_right_panel = true;
+                self.show_right_panel = false;
+                self.show_flow_arrows = false;
+                self.shading = ShadingMode::UnlitScientific;
+                self.post.colormap = ColormapId::MorelandCoolWarm;
+                self.post.zero_lock = true;
+                self.post.discrete_bands = 16;
+                self.post.flat_per_cell = false;
+                self.post.show_iso_lines = true;
+                self.post.section_plane.enabled = false;
+                self.post.line_probe.enabled = false;
+                self.post.min_val = -self.compare.delta_max_k;
+                self.post.max_val = self.compare.delta_max_k;
+                self.post.vertex_scalars = self.compare.delta_vert_scalars.clone();
+                self.post.cell_scalars = self.compare.delta_cell_scalars.clone();
+                self.sci_lut_dirty = true;
+                self.custom_field_upload_pending = true;
             }
         }
         self.previz_dirty = true;
@@ -469,6 +494,7 @@ impl CockpitState {
         self.spatial_rules = SpatialRuleStore::from_surface(&surface);
         self.post = PostState::from_surface(&surface);
         self.solve = SolveState::from_surface(&surface);
+        self.compare = CompareState::from_surface(&surface);
         self.gizmos.fit_to_aabb(surface.aabb_min, surface.aabb_max);
         self.surface = surface;
         self.selected_patch = None;

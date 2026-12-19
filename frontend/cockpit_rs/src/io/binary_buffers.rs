@@ -550,19 +550,14 @@ pub fn build_demo_turbine_blade() -> SurfaceRenderData {
         let theta = TAU * (ip as f64) / (n_prof as f64);
         let xc = 0.5 * (1.0 - theta.cos()); // 0 at LE (ip=0), 1 at TE (ip=n_half)
         let camber = 0.10 * (4.0 * xc * (1.0 - xc));
-        // Exact closed trailing-edge NACA thickness (-0.1036 * xc^4 -> 0 at xc=1)
+        // Finite blunt trailing-edge offset (0.008 * xc) prevents zero-thickness Z-fighting while staying watertight
         let thick = (0.14
             * (0.2969 * xc.sqrt() - 0.1260 * xc - 0.3516 * xc * xc
                 + 0.2843 * xc.powi(3)
-                - 0.1036 * xc.powi(4)))
+                - 0.1036 * xc.powi(4))
+            + 0.008 * xc)
         .max(0.0);
-        let side = if ip == 0 || ip == n_half {
-            0.0
-        } else if ip < n_half {
-            1.0
-        } else {
-            -1.0
-        };
+        let side = if ip == 0 || ip == n_half { 0.0 } else if ip < n_half { 1.0 } else { -1.0 };
         let lx = (xc - 0.38) * chord;
         let lz = (camber + side * thick) * chord;
         let x = lx * ct - lz * st;
@@ -592,13 +587,9 @@ pub fn build_demo_turbine_blade() -> SurfaceRenderData {
             let c = ((is + 1) * n_prof + ip_next) as u32;
             let d = ((is + 1) * n_prof + ip) as u32;
 
-            let group = if ip < 3 || ip >= n_prof - 3 {
-                1 // Leading_Edge_Inlet
-            } else if (n_half - 2..=n_half + 1).contains(&ip) {
-                2 // Trailing_Edge_Outlet
-            } else {
-                0 // Blade_Wall
-            };
+            let group = if ip < 3 || ip >= n_prof - 3 { 1 } // Leading_Edge_Inlet
+            else if (n_half - 2..=n_half + 1).contains(&ip) { 2 } // Trailing_Edge_Outlet
+            else { 0 }; // Blade_Wall
 
             for tri in [[a, b, c], [a, c, d]] {
                 let p0 = DVec3::from(positions[tri[0] as usize]);
@@ -628,11 +619,8 @@ pub fn build_demo_turbine_blade() -> SurfaceRenderData {
             normals_f32.push(flat_n);
         }
         // Leading-edge triangle: (0, 1, n_prof - 1)
-        let le_tri = if flip_down {
-            [base, base + (n_prof - 1) as u32, base + 1]
-        } else {
-            [base, base + 1, base + (n_prof - 1) as u32]
-        };
+        let le_tri = if flip_down { [base, base + (n_prof - 1) as u32, base + 1] }
+            else { [base, base + 1, base + (n_prof - 1) as u32] };
         triangles.push(le_tri);
         face_groups.push(group);
 
@@ -654,11 +642,8 @@ pub fn build_demo_turbine_blade() -> SurfaceRenderData {
         }
 
         // Trailing-edge triangle: (n_half - 1, n_half, n_half + 1)
-        let te_tri = if flip_down {
-            [base + (n_half - 1) as u32, base + (n_half + 1) as u32, base + n_half as u32]
-        } else {
-            [base + (n_half - 1) as u32, base + n_half as u32, base + (n_half + 1) as u32]
-        };
+        let te_tri = if flip_down { [base + (n_half - 1) as u32, base + (n_half + 1) as u32, base + n_half as u32] }
+            else { [base + (n_half - 1) as u32, base + n_half as u32, base + (n_half + 1) as u32] };
         triangles.push(te_tri);
         face_groups.push(group);
     };

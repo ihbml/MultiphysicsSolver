@@ -1,0 +1,597 @@
+//! Milestone M4 Compare HUD, Radial Pie Menu, Pareto Front Card & SI Field Calculator.
+//!
+//! Matches `frontend/design_reference/assets/target_compare_zen_wipe.jpg`:
+//! - Top-left KPI delta pill (`ΔCd`, `Δp0 loss`, `ΔTmax`, `η`) + `Pie Menu (Tab)` & `LIC` toggles
+//! - Top-right zero-centered `ΔT = T_B - T_A [K] · Cool-Warm` legend below the ViewCube
+//! - Interactive A/B Wipe divider line and draggable handle pill
+//! - Bottom-left `Pareto Front · Δp_loss vs Cd` compact `egui_plot` card above Scale-Jump HUD
+//! - 6-sector matte radial Pie Menu with `#004AFD` hover highlight
+//! - nTop-style striped SI Field Calculator card with live 7-exponent dimensional checks
+
+use std::f32::consts::{PI, TAU};
+
+use egui::{Color32, CornerRadius, FontId, Mesh, Pos2, Rect, RichText, Shape, Stroke, StrokeKind};
+use egui_plot::{Corner, Legend, Line, Plot, PlotPoints, Points};
+
+use crate::calc::{check_expression, evaluate_derived_field, UnitRegistry};
+use crate::render::colormaps::{build_lut_rgba, ColormapId};
+use crate::state::compare_state::{CompareMode, CompareState};
+use crate::state::post_state::ScalarFieldId;
+use crate::state::{CockpitState, ShadingMode, WorkspaceTab};
+use crate::ui::theme::{
+    matte_toggle, ACID_LIME, ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, CRIMSON_RED,
+    ELECTRIC_BLUE, ELECTRIC_BLUE_TINT, ELEVATED, EMERALD_OK, HAIRLINE, OBSIDIAN, TEXT_MUTED,
+    TEXT_PRIMARY,
+};
+
+const LEGEND_STEPS: usize = 64;
+const PIE_SECTORS: usize = 6;
+const PIE_ARC_STEPS: usize = 20;
+const PIE_INNER_R: f32 = 34.0_f32;
+const PIE_OUTER_R: f32 = 98.0_f32;
+const PIE_GAP_RAD: f32 = 0.025_f32;
+const DEFAULT_SI_EXPR: &str = "p + 0.5 * rho * dot(U, U)";
+const PRESET_PTOTAL: &str = "p + 0.5 * rho * dot(U, U)";
+const PRESET_QDYN: &str = "0.5 * rho * dot(U, U)";
+const PRESET_BAD: &str = "p + 0.5 * dot(U, U)";
+
+/// Draws all Compare-workspace viewport overlays: KPI delta pill, zero-centered ΔT legend,
+/// interactive A/B Wipe divider + handle pill, Pareto front plot card, and radial Pie Menu.
+pub fn draw_compare_overlays(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitState) {
+    draw_kpi_delta_pill(ui, vp_rect, state);
+    draw_delta_t_legend(ui, vp_rect, state);
+    if state.compare.mode == CompareMode::Wipe {
+        draw_wipe_divider(ui, vp_rect, state);
+    }
+    draw_pareto_front_card(ui, vp_rect, &state.compare);
+    if state.compare.pie_menu_open {
+        draw_radial_pie_menu(ui, vp_rect, state);
+    }
+}
+
+/// Top-left monospace KPI delta pill paired with compact `Pie Menu (Tab)` and `LIC` toggles.
+fn draw_kpi_delta_pill(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitState) {
+    let (d_cd, d_dp0, d_tmax, d_eta) = state.compare.kpi_deltas();
+    let cd_col = if d_cd <= 0.0_f64 { EMERALD_OK } else { AMBER_GOLD };
+    let dp0_col = if d_dp0 <= 0.0_f64 { EMERALD_OK } else { AMBER_GOLD };
+    let tmax_col = if d_tmax <= 0.0_f64 { EMERALD_OK } else { AMBER_GOLD };
+    let eta_col = if d_eta >= 0.0_f64 { EMERALD_OK } else { AMBER_GOLD };
+
+    let pos = Pos2::new(vp_rect.left() + 12.0_f32, vp_rect.top() + 12.0_f32);
+    egui::Area::new(egui::Id::new("compare_kpi_delta_pill"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0_f32;
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 235))
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            kpi_segment(ui, "ΔCd:", &format!("{d_cd:+.1} cts"), cd_col);
+                            kpi_sep(ui);
+                            kpi_segment(ui, "Δp0 loss:", &format!("{d_dp0:+.2}%"), dp0_col);
+                            kpi_sep(ui);
+                            kpi_segment(ui, "ΔTmax:", &format!("{d_tmax:+.0} K"), tmax_col);
+                            kpi_sep(ui);
+                            kpi_segment(ui, "η:", &format!("{d_eta:+.2}%"), eta_col);
+                        });
+                    });
+
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 220))
+                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(4, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0_f32;
+                            if matte_toggle(ui, state.compare.pie_menu_open, "Pie Menu (Tab)").clicked() {
+                                state.compare.pie_menu_open = !state.compare.pie_menu_open;
+                            }
+                            if matte_toggle(ui, state.compare.show_surface_lic, "LIC").clicked() {
+                                state.compare.show_surface_lic = !state.compare.show_surface_lic;
+                                state.viewport_dirty = true;
+                            }
+                            if state.zen_mode && matte_toggle(ui, false, "Panels").clicked() {
+                                state.zen_mode = false;
+                                state.viewport_dirty = true;
+                            }
+                        });
+                    });
+            });
+        });
+}
+
+fn kpi_segment(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+    ui.label(RichText::new(label).monospace().size(10.5_f32).color(TEXT_MUTED));
+    ui.label(RichText::new(value).monospace().size(10.5_f32).color(color));
+}
+
+fn kpi_sep(ui: &mut egui::Ui) {
+    ui.label(RichText::new("·").monospace().size(10.5_f32).color(ACTIVE_BORDER));
+}
+
+/// Top-right zero-centered `ΔT = T_B - T_A [K] · Cool-Warm` legend below the ViewCube.
+fn draw_delta_t_legend(ui: &egui::Ui, vp_rect: Rect, state: &CockpitState) {
+    let painter = ui.painter_at(vp_rect);
+    let card_w = 178.0_f32;
+    let bar_h = (vp_rect.height() * 0.28_f32).clamp(112.0_f32, 168.0_f32);
+    let card_h = bar_h + 38.0_f32;
+    let top_y = vp_rect.top() + 114.0_f32;
+    let card_rect = Rect::from_min_size(
+        Pos2::new(vp_rect.right() - card_w - 12.0_f32, top_y),
+        egui::vec2(card_w, card_h),
+    );
+
+    painter.rect_filled(
+        card_rect,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 238),
+    );
+    painter.rect_stroke(card_rect, CornerRadius::same(2), Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Inside);
+    painter.text(
+        Pos2::new(card_rect.left() + 8.0_f32, card_rect.top() + 7.0_f32),
+        egui::Align2::LEFT_TOP,
+        "ΔT = T_B - T_A [K] · Cool-Warm",
+        FontId::proportional(10.0_f32),
+        TEXT_PRIMARY,
+    );
+
+    let bar_rect = Rect::from_min_size(
+        Pos2::new(card_rect.left() + 12.0_f32, card_rect.top() + 26.0_f32),
+        egui::vec2(16.0_f32, bar_h),
+    );
+    let lut = build_lut_rgba(ColormapId::MorelandCoolWarm, state.post.discrete_bands);
+    let step_h = bar_h / (LEGEND_STEPS as f32);
+    for s in 0..LEGEND_STEPS {
+        let u = ((s as f32) + 0.5_f32) / (LEGEND_STEPS as f32);
+        let t = 1.0_f32 - u;
+        let base = ((t * 255.0_f32).round() as usize).min(255) * 4;
+        let col = Color32::from_rgb(lut[base], lut[base + 1], lut[base + 2]);
+        let y0 = bar_rect.top() + (s as f32) * step_h;
+        let y1 = if s + 1 == LEGEND_STEPS { bar_rect.bottom() } else { y0 + step_h + 0.5_f32 };
+        painter.rect_filled(Rect::from_min_max(Pos2::new(bar_rect.left(), y0), Pos2::new(bar_rect.right(), y1)), CornerRadius::ZERO, col);
+    }
+    painter.rect_stroke(bar_rect, CornerRadius::ZERO, Stroke::new(1.0_f32, HAIRLINE), StrokeKind::Outside);
+
+    let lim = state.compare.delta_max_k.abs().max(1.0_f32);
+    let ticks = [lim, lim * 0.5_f32, 0.0_f32, -lim * 0.5_f32, -lim];
+    for (i, val) in ticks.iter().enumerate() {
+        let frac = (i as f32) / 4.0_f32;
+        let y = bar_rect.top() + bar_h * frac;
+        let tick_col = if i == 2 { TEXT_PRIMARY } else { ACTIVE_BORDER };
+        painter.line_segment([Pos2::new(bar_rect.right(), y), Pos2::new(bar_rect.right() + 5.0_f32, y)], Stroke::new(1.0_f32, tick_col));
+        painter.text(
+            Pos2::new(bar_rect.right() + 9.0_f32, y),
+            egui::Align2::LEFT_CENTER,
+            format_delta_tick(*val),
+            FontId::monospace(9.5_f32),
+            TEXT_PRIMARY,
+        );
+    }
+}
+
+/// Interactive vertical A/B wipe divider line and draggable centered handle pill.
+fn draw_wipe_divider(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitState) {
+    let wipe = state.compare.wipe_pos.clamp(0.08_f32, 0.92_f32);
+    let x = vp_rect.left() + wipe * vp_rect.width();
+    let painter = ui.painter_at(vp_rect);
+    let line_col = Color32::from_rgba_unmultiplied(TEXT_PRIMARY.r(), TEXT_PRIMARY.g(), TEXT_PRIMARY.b(), 238);
+    let halo_col = Color32::from_rgba_unmultiplied(OBSIDIAN.r(), OBSIDIAN.g(), OBSIDIAN.b(), 150);
+
+    painter.line_segment([Pos2::new(x - 1.5_f32, vp_rect.top()), Pos2::new(x - 1.5_f32, vp_rect.bottom())], Stroke::new(1.0_f32, halo_col));
+    painter.line_segment([Pos2::new(x + 1.5_f32, vp_rect.top()), Pos2::new(x + 1.5_f32, vp_rect.bottom())], Stroke::new(1.0_f32, halo_col));
+    painter.line_segment([Pos2::new(x, vp_rect.top()), Pos2::new(x, vp_rect.bottom())], Stroke::new(2.0_f32, line_col));
+
+    let label_a = state.compare.run_a().map(|r| r.name.as_str()).unwrap_or("Run A: Baseline");
+    let label_b = state.compare.run_b().map(|r| r.name.as_str()).unwrap_or("Run B: Adjoint Opt");
+    let pill_text = format!("< {label_a}  |  {label_b} (ΔT) >");
+    let galley = painter.layout_no_wrap(pill_text.clone(), FontId::proportional(10.5_f32), TEXT_PRIMARY);
+    let pill_w = (galley.size().x + 22.0_f32).clamp(180.0_f32, vp_rect.width() * 0.65_f32);
+    let pill_h = 24.0_f32;
+    let pill_rect = Rect::from_center_size(Pos2::new(x, vp_rect.center().y), egui::vec2(pill_w, pill_h));
+
+    let mut dragged_dx = 0.0_f32;
+    egui::Area::new(egui::Id::new("compare_wipe_handle_area"))
+        .fixed_pos(pill_rect.min)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(pill_rect.size(), egui::Sense::drag());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            let is_active = resp.hovered() || resp.dragged();
+            if resp.dragged() {
+                dragged_dx += resp.drag_delta().x;
+            }
+            let p = ui.painter();
+            let fill = if is_active {
+                Color32::from_rgba_unmultiplied(ACTIVE_PILL.r(), ACTIVE_PILL.g(), ACTIVE_PILL.b(), 245)
+            } else {
+                Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 238)
+            };
+            let border = if is_active { ELECTRIC_BLUE_TINT } else { ACTIVE_BORDER };
+            p.rect_filled(rect, CornerRadius::same(2), fill);
+            p.rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0_f32, border), StrokeKind::Inside);
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, pill_text, FontId::proportional(10.5_f32), TEXT_PRIMARY);
+        });
+
+    let line_hit = Rect::from_min_max(Pos2::new(x - 6.0_f32, vp_rect.top()), Pos2::new(x + 6.0_f32, vp_rect.bottom()));
+    let line_resp = ui
+        .interact(line_hit, ui.id().with("compare_wipe_line_drag"), egui::Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    if line_resp.dragged() {
+        dragged_dx += line_resp.drag_delta().x;
+    }
+
+    if dragged_dx.abs() > 0.0_f32 {
+        let inv_w = 1.0_f32 / vp_rect.width().max(1.0_f32);
+        let next = (state.compare.wipe_pos + dragged_dx * inv_w).clamp(0.08_f32, 0.92_f32);
+        if (next - state.compare.wipe_pos).abs() > 1.0e-5_f32 {
+            state.compare.wipe_pos = next;
+            state.viewport_dirty = true;
+        }
+    }
+}
+
+/// Bottom-left `Pareto Front · Δp_loss vs Cd` compact `egui_plot` card above Scale-Jump HUD.
+fn draw_pareto_front_card(ui: &mut egui::Ui, vp_rect: Rect, compare: &CompareState) {
+    let pos = Pos2::new(vp_rect.left() + 12.0_f32, (vp_rect.bottom() - 216.0_f32).max(vp_rect.top() + 56.0_f32));
+    let mut non_pareto: Vec<[f64; 2]> = Vec::new();
+    let mut pareto: Vec<[f64; 2]> = Vec::new();
+    for (idx, run) in compare.runs.iter().enumerate() {
+        let pt = [run.cd_counts, run.dp0_loss_pct];
+        if run.pareto_optimal {
+            pareto.push(pt);
+        } else if idx != compare.run_a_idx && idx != compare.run_b_idx {
+            non_pareto.push(pt);
+        }
+    }
+    pareto.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let pareto_line = pareto.clone();
+    let run_a_pt = compare.runs.get(compare.run_a_idx).map(|r| vec![[r.cd_counts, r.dp0_loss_pct]]);
+    let run_b_pt = compare.runs.get(compare.run_b_idx).map(|r| vec![[r.cd_counts, r.dp0_loss_pct]]);
+
+    egui::Area::new(egui::Id::new("compare_pareto_front_card"))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 238))
+                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .corner_radius(CornerRadius::same(2))
+                .inner_margin(egui::Margin::same(7))
+                .show(ui, |ui| {
+                    ui.set_width(244.0_f32);
+                    ui.label(RichText::new("Pareto Front · Δp_loss vs Cd").strong().size(10.5_f32).color(TEXT_PRIMARY));
+                    ui.add_space(2.0_f32);
+                    Plot::new("compare_pareto_plot")
+                        .width(244.0_f32)
+                        .height(138.0_f32)
+                        .include_x(128.0_f64)
+                        .include_x(156.0_f64)
+                        .include_y(2.95_f64)
+                        .include_y(4.05_f64)
+                        .x_axis_label("Cd (cts)")
+                        .y_axis_label("Δp_loss (%)")
+                        .legend(Legend::default().position(Corner::RightTop).background_alpha(0.75_f32).text_style(egui::TextStyle::Small))
+                        .label_formatter(|name, pt| format!("{name}\nCd: {:.1} cts\nΔp0: {:.2}%", pt.x, pt.y))
+                        .show(ui, |plot_ui| {
+                            if !non_pareto.is_empty() {
+                                plot_ui.points(Points::new(PlotPoints::new(non_pareto)).color(TEXT_MUTED.gamma_multiply(0.8_f32)).radius(2.5_f32));
+                            }
+                            if !pareto_line.is_empty() {
+                                plot_ui.line(Line::new(PlotPoints::new(pareto_line)).color(ELECTRIC_BLUE_TINT.gamma_multiply(0.85_f32)).width(1.5_f32));
+                                plot_ui.points(Points::new(PlotPoints::new(pareto)).color(ELECTRIC_BLUE_TINT).radius(2.9_f32));
+                            }
+                            if let Some(pts) = run_a_pt {
+                                plot_ui.points(Points::new(PlotPoints::new(pts)).color(ELECTRIC_BLUE).radius(4.8_f32).name("Run A"));
+                            }
+                            if let Some(pts) = run_b_pt {
+                                plot_ui.points(Points::new(PlotPoints::new(pts)).color(ACID_LIME).radius(4.8_f32).name("Run B"));
+                            }
+                        });
+                });
+        });
+}
+
+/// 6-sector matte radial Pie Menu centered inside `vp_rect` (or at `state.compare.pie_center`).
+fn draw_radial_pie_menu(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitState) {
+    let pad = PIE_OUTER_R + 14.0_f32;
+    let raw_c = if state.compare.pie_center[0] > 1.0_f32 && state.compare.pie_center[1] > 1.0_f32 {
+        Pos2::new(state.compare.pie_center[0], state.compare.pie_center[1])
+    } else {
+        Pos2::new(vp_rect.center().x + vp_rect.width() * 0.23_f32, vp_rect.center().y)
+    };
+    let min_x = (vp_rect.left() + pad).min(vp_rect.center().x);
+    let max_x = (vp_rect.right() - pad).max(min_x);
+    let min_y = (vp_rect.top() + pad).min(vp_rect.center().y);
+    let max_y = (vp_rect.bottom() - pad).max(min_y);
+    let center = Pos2::new(raw_c.x.clamp(min_x, max_x), raw_c.y.clamp(min_y, max_y));
+    let menu_rect = Rect::from_center_size(center, egui::vec2(PIE_OUTER_R * 2.0_f32 + 8.0_f32, PIE_OUTER_R * 2.0_f32 + 8.0_f32));
+
+    let labels = ["Unlit Field", "Surface LIC", "Section Cut", "Line Probe", "A/B Wipe", "MatCap"];
+    let active_flags = [
+        state.shading == ShadingMode::UnlitScientific,
+        state.compare.show_surface_lic,
+        state.post.section_plane.enabled,
+        state.post.line_probe.enabled,
+        state.compare.mode == CompareMode::Wipe,
+        state.shading == ShadingMode::MatCap,
+    ];
+    let step = TAU / (PIE_SECTORS as f32);
+    let start_offset = -PI * 0.5_f32 - step * 0.5_f32;
+    let mut clicked_sector: Option<usize> = None;
+    let mut close_menu = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+
+    egui::Area::new(egui::Id::new("compare_radial_pie_menu"))
+        .fixed_pos(menu_rect.min)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(menu_rect.size(), egui::Sense::click());
+            let c = rect.center();
+            let pointer = resp.hover_pos().or_else(|| ui.ctx().input(|i| i.pointer.hover_pos()));
+            let hovered = pointer.and_then(|pt| {
+                let dx = pt.x - c.x;
+                let dy = pt.y - c.y;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if (PIE_INNER_R..=PIE_OUTER_R).contains(&dist) {
+                    let rel = (dy.atan2(dx) - start_offset).rem_euclid(TAU);
+                    Some(((rel / step).floor() as usize).min(PIE_SECTORS - 1))
+                } else {
+                    None
+                }
+            });
+
+            let p = ui.painter();
+            for i in 0..PIE_SECTORS {
+                let a0 = start_offset + (i as f32) * step + PIE_GAP_RAD * 0.5_f32;
+                let a1 = start_offset + ((i + 1) as f32) * step - PIE_GAP_RAD * 0.5_f32;
+                let is_hov = hovered == Some(i);
+                let fill = if is_hov {
+                    Color32::from_rgba_unmultiplied(ELECTRIC_BLUE.r(), ELECTRIC_BLUE.g(), ELECTRIC_BLUE.b(), 220)
+                } else if active_flags[i] {
+                    Color32::from_rgba_unmultiplied(0x2F, 0x37, 0x4E, 242)
+                } else {
+                    Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 228)
+                };
+                let stroke = if is_hov {
+                    Stroke::new(1.2_f32, ELECTRIC_BLUE_TINT)
+                } else if active_flags[i] {
+                    Stroke::new(1.4_f32, Color32::from_rgb(0x9A, 0xB8, 0xFF))
+                } else {
+                    Stroke::new(1.0_f32, HAIRLINE)
+                };
+                paint_annular_sector(p, c, PIE_INNER_R, PIE_OUTER_R, a0, a1, fill, stroke);
+
+                let mid_a = 0.5_f32 * (a0 + a1);
+                let mid_r = 0.5_f32 * (PIE_INNER_R + PIE_OUTER_R);
+                let text_pos = Pos2::new(c.x + mid_a.cos() * mid_r, c.y + mid_a.sin() * mid_r);
+                let txt_col = if is_hov { Color32::WHITE } else { Color32::from_rgb(0xEE, 0xF2, 0xF8) };
+                p.text(text_pos, egui::Align2::CENTER_CENTER, labels[i], FontId::proportional(10.5_f32), txt_col);
+            }
+
+            // Center matte hub with reticle crosshair
+            p.circle_filled(c, PIE_INNER_R - 2.0_f32, Color32::from_rgba_unmultiplied(OBSIDIAN.r(), OBSIDIAN.g(), OBSIDIAN.b(), 220));
+            p.circle_stroke(c, PIE_INNER_R - 2.0_f32, Stroke::new(1.0_f32, HAIRLINE));
+            let ret = Stroke::new(1.0_f32, TEXT_MUTED);
+            p.line_segment([Pos2::new(c.x - 6.0_f32, c.y), Pos2::new(c.x + 6.0_f32, c.y)], ret);
+            p.line_segment([Pos2::new(c.x, c.y - 6.0_f32), Pos2::new(c.x, c.y + 6.0_f32)], ret);
+
+            if resp.clicked() {
+                if let Some(idx) = hovered {
+                    clicked_sector = Some(idx);
+                } else if let Some(pt) = resp.interact_pointer_pos() {
+                    if (pt - c).length() < PIE_INNER_R {
+                        close_menu = true;
+                    }
+                }
+            }
+        });
+
+    if let Some(idx) = clicked_sector {
+        apply_pie_action(state, idx);
+        close_menu = true;
+    }
+    if close_menu {
+        state.compare.pie_menu_open = false;
+    }
+}
+
+fn apply_pie_action(state: &mut CockpitState, idx: usize) {
+    match idx {
+        0 => {
+            state.shading = ShadingMode::UnlitScientific;
+            state.sci_lut_dirty = true;
+            state.last_status_msg = "View: Unlit Scientific field".to_string();
+        }
+        1 => {
+            state.compare.show_surface_lic = !state.compare.show_surface_lic;
+            state.last_status_msg = format!("Surface LIC: {}", if state.compare.show_surface_lic { "On" } else { "Off" });
+        }
+        2 => {
+            state.post.section_plane.enabled = !state.post.section_plane.enabled;
+            state.previz_dirty = true;
+            state.last_status_msg = format!("Section Cut: {}", if state.post.section_plane.enabled { "On" } else { "Off" });
+        }
+        3 => {
+            state.post.line_probe.enabled = !state.post.line_probe.enabled;
+            state.previz_dirty = true;
+            state.last_status_msg = format!("Line Probe: {}", if state.post.line_probe.enabled { "On" } else { "Off" });
+        }
+        4 => {
+            state.compare.mode = CompareMode::Wipe;
+            state.set_tab(WorkspaceTab::Compare);
+            state.last_status_msg = "View: Comparative A/B Wipe".to_string();
+        }
+        _ => {
+            state.shading = ShadingMode::MatCap;
+            state.last_status_msg = "View: Studio MatCap".to_string();
+        }
+    }
+    state.viewport_dirty = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_annular_sector(
+    painter: &egui::Painter,
+    center: Pos2,
+    r_in: f32,
+    r_out: f32,
+    a0: f32,
+    a1: f32,
+    fill: Color32,
+    stroke: Stroke,
+) {
+    let mut mesh = Mesh::default();
+    let mut inner_pts: Vec<Pos2> = Vec::with_capacity(PIE_ARC_STEPS + 1);
+    let mut outer_pts: Vec<Pos2> = Vec::with_capacity(PIE_ARC_STEPS + 1);
+    for i in 0..=PIE_ARC_STEPS {
+        let frac = (i as f32) / (PIE_ARC_STEPS as f32);
+        let (sa, ca) = (a0 + (a1 - a0) * frac).sin_cos();
+        let pi = Pos2::new(center.x + ca * r_in, center.y + sa * r_in);
+        let po = Pos2::new(center.x + ca * r_out, center.y + sa * r_out);
+        inner_pts.push(pi);
+        outer_pts.push(po);
+        mesh.colored_vertex(pi, fill);
+        mesh.colored_vertex(po, fill);
+    }
+    for i in 0..PIE_ARC_STEPS {
+        let b = (i * 2) as u32;
+        mesh.add_triangle(b, b + 1, b + 3);
+        mesh.add_triangle(b, b + 3, b + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+    for i in 0..PIE_ARC_STEPS {
+        painter.line_segment([inner_pts[i], inner_pts[i + 1]], stroke);
+        painter.line_segment([outer_pts[i], outer_pts[i + 1]], stroke);
+    }
+    painter.line_segment([inner_pts[0], outer_pts[0]], stroke);
+    painter.line_segment([inner_pts[PIE_ARC_STEPS], outer_pts[PIE_ARC_STEPS]], stroke);
+}
+
+/// Compact nTop-style striped SI Field Calculator card with live 7-exponent dimensional checking.
+pub fn draw_si_calculator_card(ui: &mut egui::Ui, state: &mut CockpitState) {
+    let expr_id = egui::Id::new("si_calc_expr_text");
+    let mut expr = ui.data_mut(|d| {
+        d.get_temp::<String>(expr_id).unwrap_or_else(|| DEFAULT_SI_EXPR.to_string())
+    });
+    let reg = UnitRegistry::default();
+    let frame = egui::Frame::new()
+        .fill(ELEVATED)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin { left: 10, right: 7, top: 6, bottom: 6 });
+
+    let resp = frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("SI Field Calculator").strong().size(11.5_f32));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new("7-dim SI").monospace().size(9.5_f32).color(ELECTRIC_BLUE_TINT));
+            });
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut expr)
+                .font(FontId::monospace(10.0_f32))
+                .desired_width(ui.available_width()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0_f32;
+            for (lbl, preset) in [("p_total", PRESET_PTOTAL), ("q_dyn", PRESET_QDYN), ("Bad (p+½U²)", PRESET_BAD)] {
+                if matte_toggle(ui, expr.trim() == preset, lbl).clicked() {
+                    expr = preset.to_string();
+                }
+            }
+        });
+
+        let check = check_expression(&expr, &reg);
+        let is_valid = check.is_ok();
+        match check {
+            Ok(typed) => {
+                ui.label(RichText::new(format!("✓ {} {}", typed.quantity(), typed.dim)).monospace().size(9.5_f32).color(EMERALD_OK));
+            }
+            Err(err) => {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("✗ {err}")).monospace().size(9.0_f32).color(CRIMSON_RED),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+        }
+
+        let eval_btn = egui::Button::new(RichText::new("Evaluate to Viewport").size(10.5_f32).color(if is_valid { TEXT_PRIMARY } else { TEXT_MUTED }))
+            .fill(if is_valid { ACTIVE_PILL } else { ELEVATED })
+            .stroke(Stroke::new(1.0_f32, if is_valid { ELECTRIC_BLUE_TINT } else { HAIRLINE }))
+            .corner_radius(CornerRadius::same(2))
+            .min_size(egui::vec2(ui.available_width(), 22.0_f32));
+        if ui.add_enabled(is_valid, eval_btn).clicked() {
+            match evaluate_derived_field(&expr, &state.surface) {
+                Ok((typed, vert, cell)) => {
+                    let (lo, hi) = finite_bounds(&vert, &cell, state.post.zero_lock);
+                    if typed.quantity() == "Pressure" {
+                        state.post.active_field = ScalarFieldId::Pressure;
+                    } else if typed.quantity() == "Temperature" {
+                        state.post.active_field = ScalarFieldId::Temperature;
+                    } else if typed.quantity() == "Velocity" {
+                        state.post.active_field = ScalarFieldId::VelocityMag;
+                    }
+                    state.post.vertex_scalars = vert;
+                    state.post.cell_scalars = cell;
+                    state.post.min_val = lo;
+                    state.post.max_val = hi;
+                    state.shading = ShadingMode::UnlitScientific;
+                    state.custom_field_upload_pending = true;
+                    state.sci_field_dirty = false;
+                    state.sci_lut_dirty = true;
+                    state.viewport_dirty = true;
+                    state.last_status_msg = format!("Derived {} {} [{lo:.2e} .. {hi:.2e}]", typed.quantity(), typed.dim);
+                }
+                Err(err) => {
+                    state.last_status_msg = format!("SI eval error: {err}");
+                }
+            }
+        }
+    });
+
+    let r = resp.response.rect;
+    ui.painter().rect_filled(Rect::from_min_max(r.min, Pos2::new(r.min.x + 4.0_f32, r.max.y)), CornerRadius::same(1), ELECTRIC_BLUE_TINT);
+    ui.data_mut(|d| d.insert_temp(expr_id, expr));
+}
+
+fn finite_bounds(vert: &[f32], cell: &[f32], zero_lock: bool) -> (f32, f32) {
+    let src = if !vert.is_empty() { vert } else { cell };
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &v in src {
+        if v.is_finite() {
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return (0.0_f32, 1.0_f32);
+    }
+    if (hi - lo).abs() < 1.0e-6_f32 {
+        hi = lo + 1.0_f32;
+    }
+    if zero_lock {
+        let lim = lo.abs().max(hi.abs()).max(1.0e-6_f32);
+        (-lim, lim)
+    } else {
+        (lo, hi)
+    }
+}
+
+fn format_delta_tick(val: f32) -> String {
+    if val.abs() < 1.0e-4_f32 {
+        "0".to_string()
+    } else if (val - val.round()).abs() < 1.0e-3_f32 {
+        format!("{:+.0}", val.round())
+    } else {
+        format!("{val:+.1}")
+    }
+}

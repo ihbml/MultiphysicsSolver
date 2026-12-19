@@ -4,7 +4,7 @@
 //! - Matte-carbon vertical viewport legend sampled bit-for-bit from `build_lut_rgba`
 
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind};
-use egui_plot::{Corner, Legend, Line, LineStyle, Plot, PlotPoints, Points, VLine};
+use egui_plot::{Corner, Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, Points, Text, VLine};
 
 use crate::render::colormaps::{build_lut_rgba, pick_signal_color, ColormapId};
 use crate::state::post_state::ScalarFieldId;
@@ -20,7 +20,7 @@ const PREVIEW_STEPS: usize = 64;
 
 /// Renders the compact nTop-style Post operator cards in the left panel.
 pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
-    ui.spacing_mut().slider_width = 135.0_f32;
+    ui.spacing_mut().slider_width = 104.0_f32;
     let (mut lut_dirty, mut field_dirty, mut view_dirty) = (false, false, false);
 
     // 1. Scalar Field Card (Amber Gold semantic stripe)
@@ -128,7 +128,14 @@ pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
 
         ui.horizontal(|ui| {
             let lbl = if state.post.discrete_bands <= 1 { "Bands: Cont.".to_string() } else { format!("Bands: {}", state.post.discrete_bands) };
-            ui.label(RichText::new(lbl).monospace().size(10.0_f32).color(TEXT_MUTED));
+            ui.allocate_ui_with_layout(
+                egui::vec2(78.0_f32, 18.0_f32),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new(lbl).monospace().size(10.0_f32).color(TEXT_MUTED));
+                },
+            );
+            ui.spacing_mut().slider_width = (ui.available_width() - 4.0_f32).max(56.0_f32);
             if ui.add(egui::Slider::new(&mut state.post.discrete_bands, 1..=24).show_value(false)).changed() {
                 lut_dirty = true;
             }
@@ -171,7 +178,14 @@ pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
             });
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Origin Y").size(10.0_f32).color(TEXT_MUTED));
+            ui.allocate_ui_with_layout(
+                egui::vec2(78.0_f32, 18.0_f32),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new("Origin Y").size(10.0_f32).color(TEXT_MUTED));
+                },
+            );
+            ui.spacing_mut().slider_width = (ui.available_width() - 64.0_f32).max(56.0_f32);
             if ui.add(egui::Slider::new(&mut sp.origin[1], -hy_half..=hy_half).suffix(" m")).changed() {
                 view_dirty = true;
             }
@@ -219,6 +233,8 @@ pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
             ui.label(RichText::new("Hover Cp plot to inspect rake sample").size(9.5_f32).color(TEXT_MUTED));
         }
     });
+    ui.add_space(5.0_f32);
+    crate::ui::compare_hud::draw_si_calculator_card(ui, state);
 
     if lut_dirty { state.sci_lut_dirty = true; }
     if field_dirty { state.sci_field_dirty = true; }
@@ -242,6 +258,8 @@ pub fn draw_post_plot_drawer(ctx: &egui::Context, state: &mut CockpitState) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Post-Processing Plot Drawer — Active Rake Metrics").strong().size(11.5_f32));
+                ui.label(RichText::new("·").size(10.0_f32).color(TEXT_MUTED));
+                ui.label(RichText::new("Line Probe 01").monospace().size(9.5_f32).color(VIBRANT_PINK));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lp = &state.post.line_probe;
                     let (txt, col) = if let Some(i) = lp.hovered_sample.filter(|&i| i < lp.xc.len()) {
@@ -314,6 +332,18 @@ pub fn draw_post_plot_drawer(ctx: &egui::Context, state: &mut CockpitState) {
                         plot_ui.line(Line::new(PlotPoints::new(log_ref)).color(TEXT_MUTED).width(1.1_f32).style(LineStyle::dashed_loose()).name("Log-law (k=0.41)"));
                         plot_ui.line(Line::new(PlotPoints::new(wall_line_pts)).color(VIBRANT_PINK.gamma_multiply(0.7_f32)).width(1.4_f32));
                         plot_ui.points(Points::new(PlotPoints::new(wall_pts)).color(VIBRANT_PINK).radius(2.6_f32).name("Rake Samples"));
+                        plot_ui.text(
+                            Text::new(PlotPoint::new(0.62_f64, 3.2_f64), RichText::new("viscous sublayer").size(9.5_f32).color(TEXT_MUTED))
+                                .color(TEXT_MUTED)
+                                .anchor(egui::Align2::LEFT_CENTER)
+                                .allow_hover(false),
+                        );
+                        plot_ui.text(
+                            Text::new(PlotPoint::new(2.05_f64, 13.8_f64), RichText::new("log-law (k=0.41)").size(9.5_f32).color(TEXT_MUTED))
+                                .color(TEXT_MUTED)
+                                .anchor(egui::Align2::LEFT_TOP)
+                                .allow_hover(false),
+                        );
                         if let Some(i) = hovered_idx.filter(|&i| i < state.post.line_probe.yplus.len()) {
                             let (hx, hy) = (state.post.line_probe.yplus[i].max(1.0e-6_f64).log10(), state.post.line_probe.uplus[i]);
                             plot_ui.points(Points::new(vec![[hx, hy]]).color(AMBER_GOLD).radius(4.2_f32));

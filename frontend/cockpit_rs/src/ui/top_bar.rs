@@ -13,6 +13,7 @@ use crate::ui::theme::{
 #[derive(Debug, Default)]
 pub struct TopBarActions {
     pub import_cad_clicked: bool,
+    pub save_project_clicked: bool,
     pub run_solver_clicked: bool,
 }
 
@@ -44,6 +45,10 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                 ui.menu_button(RichText::new("File").size(11.5).color(TEXT_MUTED), |ui| {
                     if ui.button("Import CAD (.step / .stl / .obj / .prt)...").clicked() {
                         actions.import_cad_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Save project.toml...").clicked() {
+                        actions.save_project_clicked = true;
                         ui.close_menu();
                     }
                     ui.separator();

@@ -51,6 +51,9 @@ fn parse_args() -> LaunchConfig {
             "--gizmos" => {
                 cfg.show_gizmos = Some(true);
             }
+            "--pie" => {
+                cfg.open_pie_menu = true;
+            }
             _ => {}
         }
     }

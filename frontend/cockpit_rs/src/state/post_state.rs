@@ -179,6 +179,15 @@ impl PostState {
         state
     }
 
+    /// Evaluates the active scalar field at normalized `[0, 1]^3` bounding-box coordinates.
+    pub fn eval_at_normalized(&self, u: f64, v: f64, w: f64) -> f32 {
+        let u = u.clamp(0.0_f64, 1.0_f64);
+        let v = v.clamp(0.0_f64, 1.0_f64);
+        let w = w.clamp(0.0_f64, 1.0_f64);
+        let group_hint = if u < 0.08_f64 { 1 } else if u > 0.92_f64 { 2 } else { 0 };
+        eval_field(self.active_field, u, v, w, group_hint, false)
+    }
+
     /// Rebuilds per-vertex and per-triangle scalar buffers and refreshes `[min_val, max_val]`.
     pub fn rebuild_field_buffers(&mut self, surf: &SurfaceRenderData) {
         let n_verts = surf.positions_f64.len();
@@ -287,10 +296,10 @@ fn eval_field(field: ScalarFieldId, u: f64, v: f64, w: f64, group: u32, is_peak_
         }
         ScalarFieldId::Skewness => {
             if is_peak_tri { return 4.21_f32; }
-            let n = pseudo_hash_unit(u, v, w);
-            let dist_le = ((u - 0.03_f64).powi(2) + (v - 0.52_f64).powi(2)).sqrt();
-            if dist_le < 0.095_f64 && u < 0.14_f64 { (1.50_f64 + 1.30_f64 * n) as f32 }
-            else { (0.10_f64 + 0.75_f64 * n) as f32 }
+            let smooth_base = 0.12_f64 + 0.15_f64 * u + 0.10_f64 * (PI * v).sin() + 0.06_f64 * w;
+            let d2 = ((u - 0.025_f64) / 0.065_f64).powi(2) + ((v - 0.50_f64) / 0.085_f64).powi(2);
+            let hotspot = 2.65_f64 * (-d2).exp();
+            (smooth_base + hotspot).clamp(0.12_f64, 3.15_f64) as f32
         }
         ScalarFieldId::NonOrthogonality => {
             let n = pseudo_hash_unit(u, v, w);

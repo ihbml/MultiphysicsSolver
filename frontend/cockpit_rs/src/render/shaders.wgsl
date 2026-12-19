@@ -173,13 +173,31 @@ fn matcap_cad_clay(n_world: vec3<f32>, v_dir: vec3<f32>) -> vec3<f32> {
     let v = nv.y * 0.5 + 0.5;
     let r = clamp(length(nv.xy), 0.0, 1.0);
 
-    // Silvery matte nTop/Blender CAD studio MatCap (linear space)
-    let base_grad = mix(vec3<f32>(0.09, 0.10, 0.12), vec3<f32>(0.42, 0.45, 0.50), smoothstep(0.15, 0.90, v));
-    let key_strip = smoothstep(0.72, 0.85, v) * smoothstep(0.0, 0.65, 1.0 - abs(u - 0.46) * 1.4) * 0.24;
-    let cavity_rim = pow(r, 2.8) * 0.12;
+    // High-contrast silvery CAD studio clay MatCap (linear space)
+    let shadow_col = vec3<f32>(0.048, 0.054, 0.068);
+    let mid_col = vec3<f32>(0.24, 0.265, 0.305);
+    let lit_col = vec3<f32>(0.54, 0.575, 0.635);
+    let base_grad = mix(
+        mix(shadow_col, mid_col, smoothstep(0.06, 0.52, v)),
+        lit_col,
+        smoothstep(0.46, 0.94, v),
+    );
+    let key_strip = smoothstep(0.66, 0.84, v) * smoothstep(0.0, 0.62, 1.0 - abs(u - 0.42) * 1.65) * 0.32;
+    let key_dir = normalize(vec3<f32>(-0.38, 0.62, 0.68));
+    let key_spec = pow(max(dot(nv, key_dir), 0.0), 18.0) * 0.26;
+    let fill_dir = normalize(vec3<f32>(0.72, -0.18, 0.66));
+    let fill_bounce = pow(max(dot(nv, fill_dir), 0.0), 3.0) * 0.09;
+    let cavity_rim = pow(r, 3.2) * 0.16;
     let ndv = clamp(abs(dot(n_world, v_dir)), 0.0, 1.0);
-    let silhouette = (1.0 - smoothstep(0.0, 0.35, ndv)) * 0.06;
-    return base_grad + vec3<f32>(key_strip + cavity_rim) - vec3<f32>(silhouette);
+    let silhouette = (1.0 - smoothstep(0.0, 0.30, ndv)) * 0.09;
+    let dn = length(fwidth(n_world));
+    let cavity = 1.0 - clamp((dn - 0.04) * 0.45, 0.0, 0.26);
+
+    let shade = base_grad
+        + vec3<f32>(key_strip + key_spec + cavity_rim)
+        + vec3<f32>(0.85, 0.92, 1.0) * fill_bounce
+        - vec3<f32>(silhouette);
+    return max(shade * cavity, vec3<f32>(0.015));
 }
 
 @fragment
@@ -249,8 +267,8 @@ struct EdgeOut {
 fn vs_edges(in: EdgeIn) -> EdgeOut {
     var out: EdgeOut;
     var clip = frame.view_proj * vec4<f32>(in.pos, 1.0);
-    // Reverse-Z bias pulls edges slightly toward camera to eliminate Z-fighting
-    clip.z += frame.params.y * clip.w;
+    // Scale-invariant multiplicative Reverse-Z pull eliminates Z-fighting at all zoom levels
+    clip.z *= 1.0012;
     out.clip_pos = clip;
     out.kind = in.kind;
     return out;
