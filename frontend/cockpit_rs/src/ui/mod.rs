@@ -10,6 +10,8 @@ pub mod node_graph;
 pub mod node_inspector;
 pub mod outliner;
 pub mod post_drawer;
+pub mod post_engineering_drawer;
+pub mod post_viz_cards;
 pub mod solve_drawer;
 pub mod theme;
 pub mod top_bar;

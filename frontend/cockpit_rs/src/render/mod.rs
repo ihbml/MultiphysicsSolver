@@ -1,14 +1,23 @@
 pub mod camera;
 pub mod colormaps;
+pub mod marching_tetrahedra;
+pub mod post_viz;
 pub mod previz;
 pub mod previz_gizmos;
 pub mod previz_vectors;
+pub mod raycast;
 pub mod scientific;
+pub mod streamlines;
 pub mod targets;
 pub mod viewport;
+pub mod viewport_readback;
+pub mod volume_grid;
 
 pub use camera::{camera_relative_f32, reverse_z_infinite_projection, CameraPreset, CameraState};
 pub use colormaps::ColormapId;
+pub use post_viz::PostVizPass;
 pub use previz::PrevizPass;
+pub use raycast::{project_point_to_surface, raycast_surface_from_screen, SurfaceHit};
 pub use scientific::{nan_linear_rgba, SciUniforms, ScientificPass};
 pub use viewport::ViewportRenderer;
+pub use volume_grid::VolumeGrid3D;

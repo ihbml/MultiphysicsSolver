@@ -128,6 +128,7 @@ pub(super) fn append_insitu_slice_markers(
     post: &PostState,
     render_origin: DVec3,
 ) {
+    append_spline_probe_overlays(out, surf, post, render_origin);
     let n = post.insitu_slice_points.len();
     if n == 0 {
         return;
@@ -180,5 +181,122 @@ pub(super) fn append_insitu_slice_markers(
         push_line(out, c - Vec3::X * arm, c + Vec3::X * arm, col);
         push_line(out, c - Vec3::Y * arm, c + Vec3::Y * arm, col);
         push_line(out, c - Vec3::Z * arm, c + Vec3::Z * arm, col);
+    }
+}
+
+/// Renders active engineering spline probes, control-point diamonds, wall-normal needles,
+/// and the synchronized hover crosshair directly inside the Reverse-Z 3D scene.
+pub(super) fn append_spline_probe_overlays(
+    out: &mut Vec<GizmoLineVertexGpu>,
+    surf: &SurfaceRenderData,
+    post: &PostState,
+    render_origin: DVec3,
+) {
+    let diag = domain_diag(surf) as f32;
+    let needle_len = (diag * 0.058_f32).clamp(1.0e-4_f32, 0.35_f32);
+    let diamond_r = (diag * 0.013_f32).clamp(1.0e-4_f32, 0.14_f32);
+    let hover_r = diamond_r * 1.85_f32;
+    let offset_eps = (diag * 0.014_f32).clamp(1.0e-4_f32, 0.08_f32);
+
+    let pink = [
+        srgb_u8_to_linear(0xFC),
+        srgb_u8_to_linear(0x75),
+        srgb_u8_to_linear(0xB4),
+        1.0_f32,
+    ];
+    let cyan = [0.05_f32, 0.72_f32, 0.96_f32, 0.92_f32];
+    let lime = [
+        srgb_u8_to_linear(0xB9),
+        srgb_u8_to_linear(0xF5),
+        0.0_f32,
+        1.0_f32,
+    ];
+    let amber = [
+        srgb_u8_to_linear(0xFE),
+        srgb_u8_to_linear(0xC4),
+        srgb_u8_to_linear(0x0B),
+        1.0_f32,
+    ];
+
+    let active_idx = post.splines.active_probe_idx;
+    let show_needles = post.splines.show_normal_needles;
+    let hovered = post.splines.hovered_sample;
+
+    for (p_idx, probe) in post.splines.probes.iter().enumerate() {
+        if !probe.visible {
+            continue;
+        }
+        let is_active = p_idx == active_idx;
+        let line_col = if is_active { pink } else { [0.65_f32, 0.70_f32, 0.80_f32, 0.65_f32] };
+
+        // Connected spline curve lifted slightly along wall normal to avoid any z-fighting
+        let pts: Vec<Vec3> = probe
+            .samples
+            .iter()
+            .map(|s| {
+                let n = Vec3::from(s.wall_normal).normalize_or(Vec3::Z);
+                Vec3::from(camera_relative_f32(DVec3::from(s.world_pos), render_origin)) + n * offset_eps
+            })
+            .collect();
+        for w in pts.windows(2) {
+            push_line(out, w[0], w[1], line_col);
+        }
+
+        // Control-point 3D diamonds
+        for cp in &probe.control_points {
+            let n = Vec3::from(cp.wall_normal).normalize_or(Vec3::Z);
+            let c = Vec3::from(camera_relative_f32(DVec3::from(cp.world_pos), render_origin)) + n * offset_eps;
+            push_diamond(out, c, diamond_r, if is_active { amber } else { line_col });
+        }
+
+        // Wall-normal gradient needles colored by |dT/dn| magnitude on active probe
+        if is_active && show_needles && !probe.samples.is_empty() {
+            let max_g = probe
+                .samples
+                .iter()
+                .map(|s| s.dt_dn_k_m.abs())
+                .fold(1.0_f64, f64::max);
+            let stride = probe.samples.len().div_ceil(18).max(1);
+            for (_i, s) in probe.samples.iter().enumerate().step_by(stride) {
+                let n = Vec3::from(s.wall_normal).normalize_or(Vec3::Z);
+                let base = Vec3::from(camera_relative_f32(DVec3::from(s.world_pos), render_origin)) + n * offset_eps;
+                let frac = (s.dt_dn_k_m.abs() / max_g).clamp(0.15_f64, 1.0_f64) as f32;
+                let tip = base + n * (needle_len * frac);
+                let ncol = [
+                    cyan[0] * (1.0 - frac) + amber[0] * frac,
+                    cyan[1] * (1.0 - frac) + amber[1] * frac,
+                    cyan[2] * (1.0 - frac) + amber[2] * frac,
+                    0.95_f32,
+                ];
+                push_line(out, base, tip, ncol);
+            }
+        }
+
+        // Synchronized plot hover cursor marker
+        if is_active {
+            if let Some(hi) = hovered.filter(|&hi| hi < probe.samples.len()) {
+                let s = &probe.samples[hi];
+                let n = Vec3::from(s.wall_normal).normalize_or(Vec3::Z);
+                let c = Vec3::from(camera_relative_f32(DVec3::from(s.world_pos), render_origin)) + n * (offset_eps * 2.0);
+                push_diamond(out, c, hover_r, lime);
+                push_line(out, c, c + n * (needle_len * 1.35_f32), lime);
+            }
+        }
+    }
+}
+
+fn push_diamond(out: &mut Vec<GizmoLineVertexGpu>, c: Vec3, r: f32, col: [f32; 4]) {
+    let px = c + Vec3::X * r;
+    let nx = c - Vec3::X * r;
+    let py = c + Vec3::Y * r;
+    let ny = c - Vec3::Y * r;
+    let pz = c + Vec3::Z * r;
+    let nz = c - Vec3::Z * r;
+    for (a, b) in [
+        (px, py), (py, nx), (nx, ny), (ny, px),
+        (pz, px), (pz, py), (pz, nx), (pz, ny),
+        (nz, px), (nz, py), (nz, nx), (nz, ny),
+    ] {
+        push_line(out, a, b, col);
     }
 }

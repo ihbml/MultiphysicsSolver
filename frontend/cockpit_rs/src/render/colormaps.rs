@@ -295,10 +295,36 @@ pub fn build_lut_rgba(id: ColormapId, discrete_bands: u32) -> [u8; 256 * 4] {
     lut
 }
 
+/// Builds an opaque 256×1 RGBA8 lookup table interpolated smoothly in Oklab,
+/// optionally mirroring texel order (`i <-> 255 - i`) when `reversed` is `true`.
+pub fn build_lut_rgba_ex(id: ColormapId, discrete_bands: u32, reversed: bool) -> [u8; 256 * 4] {
+    let mut lut = build_lut_rgba(id, discrete_bands);
+    if reversed {
+        for i in 0..(LUT_TEXELS / 2) {
+            let a = i * 4;
+            let b = (LUT_TEXELS - 1 - i) * 4;
+            for c in 0..4 {
+                lut.swap(a + c, b + c);
+            }
+        }
+    }
+    lut
+}
+
 /// Samples the exact quantized byte triplet from `build_lut_rgba(id, discrete_bands)`
 /// so 3D viewport pixels and 2D legend bars agree bit-for-bit.
 pub fn sample_srgb(id: ColormapId, discrete_bands: u32, t: f32) -> [u8; 3] {
     let lut = build_lut_rgba(id, discrete_bands);
+    let t_clamped = if t.is_nan() { 0.0_f32 } else { t.clamp(0.0_f32, 1.0_f32) };
+    let idx = ((t_clamped * 255.0_f32).round() as usize).min(LUT_TEXELS - 1);
+    let base = idx * 4;
+    [lut[base], lut[base + 1], lut[base + 2]]
+}
+
+/// Samples the exact quantized byte triplet from
+/// `build_lut_rgba_ex(id, discrete_bands, reversed)`.
+pub fn sample_srgb_ex(id: ColormapId, discrete_bands: u32, reversed: bool, t: f32) -> [u8; 3] {
+    let lut = build_lut_rgba_ex(id, discrete_bands, reversed);
     let t_clamped = if t.is_nan() { 0.0_f32 } else { t.clamp(0.0_f32, 1.0_f32) };
     let idx = ((t_clamped * 255.0_f32).round() as usize).min(LUT_TEXELS - 1);
     let base = idx * 4;
@@ -406,6 +432,31 @@ mod tests {
         let lut = build_lut_rgba(ColormapId::Ampel, 0);
         for i in 0..LUT_TEXELS {
             assert_eq!(lut[i * 4 + 3], 255_u8);
+        }
+    }
+
+    #[test]
+    fn reversed_lut_mirrors_texels_and_stays_opaque() {
+        for id in [ColormapId::Inferno, ColormapId::MorelandCoolWarm] {
+            for bands in [0_u32, 16_u32] {
+                let fwd = build_lut_rgba(id, bands);
+                let rev = build_lut_rgba_ex(id, bands, true);
+                let not_rev = build_lut_rgba_ex(id, bands, false);
+                assert_eq!(not_rev, fwd, "id={id:?}, bands={bands}");
+                for i in 0..LUT_TEXELS {
+                    let a = i * 4;
+                    let b = (LUT_TEXELS - 1 - i) * 4;
+                    assert_eq!(rev[a..a + 4], fwd[b..b + 4], "id={id:?}, bands={bands}, i={i}");
+                    assert_eq!(rev[a + 3], 255_u8, "id={id:?}, bands={bands}, i={i}");
+                }
+            }
+            for &t in &[0.0_f32, 0.2_f32, 0.4_f32, 0.6_f32, 0.75_f32, 1.0_f32, 127.0_f32 / 255.0_f32] {
+                assert_eq!(
+                    sample_srgb_ex(id, 0, true, t),
+                    sample_srgb(id, 0, 1.0_f32 - t),
+                    "id={id:?}, t={t}"
+                );
+            }
         }
     }
 }

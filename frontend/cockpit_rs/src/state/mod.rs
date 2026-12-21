@@ -6,9 +6,13 @@ pub mod gizmos;
 pub mod physics_catalog;
 pub mod physics_catalog_ext;
 pub mod post_state;
+pub mod post_viz_state;
 pub mod rule_dsl;
 pub mod solve_state;
 pub mod spatial_rules;
+pub mod spline_probe;
+pub mod spline_probe_eval;
+pub mod viz_presets;
 pub mod workflow_graph;
 
 use std::collections::BTreeMap;
@@ -464,7 +468,7 @@ impl CockpitState {
                 self.post.flat_per_cell = false;
                 self.post.discrete_bands = 16;
                 self.post.section_plane.enabled = true;
-                self.post.line_probe.enabled = true;
+                self.post.line_probe.enabled = false;
                 self.post.rebuild_field_buffers(&self.surface);
                 self.sci_lut_dirty = true;
                 self.sci_field_dirty = true;

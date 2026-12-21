@@ -524,6 +524,231 @@ Im Anschluss an die erfolgreich abgeschlossene M7-Verifikation (`855d850`: `44/4
 
 ---
 
+### Paket 3.E — 3D-Visualisierung, Iso-Surfaces, Streamlines, Volumengitter & Exakte Wandgradienten-Sonden
+
+Aufbauend auf **Backend v0.3.2 (`045d4f7`)** erweitert **Meilenstein M9** das Cockpit um interaktive 3D-Volumendarstellung, Iso-Flächen, Stromlinien, CAD-gesnappte Wand-/Spline-Sonden mit Grenzschichtprofilen, flackerfreie Transienten-Animationen und Report-Exporte. Bis zur Bereitstellung der folgenden Endpunkte arbeitet das Frontend mit lokalen clientseitigen 3D-Fallbacks (`VolumeGrid3D`, Marching Tetrahedra, RK4-Streamlines, CAD-gesnappte Catmull-Rom-Splines inkl. Wandnormalen-Gradienten 2. Ordnung); für exakte unstrukturierte FVM-Ergebnisse werden folgende rückwärtskompatible Endpunkte angefordert:
+
+#### 1. `post.volume_grid` & Binärformat `CFDVOL01` (52-Byte LE-Header)
+
+Resampelt unstrukturierte FVM-Felder (`T`, `p`, `U`, `Q_criterion`, `k`, `omega`) auf ein reguläres 3D-Voxelgitter (`nx × ny × nz`, Bounds in SI-Metern) für GPU-3D-Textur-Raymarching, Echtzeit-Iso-Flächen und RK4-Streamlines.
+
+* **Binärlayout `CFDVOL01` (Little-Endian, `struct.calcsize("<8sI3I6fI") == 52` Byte Header):**
+
+  | Offset (Byte) | Feld | Typ (`struct`) | Größe | Beschreibung |
+  | ---: | :--- | :--- | ---: | :--- |
+  | `0..8` | `magic` | `8s` | 8 B | `b"CFDVOL01"` |
+  | `8..12` | `version` | `u32` (`I`) | 4 B | Formatversion `1` |
+  | `12..16` | `nx` | `u32` (`I`) | 4 B | Voxelanzahl in X-Richtung (`>= 1`) |
+  | `16..20` | `ny` | `u32` (`I`) | 4 B | Voxelanzahl in Y-Richtung (`>= 1`) |
+  | `20..24` | `nz` | `u32` (`I`) | 4 B | Voxelanzahl in Z-Richtung (`>= 1`) |
+  | `24..48` | `xmin, ymin, zmin, xmax, ymax, zmax` | `6 × f32` (`6f`) | 24 B | AABB in SI-Metern (`m`) |
+  | `48..52` | `components` | `u32` (`I`) | 4 B | `1` (Skalar) oder `3` (Vektor, z. B. `U`) |
+  | `52..` | `payload` | `f32[]` (`<f4`) | `nx·ny·nz·components·4` B | Flaches Array in **x-fastest**-Reihenfolge (`((iz * ny + iy) * nx + ix) * components + c`); `NaN` außerhalb des Mesh-Domains |
+
+* **JSON-Request (`post.volume_grid`):**
+  ```json
+  {
+    "case_dir": "C:/.../case",
+    "time_dir": "1",
+    "field": "T",
+    "nx": 64,
+    "ny": 32,
+    "nz": 32,
+    "bounds_m": [-0.05, -0.02, -0.02, 0.15, 0.04, 0.02],
+    "output_buffer_path": "C:/.../vol_T.cfdvol01"
+  }
+  ```
+* **JSON-Response:**
+  ```json
+  {
+    "format": "CFDVOL01",
+    "field": "T",
+    "dimensions": [0, 0, 0, 1, 0, 0, 0],
+    "nx": 64,
+    "ny": 32,
+    "nz": 32,
+    "components": 1,
+    "bounds_m": [-0.05, -0.02, -0.02, 0.15, 0.04, 0.02],
+    "min_value": 300.0,
+    "max_value": 1359.0,
+    "binary_buffer_path": "C:/.../vol_T.cfdvol01",
+    "binary_buffer_bytes": 262196
+  }
+  ```
+  *Hinweis:* `262196 = 52 + (64 × 32 × 32 × 1 × 4)` Byte. `output_buffer_path` soll atomar (`.tmp` + `os.replace`) geschrieben werden. Optional darf `field` auch als einzelnes Feld aus `["T", "p", "U", "Q_criterion", "k", "omega"]` oder künftig als Batch angefragt werden; `bounds_m` fällt ohne Angabe auf die Mesh-AABB zurück.
+
+#### 2. `post.isosurface` — Exakte unstrukturierte Iso-Surface-Extraktion
+
+Extrahiert Iso-Flächen direkt auf dem unstrukturierten FVM-Gitter (z. B. `Q_criterion`, `T`, `p`, `|U|`) als triangulierte Oberfläche mit optionaler Einfärbung durch ein zweites Feld.
+
+* **JSON-Request:**
+  ```json
+  {
+    "case_dir": "C:/.../case",
+    "time_dir": "1",
+    "field": "Q_criterion",
+    "iso_values": [5000.0, 25000.0],
+    "color_by_field": "T",
+    "output_geometry_path": "C:/.../iso_Q.cfdgeo01",
+    "output_scalar_path": "C:/.../iso_Q_T.cfdfld01"
+  }
+  ```
+* **JSON-Response:**
+  ```json
+  {
+    "field": "Q_criterion",
+    "iso_values": [5000.0, 25000.0],
+    "color_by_field": "T",
+    "n_vertices": 18420,
+    "n_triangles": 34112,
+    "geometry_format": "CFDGEO01",
+    "geometry_buffer_path": "C:/.../iso_Q.cfdgeo01",
+    "geometry_buffer_bytes": 1208944,
+    "scalar_format": "CFDFLD01",
+    "scalar_location": "point",
+    "scalar_buffer_path": "C:/.../iso_Q_T.cfdfld01",
+    "scalar_buffer_bytes": 73732,
+    "dimensions": [0, 0, 0, 1, 0, 0, 0],
+    "color_min": 412.5,
+    "color_max": 1245.8
+  }
+  ```
+  *Binärverträge:* Dreiecksnetz als **`CFDGEO01`** (32-Byte-Header `<8sIIII8s`; `face_group_id` kodiert den Index in `iso_values`, damit einzelne Iso-Niveaus getrennt eingefärbt/umgeschaltet werden können). Optionaler Vertex-Skalar als **`CFDFLD01`** (52-Byte-Header `<8sIQI7i`, `n_elements == n_vertices`, `location: "point"`).
+
+#### 3. `post.streamlines` — Exakte `polyMesh`-Cell-Walk-RK4-Stromlinien
+
+Integriert Stromlinien direkt im realen `polyMesh` per Cell-Walk-RK4 (ohne Voxel-Rasterungsfehler in Grenzschichten oder schmalen Kühlkanälen).
+
+* **JSON-Request:**
+  ```json
+  {
+    "case_dir": "C:/.../case",
+    "time_dir": "1",
+    "seeds": [[0.0, 0.005, 0.0], [0.0, 0.015, 0.0]],
+    "direction": "both",
+    "max_steps": 400,
+    "step_size_m": 0.0005,
+    "sample_fields": ["U", "p", "T"]
+  }
+  ```
+  (`direction`: `"forward" | "backward" | "both"`; SI-Meter für `seeds` und `step_size_m`.)
+* **JSON-Response:**
+  ```json
+  {
+    "dimensions": {
+      "U": [0, 1, -1, 0, 0, 0, 0],
+      "p": [1, -1, -2, 0, 0, 0, 0],
+      "T": [0, 0, 0, 1, 0, 0, 0]
+    },
+    "streamlines": [
+      {
+        "seed_index": 0,
+        "termination_reason": "exit_boundary",
+        "points": [[0.0, 0.005, 0.0], [0.0005, 0.0051, 0.0]],
+        "s_m": [0.0, 0.00051],
+        "fields": {
+          "U": [[12.4, 0.2, 0.0], [12.7, 0.3, 0.0]],
+          "p": [101325.0, 101290.4],
+          "T": [850.0, 851.2]
+        }
+      }
+    ]
+  }
+  ```
+  (`termination_reason`: `"max_steps" | "exit_boundary" | "wall_hit" | "stagnation" | "out_of_domain"`.)
+
+#### 4. `post.wall_probe` / `post.spline_probe` — CAD-gesnappte Sonden & Exakte FVM-Wandgradienten
+
+Wertet beliebige 3D-Polylinien (`post.wall_probe`) bzw. geglättete CAD-gesnappte Splines (`post.spline_probe`) exakt auf Randflächen und entlang wandnormaler Offsets aus — inklusive exakter FVM-Wandgradienten und Grenzschichtprofile.
+
+* **JSON-Request:**
+  ```json
+  {
+    "case_dir": "C:/.../case",
+    "time_dir": "1",
+    "points": [[0.01, 0.0, 0.0], [0.03, 0.004, 0.0], [0.05, 0.002, 0.0]],
+    "normals": [[0.0, 1.0, 0.0], [-0.15, 0.99, 0.0], [0.08, 0.99, 0.0]],
+    "snap_to_patches": ["blade_wall", "cooling_wall"],
+    "fields": ["T", "p", "U"],
+    "normal_offsets_m": [0.0, 2e-5, 1e-4, 5e-4, 2e-3]
+  }
+  ```
+* **JSON-Response:**
+  ```json
+  {
+    "patch_hits": ["blade_wall", "blade_wall", "blade_wall"],
+    "value_source": "boundary_field",
+    "s_m": [0.0, 0.0204, 0.0405],
+    "points_snapped": [[0.01, 0.0, 0.0], [0.03, 0.004, 0.0], [0.05, 0.002, 0.0]],
+    "wall_fields": {
+      "T": [1120.4, 1185.2, 1210.8],
+      "p": [101240.0, 100420.5, 100880.1],
+      "U": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    },
+    "wall_gradients": {
+      "dT_dn_k_per_m": [-42500.0, -61200.0, -54800.0],
+      "q_w_w_per_m2": [1062.5, 1530.0, 1370.0],
+      "htc_w_per_m2k": [212.5, 306.0, 274.0],
+      "tau_w_pa": [1.84, 3.12, 2.41],
+      "dT_ds_k_per_m": [3176.5, 2224.0, 1273.6],
+      "dp_ds_pa_per_m": [-40171.6, -8642.1, 22865.7]
+    },
+    "normal_profiles": [
+      {
+        "station_index": 0,
+        "offsets_m": [0.0, 2e-5, 1e-4, 5e-4, 2e-3],
+        "fields": {
+          "T": [1120.4, 1119.6, 1116.2, 1102.8, 1084.5],
+          "U_mag": [0.0, 2.4, 9.8, 28.5, 41.2]
+        }
+      }
+    ]
+  }
+  ```
+  *Hinweis (vgl. §1.B):* `value_source` muss explizit `"boundary_field"` oder `"owner_cell_fallback"` ausweisen; wandnormale Gradienten sind gegen die nach außen/ins Fluid gerichtete Einheitsnormale eindeutig zu dokumentieren.
+
+#### 5. `post.transient_manifest` & `foam_fast_io`-Prioritätshinweis
+
+Liefert leichtgewichtige Zeitreihen-Metadaten über alle vorhandenen Zeitschritte eines Cases, damit das Frontend Transienten-Animationen mit **stabilen, globalen Farbskalen** (ohne Flackern) abspielen kann.
+
+* **JSON-Request:**
+  ```json
+  {
+    "case_dir": "C:/.../case",
+    "fields": ["T", "p", "U"]
+  }
+  ```
+* **JSON-Response:**
+  ```json
+  {
+    "case_dir": "C:/.../case",
+    "times": [0.0, 0.005, 0.01, 0.015, 0.02],
+    "time_dirs": ["0", "0.005", "0.01", "0.015", "0.02"],
+    "field_ranges": {
+      "T": { "min": 300.0, "max": 1359.0, "dimensions": [0, 0, 0, 1, 0, 0, 0] },
+      "p": { "min": 98420.0, "max": 103150.0, "dimensions": [1, -1, -2, 0, 0, 0, 0] },
+      "U": { "min": 0.0, "max": 48.6, "dimensions": [0, 1, -1, 0, 0, 0, 0] }
+    }
+  }
+  ```
+* **Prioritäts-Erinnerung (`backend/native_rust/foam_fast_io`, siehe Abschnitt 3):**
+  1. **`boundaryField`-Parsing in `src/fields.rs`:** Vollständiges natives Auslesen von `boundaryField` (`uniform` & `nonuniform List<scalar|vector>`) mit explizitem `source`-Flag (`boundary_field` vs. `owner_cell_fallback`), damit Wandkonturen ($T_w$, `yPlus`, $\tau_w$, Wanddruck) direkt per Zero-Copy-`rlib` im Rust-Cockpit ohne Python-Umweg verfügbar sind.
+  2. **Binäres OpenFOAM-Format (`format binary;`):** Direkte Slice-/Memory-Map-Dekodierung für binäre OpenFOAM-Skalar-/Vektorlisten sowie `points`, `faces`, `owner` und `neighbour` für schnelles Transienten-Scrubbing großer Cases.
+
+#### 6. Addendum — Siemens NX `.prt`-Parser-Befunde (`BladeRev1CFD.prt`, Live-Test)
+
+Beim Live-IPC-Test gegen `resources/CADTestSamples/ComplexGeometryExample/BladeRev1CFD.prt` (`backend/geometry/parsers/prt_parser.py` + `jt_decoder.py`) wurden zwei konkrete Befunde festgestellt:
+
+1. **1000×-Doppelskalierung in `geometry.import` (`backend/ipc/service.py:521-537`):**
+   * `PRTParser` liefert eingebettete ISO-14306-JT-v9.x-Streams bereits in **SI-Metern (`units: "m"`)** (`BladeRev1CFD.prt`: `fastload` = `1.806` Verts / `3.466` Tris / `18` JT-Bodies, Span `[0.123, 0.129, 0.410] m`; `display` = `5.984` Verts / `8.846` Tris / `10` Bodies, Span `[0.094, 0.117, 0.410] m`).
+   * Wird `geometry.import` ohne explizites `"source_unit": "m"` aufgerufen (Default `"mm"` -> `scale_factor = 0.001`), schrumpft `CADGeometryEngine` `.prt`-Bauteile fälschlich um Faktor 1000 auf `0.12 mm`.
+   * *Backend-Empfehlung:* `default_scale_factor` in `CADGeometryEngine` ignorieren, sobald `SurfaceMesh.metadata["units"] == "m"` (sofern der Nutzer nicht explizit überschreibt). *Frontend-Mitigation bereits aktiv:* `IpcClient::request_geometry_import` erzwingt für `.prt` automatisch `"source_unit": "m"`.
+2. **Optionale `geometry.import`-Parameter für NX `.prt`:**
+   * `prt_source`: `"auto" | "fastload" | "display"` (um zwischen wasserdichten `fastload`-Bodies und höher aufgelösten `display`-Meshes umzuschalten).
+   * `body_index`: optionaler 0-basierter Index zum gezielten Import eines Einzelkörpers sowie Rückgabe der `bodies`-Metadaten (`index`, `tag`, `patch_name`, `is_watertight`, `vertex_count`, `face_count`) für die Multi-Body-Steuerung im Scene Outliner.
+
+---
+
 ### Paket 4: Solver-Kontrolle & Echtzeit-Streaming (`WslSimulationRunner`)
 
 * **Inputs vom Frontend (UI -> Backend):**

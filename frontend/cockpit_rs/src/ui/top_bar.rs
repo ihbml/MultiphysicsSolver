@@ -21,6 +21,11 @@ pub struct TopBarActions {
     pub generate_case_clicked: bool,
     pub sync_patches_clicked: bool,
     pub material_editor_clicked: bool,
+    pub export_png_clicked: bool,
+    pub export_report_html_clicked: bool,
+    pub export_probe_csv_clicked: bool,
+    pub load_sample_cad: Option<std::path::PathBuf>,
+    pub reset_demo_blade_clicked: bool,
     pub reset_all_clicked: bool,
     pub run_solver_clicked: bool,
 }
@@ -55,6 +60,23 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                         actions.import_cad_clicked = true;
                         ui.close_menu();
                     }
+                    ui.menu_button("Load Sample CAD", |ui| {
+                        for (lbl, rel) in [
+                            ("BladeRev1CFD.prt (Siemens NX JT - Live Parser)", "resources/CADTestSamples/ComplexGeometryExample/BladeRev1CFD.prt"),
+                            ("BladeRev1CFD.obj (Watertight CFD, 61k tris)", "resources/CADTestSamples/ComplexGeometryExample/BladeRev1CFD.obj"),
+                            ("BladeFullRev1CFD.stp (STEP B-Rep)", "resources/CADTestSamples/ComplexGeometryExample/BladeFullRev1CFD.stp"),
+                        ] {
+                            if ui.button(lbl).clicked() {
+                                actions.load_sample_cad = Some(std::path::PathBuf::from(rel));
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Reset to Built-in Demo Blade").clicked() {
+                            actions.reset_demo_blade_clicked = true;
+                            ui.close_menu();
+                        }
+                    });
                     if ui.button("Open OpenFOAM Case Folder...").clicked() {
                         actions.open_case_clicked = true;
                         ui.close_menu();
@@ -82,6 +104,19 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                     }
                     if ui.button("Custom Material Editor...").clicked() {
                         actions.material_editor_clicked = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Export Viewport PNG...").clicked() {
+                        actions.export_png_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Engineering Report (.html)...").clicked() {
+                        actions.export_report_html_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Active Probe (.csv)...").clicked() {
+                        actions.export_probe_csv_clicked = true;
                         ui.close_menu();
                     }
                     ui.separator();

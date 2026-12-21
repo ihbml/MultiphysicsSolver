@@ -65,6 +65,21 @@ fn parse_args() -> LaunchConfig {
                     cfg.open_config_module = Some(m);
                 }
             }
+            "--post-mode" => {
+                if let Some(pm) = args.next() {
+                    cfg.post_mode = Some(pm);
+                }
+            }
+            "--export-report" => {
+                if let Some(rp) = args.next() {
+                    cfg.export_report_path = Some(PathBuf::from(rp));
+                }
+            }
+            "--cad" => {
+                if let Some(cp) = args.next() {
+                    cfg.initial_cad_path = Some(PathBuf::from(cp));
+                }
+            }
             _ => {}
         }
     }

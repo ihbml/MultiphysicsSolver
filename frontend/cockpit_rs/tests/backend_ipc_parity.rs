@@ -985,3 +985,54 @@ fn live_backend_v032_paket3d_full_m8_contract() {
         .expect("expected finite f64 monitors.objective_2");
     assert!(obj1.is_finite() && obj2.is_finite());
 }
+
+#[test]
+fn live_backend_prt_parser_import_bladerev1cfd() {
+    let client = IpcClient::spawn_default().expect("spawn backend.ipc.service");
+    let prt_path = client
+        .repo_root()
+        .join("resources")
+        .join("CADTestSamples")
+        .join("ComplexGeometryExample")
+        .join("BladeRev1CFD.prt");
+    assert!(prt_path.exists(), "missing sample .prt: {}", prt_path.display());
+
+    let out_buf = std::env::temp_dir().join(format!(
+        "cfdsolver_e2e_bladerev1cfd_{}.cfdgeo01",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&out_buf);
+
+    // Deliberately pass "mm" to verify `IpcClient::request_geometry_import` overrides `.prt` -> "m".
+    client
+        .request_geometry_import(&prt_path, "mm", &out_buf)
+        .expect("send geometry.import for .prt");
+    let geo_res = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive geometry.import for .prt")
+    {
+        IpcEvent::GeometryImported(g) => g,
+        other => panic!("expected GeometryImported, got {other:?}"),
+    };
+    assert!(geo_res.patches.len() >= 18, "expected 18 JT bodies, got {}", geo_res.patches.len());
+
+    let buf_path = geo_res.binary_buffer_path.as_deref().map(Path::new).unwrap_or(&out_buf);
+    let bytes = std::fs::read(buf_path).expect("read CFDGEO01 output");
+    let parsed = cfd_cockpit::io::parse_cfdgeo01(&bytes).expect("parse CFDGEO01 from .prt");
+    assert!(parsed.vertices_f64.len() >= 1800, "unexpected vertex count {}", parsed.vertices_f64.len());
+    assert!(parsed.triangles.len() >= 3400, "unexpected triangle count {}", parsed.triangles.len());
+
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in &parsed.vertices_f64 {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v[k]);
+            hi[k] = hi[k].max(v[k]);
+        }
+    }
+    let max_span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
+    assert!(
+        (0.08..=0.55).contains(&max_span),
+        "expected true SI metre span (0.08..=0.55 m), got {max_span:.6} m (double-scaled by 0.001?)"
+    );
+    let _ = std::fs::remove_file(&out_buf);
+}

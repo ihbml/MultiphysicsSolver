@@ -26,8 +26,8 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
 
     egui::SidePanel::left("cfd_block_stack")
         .resizable(true)
-        .default_width(274.0)
-        .width_range(225.0..=370.0)
+        .default_width(288.0)
+        .width_range(240.0..=370.0)
         .frame(
             egui::Frame::new()
                 .fill(OBSIDIAN)

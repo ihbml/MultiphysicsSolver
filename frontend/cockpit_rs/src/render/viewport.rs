@@ -9,9 +9,15 @@ use glam::DVec3;
 
 use crate::io::{EdgeKind, SurfaceRenderData};
 use crate::render::camera::{camera_relative_f32, CameraState};
+use crate::render::colormaps::ColormapId;
+use crate::render::post_viz::PostVizPass;
 use crate::render::previz::PrevizPass;
 use crate::render::scientific::{SciUniforms, ScientificPass};
 use crate::render::targets::{Targets, COLOR_FORMAT, DEPTH_FORMAT, MSAA_SAMPLES, PICK_FORMAT};
+use crate::render::viewport_readback::{
+    encode_png_rgba, export_color_texture_png, pick_pixel_impl, read_color_texture_rgba,
+};
+use crate::render::volume_grid::VolumeGrid3D;
 use crate::state::gizmos::ActorGizmoState;
 use crate::state::post_state::PostState;
 use crate::state::spatial_rules::SpatialRuleStore;
@@ -58,6 +64,7 @@ pub struct ViewportRenderer {
     pick_pipeline: wgpu::RenderPipeline,
     previz: PrevizPass,
     scientific: ScientificPass,
+    post_viz: PostVizPass,
     pick_staging: wgpu::Buffer,
     targets: Targets,
     egui_tex_id: egui::TextureId,
@@ -98,13 +105,7 @@ impl ViewportRenderer {
         };
         let surf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("cfd_surf_bgl"),
-            entries: &[
-                ro_storage(0),
-                ro_storage(1),
-                ro_storage(2),
-                ro_storage(3),
-                ro_storage(4),
-            ],
+            entries: &[ro_storage(0), ro_storage(1), ro_storage(2), ro_storage(3), ro_storage(4)],
         });
 
         let frame_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -316,14 +317,8 @@ impl ViewportRenderer {
         });
 
         let previz = PrevizPass::new(device, &frame_bgl, COLOR_FORMAT, DEPTH_FORMAT, MSAA_SAMPLES);
-        let scientific = ScientificPass::new(
-            device,
-            &frame_bgl,
-            &surf_bgl,
-            COLOR_FORMAT,
-            DEPTH_FORMAT,
-            MSAA_SAMPLES,
-        );
+        let scientific = ScientificPass::new(device, &frame_bgl, &surf_bgl, COLOR_FORMAT, DEPTH_FORMAT, MSAA_SAMPLES);
+        let post_viz = PostVizPass::new(device, &frame_bgl, COLOR_FORMAT, DEPTH_FORMAT, MSAA_SAMPLES);
 
         let targets = Targets::new(device, init_w, init_h);
         let egui_tex_id = render_state.renderer.write().register_native_texture(
@@ -344,6 +339,7 @@ impl ViewportRenderer {
             pick_pipeline,
             previz,
             scientific,
+            post_viz,
             pick_staging,
             targets,
             egui_tex_id,
@@ -366,15 +362,9 @@ impl ViewportRenderer {
             return false;
         }
         self.targets = Targets::new(&render_state.device, w, h);
-        render_state
-            .renderer
-            .write()
-            .update_egui_texture_from_wgpu_texture(
-                &render_state.device,
-                &self.targets.color_view,
-                wgpu::FilterMode::Linear,
-                self.egui_tex_id,
-            );
+        render_state.renderer.write().update_egui_texture_from_wgpu_texture(
+            &render_state.device, &self.targets.color_view, wgpu::FilterMode::Linear, self.egui_tex_id,
+        );
         true
     }
 
@@ -406,8 +396,9 @@ impl ViewportRenderer {
         self.scientific.update_slice(device, surf, post, origin);
     }
 
-    pub fn upload_sci_lut(&self, queue: &wgpu::Queue, cmap: crate::render::colormaps::ColormapId, bands: u32) {
-        self.scientific.upload_lut(queue, cmap, bands);
+    pub fn upload_sci_lut(&self, queue: &wgpu::Queue, cmap: ColormapId, bands: u32, reversed: bool) {
+        self.scientific.upload_lut(queue, cmap, bands, reversed);
+        self.post_viz.upload_lut(queue, cmap, bands, reversed);
     }
 
     pub fn upload_sci_scalars(&mut self, device: &wgpu::Device, vert: &[f32], cell: &[f32]) {
@@ -416,6 +407,28 @@ impl ViewportRenderer {
 
     pub fn write_sci_uniforms(&self, queue: &wgpu::Queue, u: &SciUniforms) {
         self.scientific.write_uniforms(queue, u);
+    }
+
+    pub fn update_post_viz(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, surf: &SurfaceRenderData, post: &PostState, selected_patch: Option<u32>) {
+        let origin = self.render_origin();
+        self.post_viz.rebuild_if_needed(device, queue, surf, post, origin, selected_patch);
+    }
+
+    pub fn write_post_viz_uniforms(&self, queue: &wgpu::Queue, post: &PostState) {
+        self.post_viz.write_uniforms(queue, post);
+    }
+
+    pub fn volume_grid(&self) -> Option<&VolumeGrid3D> {
+        self.post_viz.volume_grid()
+    }
+
+    pub fn export_viewport_png(&self, device: &wgpu::Device, queue: &wgpu::Queue, path: &std::path::Path) -> Result<(), String> {
+        export_color_texture_png(device, queue, &self.targets, path)
+    }
+
+    pub fn export_viewport_png_bytes(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Vec<u8>, String> {
+        let (w, h, rgba) = read_color_texture_rgba(device, queue, &self.targets)?;
+        encode_png_rgba(w, h, &rgba)
     }
 
     pub fn upload_surface(&mut self, device: &wgpu::Device, surf: &SurfaceRenderData) {
@@ -526,45 +539,25 @@ impl ViewportRenderer {
         selected_patch: Option<u32>,
         hovered_patch: Option<u32>,
     ) {
-        let origin = self
-            .gpu_surface
-            .as_ref()
-            .map(|s| s.render_origin)
-            .unwrap_or(DVec3::ZERO);
+        let origin = self.gpu_surface.as_ref().map(|s| s.render_origin).unwrap_or(DVec3::ZERO);
         let aspect = self.targets.width as f32 / self.targets.height.max(1) as f32;
         let (view, vp, inv_vp) = camera.view_proj_relative(aspect, origin);
         let eye_rel = camera.eye_relative(origin);
         let pitch = 10.0_f64.powf((camera.distance * 0.15).log10().floor()) as f32;
 
         let mode_f = match shading {
-            ShadingMode::MatCap | ShadingMode::MatCapEdges => 0.0,
+            ShadingMode::MatCap | ShadingMode::MatCapEdges | ShadingMode::UnlitScientific => 0.0,
             ShadingMode::XRay => 1.0,
             ShadingMode::Wireframe => 2.0,
-            ShadingMode::UnlitScientific => 0.0,
         };
-
-        let floor_y = self
-            .gpu_surface
-            .as_ref()
-            .map(|s| s.floor_y_rel)
-            .unwrap_or(0.0);
+        let floor_y = self.gpu_surface.as_ref().map(|s| s.floor_y_rel).unwrap_or(0.0);
         let u = FrameUniforms {
             view_proj: vp.to_cols_array_2d(),
             inv_view_proj: inv_vp.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
             camera_eye_rel: [eye_rel.x, eye_rel.y, eye_rel.z, pitch.max(1e-5)],
-            params: [
-                mode_f,
-                0.00032,
-                if show_open_warn { 1.0 } else { 0.0 },
-                floor_y,
-            ],
-            selection: [
-                selected_patch.map(|p| p + 1).unwrap_or(0),
-                hovered_patch.map(|p| p + 1).unwrap_or(0),
-                0,
-                0,
-            ],
+            params: [mode_f, 0.00032, if show_open_warn { 1.0 } else { 0.0 }, floor_y],
+            selection: [selected_patch.map(|p| p + 1).unwrap_or(0), hovered_patch.map(|p| p + 1).unwrap_or(0), 0, 0],
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&u));
     }
@@ -652,6 +645,7 @@ impl ViewportRenderer {
                     self.scientific.render(&mut pass, &self.frame_bg, &surf.bind_group, surf.vertex_draw_count);
                     self.scientific.render_slice(&mut pass, &self.frame_bg, &surf.bind_group);
                     self.previz.render_post_overlays(&mut pass, &self.frame_bg);
+                    self.post_viz.render(&mut pass, &self.frame_bg);
                 } else {
                     if shading == ShadingMode::XRay {
                         self.previz.render_volumes(&mut pass, &self.frame_bg);
@@ -670,6 +664,9 @@ impl ViewportRenderer {
                             pass.set_vertex_buffer(0, evb.slice(..));
                             pass.draw(0..surf.edge_vertex_count, 0..1);
                         }
+                    }
+                    if shading == ShadingMode::XRay && self.post_viz.has_enabled_geometry() {
+                        self.post_viz.render(&mut pass, &self.frame_bg);
                     }
                 }
             }
@@ -695,81 +692,11 @@ impl ViewportRenderer {
         py: u32,
     ) -> Option<u32> {
         let surf = self.gpu_surface.as_ref()?;
-        if px >= self.targets.width || py >= self.targets.height {
-            return None;
-        }
         self.write_frame_uniforms(queue, camera, ShadingMode::MatCap, false, None, None);
-
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("cfd_pick_encoder"),
-        });
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("cfd_pick_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.targets.pick_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.targets.pick_depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            pass.set_pipeline(&self.pick_pipeline);
-            pass.set_bind_group(0, &self.frame_bg, &[]);
-            pass.set_bind_group(1, &surf.bind_group, &[]);
-            pass.draw(0..surf.vertex_draw_count, 0..1);
-        }
-
-        enc.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.targets.pick_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d { x: px, y: py, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.pick_staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(256),
-                    rows_per_image: Some(1),
-                },
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        queue.submit(std::iter::once(enc.finish()));
-
-        let slice = self.pick_staging.slice(0..4);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let _ = tx.send(res);
-        });
-        device.poll(wgpu::Maintain::Wait);
-        let mapped_ok = rx.recv().ok().and_then(Result::ok).is_some();
-        let picked = if mapped_ok {
-            let data = slice.get_mapped_range();
-            let raw = u32::from_le_bytes(data[0..4].try_into().unwrap());
-            drop(data);
-            self.pick_staging.unmap();
-            if raw == 0 { None } else { Some(raw - 1) }
-        } else {
-            None
-        };
-        picked
+        pick_pixel_impl(
+            device, queue, &self.targets, &self.pick_staging,
+            &self.pick_pipeline, &self.frame_bg, &surf.bind_group,
+            surf.vertex_draw_count, px, py,
+        )
     }
 }

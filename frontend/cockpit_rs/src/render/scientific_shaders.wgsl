@@ -16,7 +16,7 @@ struct FrameUniforms {
 
 struct SciUniforms {
     range: vec4<f32>,        // x = min_val, y = max_val, z = bands, w = rim_width
-    flags: vec4<u32>,        // x = bitmask (1=flat, 2=iso, 4=oor, 8=clip, 16=cap_hatch, 32=wipe, 64=lic, 128=wire), y = wipe_x_px
+    flags: vec4<u32>,        // x = bitmask (1=flat, 2=iso, 4=oor, 8=clip, 16=cap_hatch, 32=wipe, 64=lic, 128=wire, 256=log_scale), y = wipe_x_px
     plane_origin: vec4<f32>, // xyz = clip plane point relative to render origin
     plane_normal: vec4<f32>, // xyz = unit outward normal of discarded half-space
     nan_color: vec4<f32>,    // rgb = linear NaN/Inf signal color picked via max Oklab dE
@@ -139,6 +139,15 @@ fn matcap_clay_lic(n_world: vec3<f32>, pos_w: vec3<f32>, lic_on: bool) -> vec3<f
     return col;
 }
 
+fn norm_scalar(val: f32, lo: f32, hi: f32, log_on: bool) -> f32 {
+    let lin = (val - lo) / max(hi - lo, 1.0e-12);
+    let lo_safe = max(lo, 1.0e-6);
+    let l_lo = log(lo_safe);
+    let l_hi = log(max(hi, lo_safe + 1.0e-6));
+    let lg = (log(max(val, 1.0e-6)) - l_lo) / max(l_hi - l_lo, 1.0e-6);
+    return select(lin, lg, log_on && lo >= 0.0);
+}
+
 @fragment
 fn fs_sci(in: SciOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let mask = sci.flags.x;
@@ -150,13 +159,13 @@ fn fs_sci(in: SciOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let wipe_on = (mask & 32u) != 0u;
     let lic_on = (mask & 64u) != 0u;
     let wire_on = (mask & 128u) != 0u;
+    let log_scale = (mask & 256u) != 0u;
 
     // Evaluate screen-space derivatives in uniform control flow prior to any branch/discard
     let val = select(in.smooth_val, in.flat_val, is_flat);
     let is_nan = !(val == val) || abs(val) > 1.0e30;
     let safe_val = select(val, sci.range.x, is_nan);
-    let span = max(sci.range.y - sci.range.x, 1.0e-12);
-    let t_raw = (safe_val - sci.range.x) / span;
+    let t_raw = norm_scalar(safe_val, sci.range.x, sci.range.y, log_scale);
     let t = clamp(t_raw, 0.0, 1.0);
     let bands = sci.range.z;
     let q = t * bands;
@@ -251,8 +260,8 @@ fn fs_slice(in: SliceOut) -> @location(0) vec4<f32> {
     let val = in.scalar;
     let is_nan = !(val == val) || abs(val) > 1.0e30;
     let safe_val = select(val, sci.range.x, is_nan);
-    let span = max(sci.range.y - sci.range.x, 1.0e-12);
-    let t = clamp((safe_val - sci.range.x) / span, 0.0, 1.0);
+    let log_scale = (sci.flags.x & 256u) != 0u;
+    let t = clamp(norm_scalar(safe_val, sci.range.x, sci.range.y, log_scale), 0.0, 1.0);
     let bands = sci.range.z;
     let q = t * bands;
     let fw_q = max(fwidth(q), 1.0e-4);

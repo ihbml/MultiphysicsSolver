@@ -11,14 +11,14 @@ use glam::{DVec3, Vec3};
 
 use crate::io::SurfaceRenderData;
 use crate::render::camera::camera_relative_f32;
-use crate::render::colormaps::{build_lut_rgba, pick_signal_color, ColormapId};
+use crate::render::colormaps::{build_lut_rgba_ex, pick_signal_color, ColormapId};
 use crate::state::post_state::{PostState, ScalarFieldId};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SciUniforms {
     pub range: [f32; 4],        // x=min, y=max, z=bands, w=rim_width
-    pub flags: [u32; 4],        // x=bitmask (1=flat, 2=iso, 4=oor, 8=clip, 16=cap_hatch, 32=wipe, 64=lic, 128=wire)
+    pub flags: [u32; 4],        // x=bitmask (1=flat, 2=iso, 4=oor, 8=clip, 16=cap_hatch, 32=wipe, 64=lic, 128=wire, 256=log_scale)
     pub plane_origin: [f32; 4], // xyz relative to render origin
     pub plane_normal: [f32; 4], // xyz unit normal
     pub nan_color: [f32; 4],    // rgb linear
@@ -310,8 +310,8 @@ impl ScientificPass {
         })
     }
 
-    pub fn upload_lut(&self, queue: &wgpu::Queue, cmap: ColormapId, discrete_bands: u32) {
-        let bytes = build_lut_rgba(cmap, discrete_bands);
+    pub fn upload_lut(&self, queue: &wgpu::Queue, cmap: ColormapId, discrete_bands: u32, reversed: bool) {
+        let bytes = build_lut_rgba_ex(cmap, discrete_bands, reversed);
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.lut_tex,
@@ -494,6 +494,24 @@ fn eval_slice_scalar(field: ScalarFieldId, u: f64, v: f64, w: f64) -> f32 {
             let le_bump = if u < 0.08_f64 { 0.16_f64 } else { 0.0_f64 };
             (0.36_f64 + 0.38_f64 * wave * (0.65_f64 + 0.35_f64 * v) + le_bump)
                 .clamp(0.15_f64, 1.4_f64) as f32
+        }
+        ScalarFieldId::QCriterion => {
+            // Twin passage/tip vortex cores + subtle trailing-edge shear layer in [0, 4.5e5].
+            let stream = 0.25_f64 + 0.75_f64 * (1.0_f64 - (-5.0_f64 * u).exp())
+                * (1.0_f64 - 0.18_f64 * ((u - 0.84_f64) / 0.16_f64).clamp(0.0_f64, 1.0_f64));
+            let tip_y = v - (0.79_f64 - 0.05_f64 * u);
+            let tip_z = w - (0.56_f64 + 0.06_f64 * (u - 0.5_f64).sin());
+            let hub_y = v - (0.21_f64 + 0.04_f64 * u);
+            let hub_z = w - (0.44_f64 - 0.05_f64 * (u - 0.5_f64).sin());
+            let tip_core = (-((tip_y * tip_y + tip_z * tip_z) / 0.014_f64)).exp();
+            let hub_core = (-((hub_y * hub_y + hub_z * hub_z) / 0.018_f64)).exp();
+            let zc = w - 0.5_f64;
+            let te_shear = 0.42_f64
+                * (-((u - 0.72_f64) / 0.16_f64).powi(2)).exp()
+                * (-(zc / 0.085_f64).powi(2)).exp()
+                * (PI * v).sin().powi(2);
+            (4.5e5_f64 * (stream * (tip_core + 0.85_f64 * hub_core) + te_shear))
+                .clamp(0.0_f64, 4.5e5_f64) as f32
         }
         ScalarFieldId::Skewness => {
             let smooth = 0.5_f64 + 0.38_f64 * (u * 9.0_f64 + w * 7.0_f64 + v * 4.0_f64).sin();

@@ -6,9 +6,17 @@ use eframe::egui_wgpu;
 use glam::Vec2;
 
 use crate::app_backend::{dispatch_backend_actions, handle_ipc_event};
+use crate::app_post_viz::{
+    apply_post_mode_preset, apply_project_field_presets, build_sci_uniforms,
+    collect_project_field_presets, dispatch_geometry_import, export_sample_report_to_path,
+    handle_post_export_actions, handle_post_viewport_pick, save_color_image_png,
+    sync_primary_plane_to_viz, tick_post_animation,
+};
 use crate::ipc::IpcClient;
-use crate::render::{nan_linear_rgba, CameraPreset, CameraState, SciUniforms, ViewportRenderer};
+use crate::render::{CameraPreset, CameraState, ViewportRenderer};
 use crate::state::backend_session::BackendAction;
+use crate::state::post_state::PostExportKind;
+use crate::state::spline_probe::ProbePickMode;
 use crate::state::{BackendStatus, CockpitState, OverlayMode, WorkspaceTab};
 use crate::ui::{
     bc_hud::draw_bc_hud_overlays,
@@ -44,6 +52,9 @@ pub struct LaunchConfig {
     pub open_howto: bool,
     pub open_material_editor: bool,
     pub open_config_module: Option<String>,
+    pub post_mode: Option<String>,
+    pub export_report_path: Option<PathBuf>,
+    pub initial_cad_path: Option<PathBuf>,
 }
 
 pub struct CfdCockpitApp {
@@ -54,10 +65,15 @@ pub struct CfdCockpitApp {
     ipc: Option<IpcClient>,
     shm_consumer: Option<crate::io::ShmConsumer>,
     pending_import_file: Option<PathBuf>,
+    awaiting_initial_cad: bool,
     screenshot_path: Option<PathBuf>,
+    export_report_path: Option<PathBuf>,
+    post_mode_init: Option<String>,
     screenshot_requested: bool,
     frame_counter: u32,
     viewport_ctx_menu: ViewportContextMenu,
+    startup_instant: std::time::Instant,
+    last_frame_instant: std::time::Instant,
 }
 
 impl CfdCockpitApp {
@@ -75,10 +91,13 @@ impl CfdCockpitApp {
         if let Some(mod_id) = cfg.open_config_module { state.config_modal_module_id = Some(mod_id); }
         let mut camera = CameraState::default();
         camera.fit_aabb(state.surface.aabb_min, state.surface.aabb_max);
-        if cfg.initial_tab == Some(WorkspaceTab::Post) {
+        if cfg.initial_tab == Some(WorkspaceTab::Post) || cfg.post_mode.is_some() {
             let hy = state.surface.aabb_max[1] - state.surface.aabb_min[1];
-            camera.target.y -= hy * 0.18;
-            camera.distance *= 0.92;
+            camera.target.y += hy * 0.04;
+            camera.distance *= 1.06;
+        }
+        if let Some(pm) = cfg.post_mode.as_deref() {
+            apply_post_mode_preset(&mut state, &mut camera, pm, &cc.egui_ctx);
         }
 
         let render_state = cc.wgpu_render_state.clone();
@@ -95,17 +114,22 @@ impl CfdCockpitApp {
                 &state.gizmos,
                 &state.post,
             );
-            vp.upload_sci_lut(&rs.queue, state.post.colormap, state.post.discrete_bands);
+            vp.upload_sci_lut(&rs.queue, state.post.colormap, state.post.discrete_bands, state.post.viz.reverse_lut);
             vp.upload_sci_scalars(
                 &rs.device,
                 &state.post.vertex_scalars,
                 &state.post.cell_scalars,
             );
+            vp.update_post_viz(&rs.device, &rs.queue, &state.surface, &state.post, state.selected_patch);
             state.surface_dirty = false;
             state.face_style_dirty = false;
             state.previz_dirty = false;
             state.sci_lut_dirty = false;
             state.sci_field_dirty = false;
+            state.post.viz.dirty_volume = false;
+            state.post.viz.dirty_iso = false;
+            state.post.viz.dirty_streamlines = false;
+            state.post.viz.dirty_planes = false;
             vp
         });
 
@@ -125,6 +149,15 @@ impl CfdCockpitApp {
             }
         };
 
+        let mut pending_import_file = None;
+        let mut awaiting_initial_cad = false;
+        if let Some(cad_path) = cfg.initial_cad_path {
+            if let Some(resolved) = dispatch_geometry_import(&mut state, ipc.as_ref(), &cad_path) {
+                pending_import_file = Some(resolved);
+                awaiting_initial_cad = true;
+            }
+        }
+
         Self {
             state,
             camera,
@@ -132,11 +165,16 @@ impl CfdCockpitApp {
             render_state,
             ipc,
             shm_consumer: None,
-            pending_import_file: None,
+            pending_import_file,
+            awaiting_initial_cad,
             screenshot_path: cfg.screenshot_path,
+            export_report_path: cfg.export_report_path,
+            post_mode_init: cfg.post_mode,
             screenshot_requested: false,
             frame_counter: 0,
             viewport_ctx_menu: ViewportContextMenu::default(),
+            startup_instant: std::time::Instant::now(),
+            last_frame_instant: std::time::Instant::now(),
         }
     }
 
@@ -249,6 +287,7 @@ impl CfdCockpitApp {
         self.state.backend.refinement_zones = intent.refinement_zones.into_iter().map(|z| {
             crate::state::backend_session::RefinementZoneSpec { target_patch: z.target_patch, level: z.level, radius_m: z.radius_m, size_m: z.size_m }
         }).collect();
+        apply_project_field_presets(&mut self.state, intent.field_presets);
         self.state.sync_graph();
         self.state.previz_dirty = true;
         self.state.viewport_dirty = true;
@@ -270,7 +309,7 @@ impl CfdCockpitApp {
             return;
         };
         let intent = crate::io::ProjectIntent {
-            schema_version: 2,
+            schema_version: 3,
             geometry_name: self.state.surface.name.clone(),
             import_unit: self.state.import_unit.clone(),
             fluid_material: self.state.selected_fluid_material.clone(),
@@ -300,6 +339,7 @@ impl CfdCockpitApp {
             refinement_zones: self.state.backend.refinement_zones.iter().map(|z| {
                 crate::io::ProjectRefinementZone { target_patch: z.target_patch.clone(), level: z.level, radius_m: z.radius_m, size_m: z.size_m }
             }).collect(),
+            field_presets: collect_project_field_presets(&self.state),
         };
         match intent.save_to_path(&path) {
             Ok(()) => {
@@ -311,25 +351,18 @@ impl CfdCockpitApp {
         }
     }
 
+    fn trigger_import_path(&mut self, path: PathBuf) {
+        if let Some(resolved) = dispatch_geometry_import(&mut self.state, self.ipc.as_ref(), &path) {
+            self.pending_import_file = Some(resolved);
+        }
+    }
+
     fn trigger_import_dialog(&mut self) {
-        let picked = rfd::FileDialog::new()
+        if let Some(path) = rfd::FileDialog::new()
             .add_filter("CAD Geometry", &["step", "stp", "stl", "obj", "prt"])
-            .pick_file();
-        let Some(path) = picked else { return };
-        self.pending_import_file = Some(path.clone());
-        if let Some(ipc) = &self.ipc {
-            let tmp = std::env::temp_dir().join("cfdsolver_import_latest.cfdgeo01");
-            match ipc.request_geometry_import(&path, &self.state.import_unit, &tmp) {
-                Ok(_) => {
-                    self.state.last_status_msg =
-                        format!("Importing {} via backend...", path.display());
-                }
-                Err(e) => {
-                    self.state.last_status_msg = format!("Import RPC failed: {e}");
-                }
-            }
-        } else {
-            self.state.last_status_msg = "Backend IPC not connected — cannot import CAD".into();
+            .pick_file()
+        {
+            self.trigger_import_path(path);
         }
     }
 
@@ -371,9 +404,16 @@ impl CfdCockpitApp {
 impl eframe::App for CfdCockpitApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_counter = self.frame_counter.saturating_add(1);
+        let now = std::time::Instant::now();
+        let dt_s = now.duration_since(self.last_frame_instant).as_secs_f32();
+        self.last_frame_instant = now;
         self.poll_ipc();
         self.poll_shm();
         self.handle_shortcuts(ctx);
+        if tick_post_animation(&mut self.state, &mut self.camera, dt_s) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        let _ = &self.post_mode_init;
 
         // Built-in self-screenshot mode (`--screenshot <out.png>`) for automated visual comparison
         if let Some(out_path) = self.screenshot_path.clone() {
@@ -390,9 +430,17 @@ impl eframe::App for CfdCockpitApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
-            if !self.screenshot_requested && self.frame_counter >= 6 {
+            if !self.screenshot_requested
+                && ((!self.awaiting_initial_cad && self.frame_counter >= 6)
+                    || self.startup_instant.elapsed() >= std::time::Duration::from_secs(45))
+            {
                 self.screenshot_requested = true;
                 self.state.viewport_dirty = true;
+                if let Some(rp) = self.export_report_path.take() {
+                    if let Err(e) = export_sample_report_to_path(&self.state, self.viewport.as_ref(), self.render_state.as_ref(), &rp) {
+                        eprintln!("Report export failed: {e}");
+                    }
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                     egui::UserData::default(),
                 ));
@@ -425,6 +473,13 @@ impl eframe::App for CfdCockpitApp {
 
         let top_actions = draw_top_bar(ctx, &mut self.state);
         if top_actions.import_cad_clicked { self.trigger_import_dialog(); }
+        if let Some(sample_path) = top_actions.load_sample_cad { self.trigger_import_path(sample_path); }
+        if top_actions.reset_demo_blade_clicked {
+            let surf = crate::io::build_demo_turbine_blade();
+            self.camera.fit_aabb(surf.aabb_min, surf.aabb_max);
+            self.state.set_surface(surf);
+            self.state.last_status_msg = "Reset to built-in Demo Turbine Blade".into();
+        }
         if top_actions.open_case_clicked { self.trigger_open_case_dialog(); }
         if top_actions.open_project_clicked { self.trigger_open_project(); }
         if top_actions.save_project_clicked { self.trigger_save_project(); }
@@ -432,6 +487,9 @@ impl eframe::App for CfdCockpitApp {
         if top_actions.generate_case_clicked { self.state.backend.push_action(BackendAction::GenerateCase); }
         if top_actions.sync_patches_clicked { self.state.backend.push_action(BackendAction::SyncPatchesToBackend); }
         if top_actions.material_editor_clicked { self.state.backend.material_editor_open = true; }
+        if top_actions.export_png_clicked { self.state.post.pending_export = Some(PostExportKind::ViewportPng); }
+        if top_actions.export_report_html_clicked { self.state.post.pending_export = Some(PostExportKind::ReportHtml); }
+        if top_actions.export_probe_csv_clicked { self.state.post.pending_export = Some(PostExportKind::ProbeCsv); }
         if top_actions.reset_all_clicked { self.state.backend.push_action(BackendAction::ResetAllDefaults); }
         if top_actions.run_solver_clicked {
             self.state.set_tab(WorkspaceTab::Solve);
@@ -503,10 +561,19 @@ impl eframe::App for CfdCockpitApp {
                         self.state.viewport_dirty = true;
                     }
                     if self.state.surface_dirty {
+                        if self.awaiting_initial_cad && self.state.backend.active_geometry_id.is_some() {
+                            self.awaiting_initial_cad = false;
+                            self.camera.fit_aabb(self.state.surface.aabb_min, self.state.surface.aabb_max);
+                            if let Some(pm) = self.post_mode_init.clone() {
+                                apply_post_mode_preset(&mut self.state, &mut self.camera, &pm, ctx);
+                            }
+                            self.frame_counter = 0;
+                        }
                         vp.upload_surface(&rs.device, &self.state.surface);
                         self.state.surface_dirty = false;
                         self.state.face_style_dirty = true;
                         self.state.previz_dirty = true;
+                        self.state.post.viz.mark_all_dirty();
                         self.state.viewport_dirty = true;
                     }
                     if self.state.face_style_dirty {
@@ -530,6 +597,7 @@ impl eframe::App for CfdCockpitApp {
                             &rs.queue,
                             self.state.post.colormap,
                             self.state.post.discrete_bands,
+                            self.state.post.viz.reverse_lut,
                         );
                         self.state.sci_lut_dirty = false;
                         self.state.viewport_dirty = true;
@@ -540,6 +608,7 @@ impl eframe::App for CfdCockpitApp {
                             &self.state.post.vertex_scalars,
                             &self.state.post.cell_scalars,
                         );
+                        self.state.post.viz.dirty_volume = true;
                         self.state.custom_field_upload_pending = false;
                         self.state.sci_field_dirty = false;
                         self.state.viewport_dirty = true;
@@ -551,12 +620,27 @@ impl eframe::App for CfdCockpitApp {
                             &self.state.post.vertex_scalars,
                             &self.state.post.cell_scalars,
                         );
+                        self.state.post.viz.dirty_volume = true;
                         self.state.sci_field_dirty = false;
+                        self.state.viewport_dirty = true;
+                    }
+                    sync_primary_plane_to_viz(&mut self.state);
+                    let pv_dirty = self.state.post.viz.dirty_volume
+                        || self.state.post.viz.dirty_iso
+                        || self.state.post.viz.dirty_streamlines
+                        || self.state.post.viz.dirty_planes;
+                    if pv_dirty {
+                        vp.update_post_viz(&rs.device, &rs.queue, &self.state.surface, &self.state.post, self.state.selected_patch);
+                        self.state.post.viz.dirty_volume = false;
+                        self.state.post.viz.dirty_iso = false;
+                        self.state.post.viz.dirty_streamlines = false;
+                        self.state.post.viz.dirty_planes = false;
                         self.state.viewport_dirty = true;
                     }
                     if self.state.viewport_dirty {
                         let sci_u = build_sci_uniforms(&self.state, vp.size().0);
                         vp.write_sci_uniforms(&rs.queue, &sci_u);
+                        vp.write_post_viz_uniforms(&rs.queue, &self.state.post);
                         vp.render(
                             &rs.device,
                             &rs.queue,
@@ -604,14 +688,20 @@ impl eframe::App for CfdCockpitApp {
                         }
                     }
 
-                    // 1-Pixel GPU R32Uint Patch Picking on click
+                    // 1-Pixel GPU R32Uint Patch Picking (or CAD spline/line/BL-rake probe raycast)
                     if resp.clicked() {
                         if let Some(pos) = resp.interact_pointer_pos() {
-                            let local = pos - vp_rect.min;
-                            let px = (local.x * ppp).round().max(0.0) as u32;
-                            let py = (local.y * ppp).round().max(0.0) as u32;
-                            let picked = vp.pick_pixel(&rs.device, &rs.queue, &self.camera, px, py);
-                            self.state.select_patch(picked);
+                            if self.state.tab == WorkspaceTab::Post && self.state.post.splines.pick_mode != ProbePickMode::None {
+                                let ro = vp.render_origin();
+                                let grid = vp.volume_grid().cloned();
+                                handle_post_viewport_pick(&mut self.state, &self.camera, vp_rect, pos, ro, grid.as_ref());
+                            } else {
+                                let local = pos - vp_rect.min;
+                                let px = (local.x * ppp).round().max(0.0) as u32;
+                                let py = (local.y * ppp).round().max(0.0) as u32;
+                                let picked = vp.pick_pixel(&rs.device, &rs.queue, &self.camera, px, py);
+                                self.state.select_patch(picked);
+                            }
                         }
                     }
                     if resp.secondary_clicked() {
@@ -658,6 +748,7 @@ impl eframe::App for CfdCockpitApp {
                         );
                     } else if self.state.tab == WorkspaceTab::Post {
                         draw_post_legend_overlay(ui, vp_rect, &self.state);
+                        crate::ui::post_viz_cards::draw_post_animation_bar(ui, vp_rect, &mut self.state);
                     } else if self.state.tab == WorkspaceTab::Compare {
                         draw_compare_overlays(ui, vp_rect, &mut self.state);
                     }
@@ -681,76 +772,8 @@ impl eframe::App for CfdCockpitApp {
                         self.camera.jump_to_scale(scale_m);
                         self.state.viewport_dirty = true;
                     }
+                    handle_post_export_actions(&mut self.state, Some(vp), Some(rs));
                 }
             });
     }
-}
-
-fn build_sci_uniforms(state: &CockpitState, vp_width_px: u32) -> SciUniforms {
-    let p = &state.post;
-    let mut flags = 0u32;
-    if p.flat_per_cell {
-        flags |= 1;
-    }
-    if p.show_iso_lines {
-        flags |= 2;
-    }
-    if p.oor_hatching {
-        flags |= 4;
-    }
-    if p.section_plane.enabled {
-        flags |= 8;
-    }
-    if p.section_plane.cap_hatched {
-        flags |= 16;
-    }
-    let wipe_on = state.tab == WorkspaceTab::Compare
-        && state.compare.mode == crate::state::compare_state::CompareMode::Wipe;
-    if wipe_on {
-        flags |= 32;
-    }
-    if state.compare.show_surface_lic {
-        flags |= 64;
-    }
-    if matches!(state.tab, WorkspaceTab::Solve | WorkspaceTab::Meshing) {
-        flags |= 128;
-    }
-    let wipe_x_px = (state.compare.wipe_pos * (vp_width_px as f32)).round().max(1.0) as u32;
-    let ext = (state.surface.aabb_max[1] - state.surface.aabb_min[1]).max(0.01) as f32;
-    let rim_w = if p.section_plane.amber_rim {
-        ext * 0.012_f32
-    } else {
-        0.0_f32
-    };
-    let n = glam::Vec3::from(p.section_plane.normal).normalize_or(glam::Vec3::Y);
-    SciUniforms {
-        range: [p.min_val, p.max_val, p.discrete_bands as f32, rim_w],
-        flags: [flags, wipe_x_px, 0, 0],
-        plane_origin: [
-            p.section_plane.origin[0],
-            p.section_plane.origin[1],
-            p.section_plane.origin[2],
-            0.0,
-        ],
-        plane_normal: [n.x, n.y, n.z, 0.0],
-        nan_color: nan_linear_rgba(p.colormap),
-    }
-}
-
-fn save_color_image_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let w = std::io::BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, image.size[0] as u32, image.size[1] as u32);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
-    let mut raw = Vec::with_capacity(image.pixels.len() * 4);
-    for p in &image.pixels {
-        raw.extend_from_slice(&p.to_array());
-    }
-    writer.write_image_data(&raw).map_err(|e| e.to_string())?;
-    Ok(())
 }

@@ -4,7 +4,8 @@ use egui::{Color32, CornerRadius, Pos2, RichText, Stroke};
 
 use crate::render::CameraPreset;
 use crate::state::spatial_rules::BcKind;
-use crate::state::{CockpitState, ParamValue, ShadingMode};
+use crate::state::spline_probe::{ProbeKind, ProbePickMode};
+use crate::state::{CockpitState, ParamValue, ShadingMode, WorkspaceTab};
 use crate::ui::theme::{
     ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, ELECTRIC_BLUE_TINT, ELEVATED, HAIRLINE,
     TEXT_MUTED, TEXT_PRIMARY,
@@ -290,6 +291,44 @@ fn draw_viewport_menu(
         state.previz_dirty = true;
         state.viewport_dirty = true;
         *should_close = true;
+    }
+    if state.tab == WorkspaceTab::Post {
+        ui.separator();
+        ui.label(RichText::new("Post Probes & 3D Viz").size(10.0).color(TEXT_MUTED));
+        if menu_row(ui, "Start Line Probe (2pt)", TEXT_PRIMARY, false).clicked() {
+            state.post.splines.start_new_probe(ProbeKind::Line, ProbePickMode::PickLineStart);
+            *should_close = true;
+        }
+        if menu_row(ui, "Draw Wall Spline", TEXT_PRIMARY, false).clicked() {
+            state.post.splines.start_new_probe(ProbeKind::WallSpline, ProbePickMode::AppendSplinePoint);
+            *should_close = true;
+        }
+        if menu_row(ui, "Place BL Normal Rake", TEXT_PRIMARY, false).clicked() {
+            state.post.splines.start_new_probe(ProbeKind::BoundaryLayerNormalRake, ProbePickMode::PickBlNormalPoint);
+            *should_close = true;
+        }
+        let iso_on = state.post.viz.iso.layers.iter().any(|l| l.enabled);
+        if toggle_row(ui, "Iso-Surfaces", iso_on).clicked() {
+            let next = !iso_on;
+            state.post.viz.iso.layers[0].enabled = next;
+            state.post.viz.dirty_iso = true;
+            state.viewport_dirty = true;
+            *should_close = true;
+        }
+        let vol_on = state.post.viz.volume.enabled;
+        if toggle_row(ui, "Volume Plume", vol_on).clicked() {
+            state.post.viz.volume.enabled = !vol_on;
+            state.post.viz.dirty_volume = true;
+            state.viewport_dirty = true;
+            *should_close = true;
+        }
+        let str_on = state.post.viz.streamlines.enabled;
+        if toggle_row(ui, "3D Streamlines", str_on).clicked() {
+            state.post.viz.streamlines.enabled = !str_on;
+            state.post.viz.dirty_streamlines = true;
+            state.viewport_dirty = true;
+            *should_close = true;
+        }
     }
     if menu_row(ui, &format!("Cycle Overlays  [{}]", state.overlay_mode.label()), TEXT_PRIMARY, false).clicked() {
         state.overlay_mode = state.overlay_mode.cycle();

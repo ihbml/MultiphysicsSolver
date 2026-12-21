@@ -4,6 +4,16 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ProjectFieldPreset {
+    pub field: String,
+    pub colormap: String,
+    pub discrete_bands: u32,
+    pub reverse_lut: bool,
+    pub log_scale: bool,
+    pub zero_lock: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProjectRefinementZone {
     pub target_patch: String,
     pub level: u32,
@@ -35,6 +45,7 @@ pub struct ProjectIntent {
     pub mrf_rpm: f64,
     pub mesh: Option<ProjectMeshConfig>,
     pub refinement_zones: Vec<ProjectRefinementZone>,
+    pub field_presets: Vec<ProjectFieldPreset>,
 }
 
 impl ProjectIntent {
@@ -83,6 +94,16 @@ impl ProjectIntent {
             out.push_str(&format!("target_patch = \"{}\"\n", escape_toml_str(&zone.target_patch)));
         }
 
+        for preset in &self.field_presets {
+            out.push_str("\n[[field_presets]]\n");
+            out.push_str(&format!("colormap = \"{}\"\n", escape_toml_str(&preset.colormap)));
+            out.push_str(&format!("discrete_bands = {}\n", preset.discrete_bands));
+            out.push_str(&format!("field = \"{}\"\n", escape_toml_str(&preset.field)));
+            out.push_str(&format!("log_scale = {}\n", preset.log_scale));
+            out.push_str(&format!("reverse_lut = {}\n", preset.reverse_lut));
+            out.push_str(&format!("zero_lock = {}\n", preset.zero_lock));
+        }
+
         for (id, variant) in &self.active_modules {
             out.push_str("\n[[modules]]\n");
             out.push_str(&format!("id = \"{}\"\n", escape_toml_str(id)));
@@ -97,6 +118,7 @@ impl ProjectIntent {
         let mut section = Section::None;
         let mut cur_mod: Option<(Option<String>, Option<String>)> = None;
         let mut cur_zone: Option<PendingRefinementZone> = None;
+        let mut cur_preset: Option<PendingFieldPreset> = None;
 
         for (idx, raw_line) in s.strip_prefix('\u{feff}').unwrap_or(s).lines().enumerate() {
             let line_no = idx + 1;
@@ -109,12 +131,16 @@ impl ProjectIntent {
                     flush_module(&mut cur_mod, &mut p.active_modules, line_no)?;
                 } else if section == Section::RefinementZones {
                     flush_zone(&mut cur_zone, &mut p.refinement_zones, line_no)?;
+                } else if section == Section::FieldPresets {
+                    flush_field_preset(&mut cur_preset, &mut p.field_presets, line_no)?;
                 }
                 section = parse_section_header(line, &mut p, line_no)?;
                 if section == Section::Modules {
                     cur_mod = Some((None, None));
                 } else if section == Section::RefinementZones {
                     cur_zone = Some(PendingRefinementZone::default());
+                } else if section == Section::FieldPresets {
+                    cur_preset = Some(PendingFieldPreset::default());
                 }
                 continue;
             }
@@ -163,6 +189,20 @@ impl ProjectIntent {
                         _ => return Err(format!("line {line_no}: unknown key '{key}' in [[refinement_zones]]")),
                     }
                 }
+                Section::FieldPresets => {
+                    let Some(fp) = cur_preset.as_mut() else {
+                        return Err(format!("line {line_no}: internal field_presets parser state error"));
+                    };
+                    match key {
+                        "colormap" => set_once(&mut fp.colormap, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                        "discrete_bands" => set_once(&mut fp.discrete_bands, parse_u32(val, line_no)?, section, key, line_no)?,
+                        "field" => set_once(&mut fp.field, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                        "log_scale" => set_once(&mut fp.log_scale, parse_bool(val, line_no)?, section, key, line_no)?,
+                        "reverse_lut" => set_once(&mut fp.reverse_lut, parse_bool(val, line_no)?, section, key, line_no)?,
+                        "zero_lock" => set_once(&mut fp.zero_lock, parse_bool(val, line_no)?, section, key, line_no)?,
+                        _ => return Err(format!("line {line_no}: unknown key '{key}' in [[field_presets]]")),
+                    }
+                }
                 Section::Modules => {
                     let Some((id_slot, var_slot)) = cur_mod.as_mut() else {
                         return Err(format!("line {line_no}: internal module parser state error"));
@@ -179,6 +219,8 @@ impl ProjectIntent {
             flush_module(&mut cur_mod, &mut p.active_modules, s.lines().count().max(1))?;
         } else if section == Section::RefinementZones {
             flush_zone(&mut cur_zone, &mut p.refinement_zones, s.lines().count().max(1))?;
+        } else if section == Section::FieldPresets {
+            flush_field_preset(&mut cur_preset, &mut p.field_presets, s.lines().count().max(1))?;
         }
         p.finish()
     }
@@ -207,6 +249,7 @@ enum Section {
     Domain,
     Mesh,
     RefinementZones,
+    FieldPresets,
     Modules,
 }
 
@@ -220,6 +263,7 @@ impl Section {
             Self::Domain => "[domain]",
             Self::Mesh => "[mesh]",
             Self::RefinementZones => "[[refinement_zones]]",
+            Self::FieldPresets => "[[field_presets]]",
             Self::Modules => "[[modules]]",
         }
     }
@@ -255,6 +299,16 @@ struct PendingRefinementZone {
 }
 
 #[derive(Default)]
+struct PendingFieldPreset {
+    field: Option<String>,
+    colormap: Option<String>,
+    discrete_bands: Option<u32>,
+    reverse_lut: Option<bool>,
+    log_scale: Option<bool>,
+    zero_lock: Option<bool>,
+}
+
+#[derive(Default)]
 struct PendingProject {
     seen_project: bool,
     seen_materials: bool,
@@ -274,6 +328,7 @@ struct PendingProject {
     mrf_rpm: Option<f64>,
     mesh: PendingMeshConfig,
     refinement_zones: Vec<ProjectRefinementZone>,
+    field_presets: Vec<ProjectFieldPreset>,
 }
 
 impl PendingProject {
@@ -293,6 +348,7 @@ impl PendingProject {
             mrf_rpm: self.mrf_rpm.ok_or("missing required key [domain].mrf_rpm")?,
             mesh,
             refinement_zones: self.refinement_zones,
+            field_presets: self.field_presets,
         })
     }
 }
@@ -305,6 +361,7 @@ fn parse_section_header(line: &str, p: &mut PendingProject, line_no: usize) -> R
         "[domain]" => { mark_unique(&mut p.seen_domain, line, line_no)?; Section::Domain }
         "[mesh]" => { mark_unique(&mut p.seen_mesh, line, line_no)?; Section::Mesh }
         "[[refinement_zones]]" => Section::RefinementZones,
+        "[[field_presets]]" => Section::FieldPresets,
         "[[modules]]" => Section::Modules,
         _ => return Err(format!("line {line_no}: unknown or malformed section '{line}'")),
     };
@@ -340,6 +397,28 @@ fn flush_zone(cur: &mut Option<PendingRefinementZone>, out: &mut Vec<ProjectRefi
         out.push(ProjectRefinementZone { target_patch, level, radius_m, size_m: z.size_m });
     }
     Ok(())
+}
+
+fn flush_field_preset(cur: &mut Option<PendingFieldPreset>, out: &mut Vec<ProjectFieldPreset>, line_no: usize) -> Result<(), String> {
+    if let Some(fp) = cur.take() {
+        out.push(ProjectFieldPreset {
+            field: fp.field.ok_or_else(|| format!("line {line_no}: [[field_presets]] entry missing 'field'"))?,
+            colormap: fp.colormap.ok_or_else(|| format!("line {line_no}: [[field_presets]] entry missing 'colormap'"))?,
+            discrete_bands: fp.discrete_bands.unwrap_or(16),
+            reverse_lut: fp.reverse_lut.unwrap_or(false),
+            log_scale: fp.log_scale.unwrap_or(false),
+            zero_lock: fp.zero_lock.unwrap_or(false),
+        });
+    }
+    Ok(())
+}
+
+fn parse_bool(raw: &str, line_no: usize) -> Result<bool, String> {
+    match raw {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("line {line_no}: invalid bool '{raw}'")),
+    }
 }
 
 fn split_key_value(line: &str, line_no: usize) -> Result<(&str, &str), String> {
@@ -484,6 +563,7 @@ mod tests {
             mrf_rpm: 12000.0_f64,
             mesh: None,
             refinement_zones: Vec::new(),
+            field_presets: Vec::new(),
         };
         let t1 = intent.to_toml_string();
         let parsed = ProjectIntent::from_toml_string(&t1).expect("valid TOML");
@@ -534,6 +614,7 @@ mod tests {
                     size_m: None,
                 },
             ],
+            field_presets: Vec::new(),
         };
         let toml_v2 = v2.to_toml_string();
         assert!(toml_v2.find("[domain]").unwrap() < toml_v2.find("[mesh]").unwrap());
@@ -565,5 +646,38 @@ spatial_rules_count = 0\n";
         assert_eq!(parsed_v1.schema_version, 1);
         assert!(parsed_v1.mesh.is_none());
         assert!(parsed_v1.refinement_zones.is_empty());
+        assert!(parsed_v1.field_presets.is_empty());
+    }
+
+    #[test]
+    fn project_toml_v3_field_presets_roundtrip() {
+        let v3 = ProjectIntent {
+            schema_version: 3,
+            geometry_name: "blade_v3.step".to_string(),
+            import_unit: "mm".to_string(),
+            fluid_material: "Air".to_string(),
+            solid_material: "Inconel_718".to_string(),
+            active_modules: vec![("Energy".to_string(), "Coupled CHT".to_string())],
+            cht_scheme: "Robin-Robin".to_string(),
+            cht_r_contact: 1.0e-4,
+            spatial_rules_count: 2,
+            farfield_multipliers: [4.0, 8.0, 3.0],
+            mrf_rpm: 6000.0,
+            mesh: None,
+            refinement_zones: Vec::new(),
+            field_presets: vec![ProjectFieldPreset {
+                field: "Temperature".to_string(),
+                colormap: "Viridis".to_string(),
+                discrete_bands: 12,
+                reverse_lut: true,
+                log_scale: false,
+                zero_lock: false,
+            }],
+        };
+        let toml_v3 = v3.to_toml_string();
+        assert!(toml_v3.contains("[[field_presets]]"));
+        let parsed = ProjectIntent::from_toml_string(&toml_v3).expect("parse v3 TOML");
+        assert_eq!(parsed, v3);
+        assert_eq!(parsed.to_toml_string(), toml_v3);
     }
 }

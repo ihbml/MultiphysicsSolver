@@ -203,11 +203,17 @@ impl IpcClient {
         source_unit: &str,
         output_buffer_path: &Path,
     ) -> Result<u64, String> {
+        // Siemens NX `.prt` embedded JT streams are already in SI metres (`m`).
+        let is_prt = file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("prt"));
+        let effective_unit = if is_prt { "m" } else { source_unit };
         self.send_request(
             "geometry.import",
             serde_json::json!({
                 "file_path": file_path.to_string_lossy(),
-                "source_unit": source_unit,
+                "source_unit": effective_unit,
                 "output_buffer_path": output_buffer_path.to_string_lossy(),
                 "async": false,
             }),

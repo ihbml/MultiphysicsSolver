@@ -226,4 +226,22 @@ Sobald ein OpenFOAM-Case berechnet ist oder geladen wird, stellt das Backend fol
 * **E2E-Verifikation (bestanden):**
   * **`live_backend_v032_paket3d_full_m8_contract`:** `52/52` Unit-Tests (`0,02 s`, inkl. lokalem Windows-OS-SHM-Roundtrip `shm_consumer_reads_published_fields_and_residuals`, `project.toml` v1/v2 & `display_units`) sowie `4/4` Live-Python↔Rust-E2E-Tests (`16,94 s`) gegen `python -m backend.ipc.service` grün (`0` Compiler-Warnungen).
 
+### [2026-12-21] — Start Meilenstein M9: Paket 3.E (3D-Visualisierung, Iso-Surfaces, Streamlines & Wandgradienten-Sonden) (Frontend -> Backend)
+* **Autor:** Frontend-Instanz (Start Meilenstein M9)
+* **Basis:** Aufbauend auf **Backend `v0.3.2` (`045d4f7`)**.
+* **Clientseitige 3D-Fallbacks (sofort im Cockpit nutzbar):** `VolumeGrid3D`, Marching Tetrahedra, RK4-Streamlines, CAD-gesnappte Catmull-Rom-Splines inkl. Wandnormalen-Gradienten 2. Ordnung (`dT/dn`) sowie HTML-/Markdown-/CSV-/PNG-Report-Exporte.
+* **Vollständige Spezifikation:** Siehe [FRONTEND_REQUIREMENTS_ON_BACKEND.md](FRONTEND_REQUIREMENTS_ON_BACKEND.md) (**Paket 3.E**, inkl. 52-Byte **`CFDVOL01`**-Header `<8sI3I6fI`).
+* **Status-Tabelle der angeforderten Paket-3.E-Endpunkte:**
+
+| Endpunkt / Komponente | Zweck / Format | Status |
+| :--- | :--- | :--- |
+| `post.volume_grid` | Reguläres 3D-Voxelgitter (`T`, `p`, `U`, `Q_criterion`, `k`, `omega`) als **`CFDVOL01`** (52-B LE-Header `<8sI3I6fI`, x-fastest `f32`) | Angefordert (Frontend nutzt bereits v0.3.2 + 3D-Fallback) |
+| `post.isosurface` | Exakte unstrukturierte Iso-Surface-Extraktion (`CFDGEO01` + optional `CFDFLD01` Vertex-Skalar) | Angefordert (Frontend nutzt bereits v0.3.2 + 3D-Fallback) |
+| `post.streamlines` | Exakte `polyMesh`-Cell-Walk-RK4-Stromlinien mit Bogenlänge `s_m` & gesampelten Feldern | Angefordert (Frontend nutzt bereits v0.3.2 + 3D-Fallback) |
+| `post.wall_probe` | CAD-gesnappte 3D-Polylinien-Sonde inkl. Wandwerten, `dT_dn`/`q_w`/`htc`/`tau_w` & Normalprofilen | Angefordert (Frontend nutzt bereits v0.3.2 + 3D-Fallback) |
+| `post.spline_probe` | CAD-gesnappte Spline-Sonde mit tangentialen (`dT_ds`, `dp_ds`) & normalen FVM-Gradienten | Angefordert (Frontend nutzt bereits v0.3.2 + 3D-Fallback) |
+| `post.transient_manifest` | Sortierte Zeitreihe & globale `min`/`max`-Grenzen pro Feld (flackerfreie Animation) | Angefordert (Frontend nutzt bereits v0.3.2 + 3D-Fallback) |
+| `foam_fast_io::boundaryField` | Prioritäts-Hinweis: natives `boundaryField`-Parsing (`source`-Flag) + `format binary;`-Support | Angefordert (Frontend nutzt bereits v0.3.2 + 3D-Fallback) |
+| `geometry.import` (NX `.prt` Fix) | 1000×-Doppelskalierung beheben (`units == "m"` respektieren) + optional `prt_source` (`fastload`/`display`), `body_index`, `bodies`-Metadaten | Gemeldet (Frontend erzwingt `"source_unit": "m"` für `.prt`) |
+
 

@@ -6,18 +6,32 @@
 
 use std::f64::consts::PI;
 
-use crate::io::SurfaceRenderData;
+use crate::io::{ReportConfig, SurfaceRenderData};
 use crate::render::colormaps::ColormapId;
+use crate::state::post_viz_state::{
+    IsoLayerSpec, PostVizState, StreamlineSeedMode, VolumeTransferPreset,
+};
+use crate::state::spline_probe::SplineProbeStore;
+use crate::state::viz_presets::PresentationLookPreset;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostExportKind {
+    ProbeCsv,
+    ResidualsCsv,
+    ReportHtml,
+    ReportMd,
+    ViewportPng,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScalarFieldId {
-    Temperature, Pressure, VelocityMag, Cp, YPlus, Skewness, NonOrthogonality,
+    Temperature, Pressure, VelocityMag, Cp, YPlus, QCriterion, Skewness, NonOrthogonality,
 }
 
 impl ScalarFieldId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Temperature, Self::Pressure, Self::VelocityMag, Self::Cp,
-        Self::YPlus, Self::Skewness, Self::NonOrthogonality,
+        Self::YPlus, Self::QCriterion, Self::Skewness, Self::NonOrthogonality,
     ];
 
     pub fn label(self) -> &'static str {
@@ -27,6 +41,7 @@ impl ScalarFieldId {
             Self::VelocityMag => "Velocity |U|",
             Self::Cp => "Cp",
             Self::YPlus => "y+",
+            Self::QCriterion => "Q-Criterion",
             Self::Skewness => "Skewness",
             Self::NonOrthogonality => "Non-Orthogonality",
         }
@@ -38,7 +53,8 @@ impl ScalarFieldId {
             Self::Pressure => "Pa",
             Self::VelocityMag => "m/s",
             Self::Cp | Self::YPlus | Self::Skewness => "-",
-            Self::NonOrthogonality => "°",
+            Self::QCriterion => "1/s^2",
+            Self::NonOrthogonality => "deg",
         }
     }
 
@@ -47,6 +63,7 @@ impl ScalarFieldId {
             Self::Temperature => ColormapId::Inferno,
             Self::Pressure | Self::Cp => ColormapId::MorelandCoolWarm,
             Self::VelocityMag => ColormapId::Aero,
+            Self::QCriterion => ColormapId::Viridis,
             Self::YPlus | Self::Skewness | Self::NonOrthogonality => ColormapId::Ampel,
         }
     }
@@ -177,6 +194,10 @@ pub struct PostState {
     pub loaded_field_raw: Vec<f32>,
     pub loaded_field_name: String,
     pub probe_from_backend: bool,
+    pub viz: PostVizState,
+    pub splines: SplineProbeStore,
+    pub report_cfg: ReportConfig,
+    pub pending_export: Option<PostExportKind>,
 }
 
 impl PostState {
@@ -212,9 +233,116 @@ impl PostState {
             insitu_slice_points: Vec::new(), insitu_slice_scalars: Vec::new(),
             loaded_field_raw: Vec::new(), loaded_field_name: String::new(),
             probe_from_backend: false,
+            viz: PostVizState::from_surface_bounds(surf.aabb_min, surf.aabb_max),
+            splines: SplineProbeStore::from_surface(surf),
+            report_cfg: ReportConfig::default(),
+            pending_export: None,
         };
         state.rebuild_field_buffers(surf);
         state
+    }
+
+    /// Loads the saved or factory representation preset for `field` and rebuilds buffers.
+    pub fn apply_field_preset(&mut self, surf: &SurfaceRenderData, field: ScalarFieldId) {
+        let preset = self.viz.presets.preset_for(field);
+        self.active_field = field;
+        self.colormap = preset.colormap;
+        self.discrete_bands = preset.discrete_bands;
+        self.show_iso_lines = preset.show_iso_lines;
+        self.zero_lock = preset.zero_lock;
+        self.viz.reverse_lut = preset.reverse_lut;
+        self.viz.log_scale = preset.log_scale;
+        self.auto_range = preset.auto_range;
+        self.flat_per_cell = field.is_cell_flat();
+        if !preset.auto_range {
+            let lo = preset.custom_min.unwrap_or(self.min_val);
+            let hi = preset.custom_max.unwrap_or(self.max_val);
+            self.min_val = lo;
+            self.max_val = if (hi - lo).abs() < 1.0e-6_f32 { lo + 1.0_f32 } else { hi };
+        }
+        self.rebuild_field_buffers(surf);
+        self.viz.mark_all_dirty();
+    }
+
+    /// Applies a coordinated presentation look preset across scalar, volume, iso, and streamlines.
+    pub fn apply_look_preset(&mut self, look: PresentationLookPreset, surf: &SurfaceRenderData) {
+        self.viz.active_look = look;
+        self.viz.volume.enabled = false;
+        self.viz.streamlines.enabled = false;
+        for layer in &mut self.viz.iso.layers {
+            layer.enabled = false;
+        }
+        match look {
+            PresentationLookPreset::EngineeringUnlit => {
+                self.active_field = ScalarFieldId::Temperature;
+                self.colormap = ColormapId::Inferno;
+                self.discrete_bands = 16;
+                self.show_iso_lines = true;
+                self.zero_lock = false;
+                self.flat_per_cell = false;
+                self.viz.reverse_lut = false;
+                self.viz.log_scale = false;
+                self.auto_range = true;
+            }
+            PresentationLookPreset::ThermalPlumeStudio => {
+                self.active_field = ScalarFieldId::Temperature;
+                self.colormap = ColormapId::Inferno;
+                self.discrete_bands = 16;
+                self.show_iso_lines = true;
+                self.zero_lock = false;
+                self.flat_per_cell = false;
+                self.viz.reverse_lut = false;
+                self.viz.log_scale = false;
+                self.auto_range = true;
+                self.viz.volume.enabled = true;
+                self.viz.volume.apply_preset(VolumeTransferPreset::ThermalPlume);
+                self.viz.iso.layers[0] = IsoLayerSpec {
+                    enabled: true,
+                    field: ScalarFieldId::Temperature,
+                    iso_value: 1320.0_f32,
+                    color_by: None,
+                    opacity: 0.42_f32,
+                    lit_shading: true,
+                    tint_rgb: [0.98_f32, 0.56_f32, 0.22_f32],
+                };
+            }
+            PresentationLookPreset::AeroFlowStudio => {
+                self.active_field = ScalarFieldId::VelocityMag;
+                self.colormap = ColormapId::Aero;
+                self.discrete_bands = 16;
+                self.show_iso_lines = true;
+                self.zero_lock = false;
+                self.flat_per_cell = false;
+                self.viz.reverse_lut = false;
+                self.viz.log_scale = false;
+                self.auto_range = true;
+                self.viz.streamlines.enabled = true;
+                self.viz.streamlines.seed_mode = StreamlineSeedMode::InletRake;
+                self.viz.streamlines.animate_pulses = true;
+                self.viz.iso.layers[0] = IsoLayerSpec {
+                    enabled: true,
+                    field: ScalarFieldId::QCriterion,
+                    iso_value: 1.8e5_f32,
+                    color_by: Some(ScalarFieldId::QCriterion),
+                    opacity: 0.58_f32,
+                    lit_shading: true,
+                    tint_rgb: [0.22_f32, 0.78_f32, 0.62_f32],
+                };
+            }
+            PresentationLookPreset::MeshWallQa => {
+                self.active_field = ScalarFieldId::Skewness;
+                self.colormap = ColormapId::Ampel;
+                self.discrete_bands = 10;
+                self.show_iso_lines = false;
+                self.zero_lock = false;
+                self.flat_per_cell = true;
+                self.viz.reverse_lut = false;
+                self.viz.log_scale = false;
+                self.auto_range = true;
+            }
+        }
+        self.rebuild_field_buffers(surf);
+        self.viz.mark_all_dirty();
     }
 
     /// Evaluates the active scalar field at normalized `[0, 1]^3` bounding-box coordinates.
@@ -331,6 +459,19 @@ fn eval_field(field: ScalarFieldId, u: f64, v: f64, w: f64, group: u32, is_peak_
             let wave = 0.5_f64 + 0.5_f64 * (PI * u * 1.4_f64).sin();
             (0.36_f64 + 0.38_f64 * wave * (0.65_f64 + 0.35_f64 * v)
                 + if group == 1 { 0.16_f64 } else { 0.0_f64 }).clamp(0.15_f64, 1.4_f64) as f32
+        }
+        ScalarFieldId::QCriterion => {
+            let tip_w = 0.58_f64 + 0.14_f64 * u;
+            let d_tip2 = ((v - 0.88_f64) / 0.11_f64).powi(2)
+                + ((w - tip_w) / 0.16_f64).powi(2);
+            let tip_env = 0.35_f64 + 0.65_f64 * (1.0_f64 - (-5.0_f64 * u).exp())
+                * (-((u - 0.58_f64) / 0.52_f64).powi(2)).exp();
+            let mid_w = 0.42_f64 + 0.12_f64 * (PI * u).sin();
+            let d_mid2 = ((v - 0.52_f64) / 0.13_f64).powi(2)
+                + ((w - mid_w) / 0.18_f64).powi(2);
+            let mid_env = 0.30_f64 + 0.70_f64 * (-((u - 0.32_f64) / 0.38_f64).powi(2)).exp();
+            (4.4e5_f64 * (-d_tip2).exp() * tip_env + 3.1e5_f64 * (-d_mid2).exp() * mid_env)
+                .clamp(0.0_f64, 4.5e5_f64) as f32
         }
         ScalarFieldId::Skewness => {
             if is_peak_tri { return 4.21_f32; }
@@ -466,5 +607,35 @@ mod tests {
         assert_eq!(p.n_samples, 1);
         assert_eq!(p.xc, vec![0.0]);
         assert_eq!(p.cp, vec![5.0]);
+    }
+
+    #[test]
+    fn q_criterion_presets_and_look_switching() {
+        let surf = build_demo_turbine_blade();
+        let mut post = PostState::from_surface(&surf);
+        assert_eq!(ScalarFieldId::QCriterion.unit(), "1/s^2");
+        assert_eq!(ScalarFieldId::NonOrthogonality.unit(), "deg");
+        assert_eq!(ScalarFieldId::QCriterion.default_colormap(), ColormapId::Viridis);
+
+        post.apply_field_preset(&surf, ScalarFieldId::QCriterion);
+        assert_eq!(post.colormap, ColormapId::Viridis);
+        assert_eq!(post.discrete_bands, 12);
+        assert!(post.min_val >= 0.0_f32 && post.max_val <= 4.5e5_f32 && post.max_val > post.min_val);
+
+        post.section_plane.enabled = true;
+        post.apply_look_preset(PresentationLookPreset::EngineeringUnlit, &surf);
+        assert!(post.section_plane.enabled);
+        assert!(!post.viz.any_3d_active());
+
+        post.apply_look_preset(PresentationLookPreset::ThermalPlumeStudio, &surf);
+        assert!(post.viz.volume.enabled && post.viz.iso.layers[0].enabled && !post.viz.streamlines.enabled);
+
+        post.apply_look_preset(PresentationLookPreset::AeroFlowStudio, &surf);
+        assert!(post.viz.streamlines.enabled && post.viz.iso.layers[0].enabled && !post.viz.volume.enabled);
+        assert_eq!(post.viz.iso.layers[0].field, ScalarFieldId::QCriterion);
+
+        post.apply_look_preset(PresentationLookPreset::MeshWallQa, &surf);
+        assert_eq!(post.active_field, ScalarFieldId::Skewness);
+        assert!(post.flat_per_cell && !post.viz.any_3d_active());
     }
 }
