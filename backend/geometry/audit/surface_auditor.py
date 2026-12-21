@@ -164,10 +164,19 @@ class SurfaceAuditor:
             and (len(close_points) == 0)
         )
 
+        if f_count > 0:
+            v0 = mesh.vertices[mesh.faces[:, 0]]
+            v1 = mesh.vertices[mesh.faces[:, 1]]
+            v2 = mesh.vertices[mesh.faces[:, 2]]
+            surface_area = float(0.5 * np.sum(np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)))
+        else:
+            surface_area = 0.0
+
         details: Dict[str, Any] = {
             "num_vertices": v_count,
             "num_faces": f_count,
             "num_edges": num_edges,
+            "surface_area": surface_area,
             "connected_components": num_connected_parts,
             "min_edge_length": min_edge_len,
             "max_edge_length": max_edge_len,
