@@ -62,6 +62,12 @@ pub struct VisibleIf {
     pub variant_not_in: Vec<String>,
     #[serde(default)]
     pub variant_in: Vec<String>,
+    #[serde(default)]
+    pub param_eq: BTreeMap<String, String>,
+    #[serde(default)]
+    pub param_in: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub param_bool_true: Vec<String>,
 }
 
 impl VisibleIf {
@@ -71,6 +77,36 @@ impl VisibleIf {
         }
         if self.variant_not_in.iter().any(|v| v == variant) {
             return false;
+        }
+        true
+    }
+
+    pub fn matches_all(
+        &self,
+        variant: &str,
+        get_str: impl Fn(&str) -> Option<String>,
+        get_bool: impl Fn(&str) -> bool,
+    ) -> bool {
+        if !self.matches_variant(variant) {
+            return false;
+        }
+        for (key, expected) in &self.param_eq {
+            if get_str(key).as_deref() != Some(expected.as_str()) {
+                return false;
+            }
+        }
+        for (key, allowed) in &self.param_in {
+            if !allowed.is_empty() {
+                match get_str(key) {
+                    Some(ref val) if allowed.iter().any(|a| a == val) => {}
+                    _ => return false,
+                }
+            }
+        }
+        for key in &self.param_bool_true {
+            if !get_bool(key) {
+                return false;
+            }
         }
         true
     }
@@ -97,6 +133,10 @@ pub struct ParameterSchema {
     pub options: Vec<String>,
     #[serde(default)]
     pub visible_if: Option<VisibleIf>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub tab: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -209,5 +249,33 @@ mod tests {
         let vis = p.visible_if.as_ref().expect("visible_if");
         assert!(!vis.matches_variant("Laminar"));
         assert!(vis.matches_variant("k-omega SST"));
+        assert!(p.group.is_none());
+        assert!(p.tab.is_none());
+    }
+
+    #[test]
+    fn visible_if_matches_all_and_metadata_fields() {
+        let sample = r#"{
+          "type": "float", "label": "Shell Thickness", "default": 0.002,
+          "tab": "Shell Conduction", "group": "Thin Wall",
+          "visible_if": {
+            "variant_not_in": ["Off"],
+            "param_eq": { "mode": "coupled" },
+            "param_in": { "bc": ["Mixed", "Convective"] },
+            "param_bool_true": ["shell_on"]
+          }
+        }"#;
+        let p: ParameterSchema = serde_json::from_str(sample).expect("parse param");
+        assert_eq!(p.tab.as_deref(), Some("Shell Conduction"));
+        assert_eq!(p.group.as_deref(), Some("Thin Wall"));
+        let vis = p.visible_if.as_ref().expect("visible_if");
+        let eq = |k: &str| (k == "mode").then(|| "coupled".into());
+        let ok = |k: &str| match k { "mode" => Some("coupled".into()), "bc" => Some("Mixed".into()), _ => None };
+        let bad_bc = |k: &str| match k { "mode" => Some("coupled".into()), "bc" => Some("Heat Flux".into()), _ => None };
+        assert!(vis.matches_all("On", ok, |k| k == "shell_on"));
+        assert!(!vis.matches_all("Off", ok, |k| k == "shell_on"));
+        assert!(!vis.matches_all("On", bad_bc, |k| k == "shell_on"));
+        assert!(!vis.matches_all("On", eq, |k| k == "shell_on"));
+        assert!(!vis.matches_all("On", ok, |_| false));
     }
 }

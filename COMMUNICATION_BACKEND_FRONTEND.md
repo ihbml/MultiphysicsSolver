@@ -146,5 +146,23 @@ Sobald ein OpenFOAM-Case berechnet ist oder geladen wird, stellt das Backend fol
   2. **Spatial-BC-Rules-Payload:** `geometry.patches.update` / `case.generate` sollte neben expliziten Patch-Namen künftig auch topologie-unabhängige Spatial-Rule-Ausdrücke (`normal.x < -0.995 & ...`) entgegennehmen können.
   3. **Optionaler In-Situ-Post-Endpunkt (für Netze > 5 Mio. Zellen):** Direkter Abruf von Schnittebenen/Line-Probes aus dem C++-`insitu_postproc.cpp`, ohne das gesamte 3D-Volumen in den GPU-VRAM zu laden.
 
+### [2026-12-21] — Ansys-konforme Modulparameter, Thermische Wand-BCs, Rechtsklick-Kontextaktionen & How-To UX (Frontend -> Backend)
+* **Autor:** Frontend-Instanz
+* **Was wurde implementiert?**
+  1. **`physics_catalog.rs`:** Zentraler deklarativer Modulkatalog für die Ansys-konformen Physik-Module (inkl. `Energy` mit thermischen Wand-BCs, Shell Conduction und Solidification & Melting; `Viscous` mit sämtlichen Modellvarianten, Optionen und exakten SST-Konstanten; sowie den 12 weiteren Modul-Definitionen nach [AnsysOptions](frontend/design_reference/assets/AnsysOptions/)).
+  2. **`module_config_modal.rs`:** Tab- und gruppenbasierter Konfigurationsdialog mit bedingter Sichtbarkeit (`visible_if`), SI-einheitenbewussten Eingabefeldern und direkter Vorbereitung für `schema.get`-gesteuerte Parameter-Metadaten (`tab`, `group`, `param_eq`, `param_in`, `param_bool_true`).
+  3. **`context_menu.rs`:** Rechtsklick-Kontextaktionen im Viewport/Outliner für schnelle Per-Patch-Zuweisung (Flow-BC, thermischer Wand-BC-Modus, Shell Conduction und Spatial-Rule-DSL-Ausdrücke).
+  4. **`howto_modal.rs`:** Interaktiver How-To-/Schnellstart-Dialog für Workflow-Schritte, Tastenkürzel und Konfigurationshinweise im Cockpit.
+* **Referenzen:**
+  * Vollständige Parameter-, Schema- und Payload-Spezifikation: [FRONTEND_REQUIREMENTS_ON_BACKEND.md](FRONTEND_REQUIREMENTS_ON_BACKEND.md) (**Paket 3.B, v0.3.0**).
+  * Wachsende Screenshot-Referenz: [frontend/design_reference/assets/AnsysOptions/](frontend/design_reference/assets/AnsysOptions/) (aktuell 16 Screenshots; wird laufend erweitert).
+* **Konkrete Anforderungen an Backend-Schema & `CaseGenerator`:**
+  1. **Schema-Erweiterung (`ModuleRegistry.export_ui_schema()` / `schema.get`):** Optionale `ParameterSchema`-Felder `tab`, `group` und `support_status` (`"supported" | "planned" | "unsupported"`) sowie die neuen `visible_if`-Prädikate `param_eq`, `param_in`, `param_bool_true` rückwärtskompatibel ergänzen.
+  2. **`Energy`- & `Viscous`-Mapping:** Abgleich und schrittweise Unterstützung für `thermal_bc_mode`, Shell Conduction (`shell_thickness_m`, `shell_layers`, `shell_k_wm_k`, `internal_heat_gen_w_m3`), Solidification & Melting (`segregation_rule`, `back_diffusion`, `mushy_zone_const`, `include_pull_velocities`), sämtliche `Viscous`-Varianten/Optionen sowie die exakten SST-Konstanten (`kOmegaSSTCoeffs`, `Prt`, `c1`).
+  3. **Per-Patch- & Rechtsklick-Payloads (`geometry.patches.update` / `case.generate`):** Optionale Aufnahme von `flow_bc_kind`, `thermal_bc_mode`, `thermal_params`, `shell_conduction` und `spatial_rule_dsl` pro Patch-Eintrag (siehe JSON-Beispiel in Paket 3.B.E).
+  4. **Status-Rückmeldung (`supported` / `planned` / `unsupported`):** Bitte klar zurückmelden, welche Features (`kOmegaSSTCoeffs`, `externalWallHeatFluxTemperature`, `shellConduction`, `solidificationMeltingSource` sowie die 12 weiteren `AnsysOptions`-Module `Radiation`, `Multiphase`, `Species`, `DPM`, `Battery`, `Acoustics`, `EWF`, `Porous/HEX`, `Structural/FSI`, `Potential/Electrochemistry`, `VBM`, `Fiber`) bereits produktiv vom `CaseGenerator` erzeugt werden und welche vorerst als `planned`/`unsupported` zu kennzeichnen sind.
+  5. **Modulare Erweiterbarkeit:** Da `frontend/design_reference/assets/AnsysOptions/` fortlaufend wächst, sollte `schema.get` datengetrieben und modular erweiterbar bleiben.
+
+
 
 

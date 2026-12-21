@@ -8,6 +8,7 @@
 use egui::{Color32, CornerRadius, Pos2, RichText, Shape, Stroke};
 
 use crate::ipc::ModuleSchema;
+use crate::state::physics_catalog;
 use crate::state::workflow_graph::GraphSelection;
 use crate::state::{CockpitState, ParamValue, WorkspaceTab};
 use crate::ui::post_drawer::draw_post_operator_stack;
@@ -98,9 +99,13 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 )
                                 .sense(egui::Sense::click()),
                             );
-                            if chev_resp.clicked() || hdr_resp.clicked() {
-                                geo_expanded = !geo_expanded;
-                            }
+                            if chev_resp.clicked() || hdr_resp.clicked() { geo_expanded = !geo_expanded; }
+                            hdr_resp.context_menu(|ui| {
+                                if ui.button("Import CAD...").clicked() {
+                                    state.import_cad_requested = true;
+                                    ui.close_menu();
+                                }
+                            });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -300,8 +305,8 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                 }
 
                 let schemas: Vec<ModuleSchema> = state.schema_catalog.clone();
-                let mut remove_id: Option<String> = None;
-                let mut select_node: Option<String> = None;
+                let (mut remove_id, mut select_node, mut open_config) = (None, None, None);
+                let mut open_graph = false;
 
                 for block in &mut state.active_blocks {
                     let stripe = category_stripe_color(&block.ui_category);
@@ -311,91 +316,81 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
 
                     draw_striped_card(ui, stripe, |ui| {
                         ui.horizontal(|ui| {
-                            let (chev_r, chev_resp) = ui.allocate_exact_size(
-                                egui::vec2(10.0, 14.0),
-                                egui::Sense::click(),
-                            );
+                            let (chev_r, chev_resp) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::click());
                             paint_chevron(ui.painter(), chev_r.center(), block.expanded, TEXT_MUTED);
                             let lbl_resp = ui.add(
-                                egui::Label::new(
-                                    RichText::new(&block.display_name).strong().size(11.0),
-                                )
-                                .truncate()
-                                .sense(egui::Sense::click()),
+                                egui::Label::new(RichText::new(&block.display_name).strong().size(11.0))
+                                    .truncate().sense(egui::Sense::click()),
                             );
                             if chev_resp.clicked() || lbl_resp.clicked() {
                                 block.expanded = !block.expanded;
                                 select_node = Some(format!("mod:{}", block.module_id));
                             }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text("Remove module (syncs with Graph)")
-                                        .clicked()
-                                    {
-                                        remove_id = Some(block.module_id.clone());
-                                    }
-                                    draw_role_badge(ui, role.0, role.1);
-                                },
-                            );
+                            lbl_resp.context_menu(|ui| {
+                                if ui.button("Configure All Parameters...").clicked() { open_config = Some(block.module_id.clone()); ui.close_menu(); }
+                                if ui.button("Expand / Collapse").clicked() { block.expanded = !block.expanded; ui.close_menu(); }
+                                if ui.button("Focus in Coupling Graph").clicked() { select_node = Some(format!("mod:{}", block.module_id)); open_graph = true; ui.close_menu(); }
+                                if ui.button("Reset Block Defaults").clicked() { physics_catalog::reset_block_defaults(block); changed = true; ui.close_menu(); }
+                                ui.separator();
+                                if ui.button("Remove Module").clicked() { remove_id = Some(block.module_id.clone()); ui.close_menu(); }
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("×").on_hover_text("Remove module (syncs with Graph)").clicked() {
+                                    remove_id = Some(block.module_id.clone());
+                                }
+                                draw_role_badge(ui, role.0, role.1);
+                            });
                         });
 
                         let chip_refs: Vec<&str> = chips.iter().map(String::as_str).collect();
                         draw_chips(ui, &chip_refs);
-
-                        if !block.expanded {
-                            return;
-                        }
+                        if !block.expanded { return; }
 
                         ui.add_space(4.0);
+                        let mut total_params = block.values.len();
                         if let Some(sc) = schema {
+                            total_params = sc.parameters.len();
                             if !sc.variants.is_empty() {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Model").size(10.0).color(TEXT_MUTED));
                                     let prev = block.variant.clone();
                                     egui::ComboBox::from_id_salt(format!("var_{}", block.module_id))
-                                        .selected_text(&block.variant)
-                                        .width(142.0)
-                                        .show_ui(ui, |ui| {
-                                            for v in &sc.variants {
-                                                ui.selectable_value(&mut block.variant, v.clone(), v);
-                                            }
-                                        });
-                                    if block.variant != prev {
-                                        changed = true;
-                                    }
+                                        .selected_text(&block.variant).width(142.0)
+                                        .show_ui(ui, |ui| { for v in &sc.variants { ui.selectable_value(&mut block.variant, v.clone(), v); } });
+                                    if block.variant != prev { changed = true; }
                                 });
                             }
-                            for (param_key, p_schema) in &sc.parameters {
-                                if let Some(vis) = &p_schema.visible_if {
-                                    if !vis.matches_variant(&block.variant) {
-                                        continue;
-                                    }
+                            let vis_keys: Vec<String> = sc.parameters.iter()
+                                .filter(|(k, p)| block.values.contains_key(*k) && p.visible_if.as_ref().is_none_or(|v| v.matches_variant(&block.variant)))
+                                .map(|(k, _)| k.clone()).collect();
+                            let preferred: &[&str] = match block.module_id.as_str() {
+                                "Viscous" => &["turbulence_intensity_pct", "target_y_plus"],
+                                "Energy" => &["r_contact_m2kw", "wall_temp_k"],
+                                "Radiation" => &["emissivity"],
+                                "Species" => &["activation_ea_kj"],
+                                _ => &[],
+                            };
+                            let mut inline_keys: Vec<String> = preferred.iter().filter(|k| vis_keys.iter().any(|vk| vk == *k)).map(|k| (*k).to_string()).collect();
+                            for k in vis_keys {
+                                if inline_keys.len() >= 4 { break; }
+                                if !inline_keys.contains(&k) { inline_keys.push(k); }
+                            }
+                            for param_key in inline_keys {
+                                if let (Some(p_schema), Some(val)) = (sc.parameters.get(&param_key), block.values.get_mut(&param_key)) {
+                                    changed |= draw_param_row(ui, &block.module_id, &param_key, &p_schema.label, &p_schema.description, p_schema.display_unit_default.as_deref().or(p_schema.unit_si.as_deref()).unwrap_or(""), p_schema.min, p_schema.max, &p_schema.options, val);
                                 }
-                                let Some(val) = block.values.get_mut(param_key) else {
-                                    continue;
-                                };
-                                changed |= draw_param_row(ui, &block.module_id, param_key, &p_schema.label, &p_schema.description, p_schema.display_unit_default.as_deref().or(p_schema.unit_si.as_deref()).unwrap_or(""), p_schema.min, p_schema.max, &p_schema.options, val);
                             }
-                        } else if !block.values.is_empty() {
-                            // Offline built-in editable parameters so cards work immediately without backend
-                            for (param_key, val) in &mut block.values {
+                        } else {
+                            for (param_key, val) in block.values.iter_mut().take(4) {
                                 let (label, unit, min, max) = offline_param_meta(param_key);
-                                changed |= draw_param_row(
-                                    ui,
-                                    &block.module_id,
-                                    param_key,
-                                    &label,
-                                    "Active solver parameter (synced)",
-                                    unit,
-                                    min,
-                                    max,
-                                    &[],
-                                    val,
-                                );
+                                changed |= draw_param_row(ui, &block.module_id, param_key, &label, "Active solver parameter (synced)", unit, min, max, &[], val);
                             }
+                        }
+                        ui.add_space(2.0);
+                        let cfg_btn = egui::Button::new(RichText::new("Configure (Ansys)...").size(10.0).color(TEXT_PRIMARY))
+                            .min_size(egui::vec2(ui.available_width(), 20.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE));
+                        if ui.add(cfg_btn).on_hover_text(format!("Edit all {total_params} solver parameters")).clicked() {
+                            open_config = Some(block.module_id.clone());
                         }
                     });
                     ui.add_space(5.0);
@@ -420,9 +415,22 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             )
                             .sense(egui::Sense::click()),
                         );
-                        if chev_resp.clicked() || hdr_resp.clicked() {
-                            show_expr = !show_expr;
-                        }
+                        if chev_resp.clicked() || hdr_resp.clicked() { show_expr = !show_expr; }
+                        hdr_resp.context_menu(|ui| {
+                            if ui.button("Cycle 3D Overlays").clicked() {
+                                state.overlay_mode = state.overlay_mode.cycle();
+                                state.viewport_dirty = true;
+                                ui.close_menu();
+                            }
+                            if ui.button("Test Overlap Conflict").clicked() {
+                                state.spatial_rules.add_demo_overlap_conflict();
+                                state.face_style_dirty = true;
+                                state.previz_dirty = true;
+                                state.viewport_dirty = true;
+                                state.sync_graph();
+                                ui.close_menu();
+                            }
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (txt, col) = if conflicts > 0 {
                                 (format!("{conflicts} overlap!"), CRIMSON_RED)
@@ -472,6 +480,12 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                 });
                 ui.data_mut(|d| d.insert_temp(bc_exp_id, show_expr));
 
+                if let Some(id) = open_config {
+                    state.config_modal_module_id = Some(id);
+                }
+                if open_graph {
+                    state.show_graph_drawer = true;
+                }
                 if let Some(nid) = select_node {
                     state.graph.selection = GraphSelection::Node(nid);
                 }

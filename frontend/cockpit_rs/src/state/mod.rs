@@ -2,6 +2,7 @@
 
 pub mod compare_state;
 pub mod gizmos;
+pub mod physics_catalog;
 pub mod post_state;
 pub mod rule_dsl;
 pub mod solve_state;
@@ -217,6 +218,8 @@ pub struct CockpitState {
     pub show_log_drawer: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
+    pub config_modal_module_id: Option<String>,
+    pub howto_open: bool,
     pub import_unit: String,
     pub import_cad_requested: bool,
 
@@ -323,7 +326,11 @@ impl Default for CockpitState {
             .find(|m| m.is_solid())
             .map(|m| m.name.clone())
             .unwrap_or_else(|| "Steel_1.4301".into());
-        let active_blocks = seed_default_physics_blocks();
+        let schema_catalog = physics_catalog::build_fallback_schemas();
+        let mut active_blocks = seed_default_physics_blocks();
+        for b in &mut active_blocks {
+            physics_catalog::hydrate_block_defaults(b);
+        }
         let revisions = RevisionClock::default();
         let post = PostState::from_surface(&surface);
         let solve = SolveState::from_surface(&surface);
@@ -350,12 +357,14 @@ impl Default for CockpitState {
             show_log_drawer: false,
             command_palette_open: false,
             command_palette_query: String::new(),
+            config_modal_module_id: None,
+            howto_open: false,
             import_unit: "mm".into(),
             import_cad_requested: false,
 
             backend_status: BackendStatus::Connecting,
             hello: None,
-            schema_catalog: Vec::new(),
+            schema_catalog,
             active_blocks,
             revisions,
 
@@ -511,16 +520,36 @@ impl CockpitState {
     }
 
     pub fn install_schema(&mut self, schemas: Vec<ModuleSchema>) {
-        // Hydrate matching parameter defaults into already-seeded active blocks without wiping them.
-        for block in &mut self.active_blocks {
-            if let Some(sc) = schemas.iter().find(|s| s.module_id == block.module_id) {
-                if block.values.is_empty() {
-                    let fresh = ActivePhysicsBlock::from_schema(sc);
-                    block.values = fresh.values;
+        // Merge incoming backend schemas with fallback Ansys catalog so constants stay populated.
+        let mut merged = schemas;
+        for fb in physics_catalog::build_fallback_schemas() {
+            if let Some(ex) = merged.iter_mut().find(|s| s.module_id == fb.module_id) {
+                for (k, v) in fb.parameters {
+                    ex.parameters.entry(k).or_insert(v);
                 }
+                if ex.variants.is_empty() && !fb.variants.is_empty() {
+                    ex.variants = fb.variants;
+                }
+                if ex.default_variant.is_empty() {
+                    ex.default_variant = fb.default_variant;
+                }
+                if ex.description.is_empty() {
+                    ex.description = fb.description;
+                }
+            } else {
+                merged.push(fb);
             }
         }
-        self.schema_catalog = schemas;
+        self.schema_catalog = merged;
+        for block in &mut self.active_blocks {
+            if let Some(sc) = self.schema_catalog.iter().find(|s| s.module_id == block.module_id) {
+                let fresh = ActivePhysicsBlock::from_schema(sc);
+                for (k, v) in fresh.values {
+                    block.values.entry(k).or_insert(v);
+                }
+            }
+            physics_catalog::hydrate_block_defaults(block);
+        }
         self.sync_graph();
     }
 
@@ -534,8 +563,9 @@ impl CockpitState {
             .find(|m| m.module_id == module_id)
             .cloned()
         {
-            self.active_blocks
-                .push(ActivePhysicsBlock::from_schema(&schema));
+            let mut block = ActivePhysicsBlock::from_schema(&schema);
+            physics_catalog::hydrate_block_defaults(&mut block);
+            self.active_blocks.push(block);
             self.undo_stack
                 .push(UndoAction::AddBlock(module_id.to_string()));
             self.redo_stack.clear();

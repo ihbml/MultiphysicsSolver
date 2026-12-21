@@ -308,6 +308,13 @@ pub fn draw_status_bar(ctx: &egui::Context, state: &mut CockpitState, ipc_logs: 
                         .size(10.5)
                         .color(TEXT_MUTED),
                     );
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Right-click: Menu · F1: How-To")
+                            .monospace()
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
                 });
             });
         });

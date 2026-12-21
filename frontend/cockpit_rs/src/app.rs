@@ -13,6 +13,9 @@ use crate::ui::{
     bc_hud::draw_bc_hud_overlays,
     block_stack::draw_block_stack,
     compare_hud::draw_compare_overlays,
+    context_menu::{draw_viewport_context_menu, ViewportContextMenu},
+    howto_modal::draw_howto_modal,
+    module_config_modal::draw_module_config_modal,
     node_graph::draw_workflow_graph_drawer,
     outliner::draw_outliner_and_inspector,
     post_drawer::{draw_post_legend_overlay, draw_post_plot_drawer},
@@ -36,6 +39,8 @@ pub struct LaunchConfig {
     pub initial_overlays: Option<crate::state::OverlayMode>,
     pub show_gizmos: Option<bool>,
     pub open_pie_menu: bool,
+    pub open_howto: bool,
+    pub open_config_module: Option<String>,
 }
 
 pub struct CfdCockpitApp {
@@ -48,6 +53,7 @@ pub struct CfdCockpitApp {
     screenshot_path: Option<PathBuf>,
     screenshot_requested: bool,
     frame_counter: u32,
+    viewport_ctx_menu: ViewportContextMenu,
 }
 
 impl CfdCockpitApp {
@@ -69,6 +75,12 @@ impl CfdCockpitApp {
         }
         if cfg.open_pie_menu {
             state.compare.pie_menu_open = true;
+        }
+        if cfg.open_howto {
+            state.howto_open = true;
+        }
+        if let Some(mod_id) = cfg.open_config_module {
+            state.config_modal_module_id = Some(mod_id);
         }
         let mut camera = CameraState::default();
         camera.fit_aabb(state.surface.aabb_min, state.surface.aabb_max);
@@ -129,6 +141,7 @@ impl CfdCockpitApp {
             screenshot_path: cfg.screenshot_path,
             screenshot_requested: false,
             frame_counter: 0,
+            viewport_ctx_menu: ViewportContextMenu::default(),
         }
     }
 
@@ -281,6 +294,9 @@ impl CfdCockpitApp {
                     .fit_aabb(self.state.surface.aabb_min, self.state.surface.aabb_max);
                 self.state.viewport_dirty = true;
             }
+            if i.key_pressed(egui::Key::F1) {
+                self.state.howto_open = !self.state.howto_open;
+            }
             if !i.modifiers.any() && i.key_pressed(egui::Key::Tab) && !ctx.wants_keyboard_input() {
                 self.state.compare.pie_menu_open = !self.state.compare.pie_menu_open;
             }
@@ -366,6 +382,21 @@ impl eframe::App for CfdCockpitApp {
             draw_solve_monitor_drawer(ctx, &mut self.state);
         }
         draw_command_palette(ctx, &mut self.state);
+        let ctx_act = draw_viewport_context_menu(ctx, &mut self.state, &mut self.viewport_ctx_menu);
+        if let Some(p) = ctx_act.preset {
+            self.camera.apply_preset(p);
+            self.state.viewport_dirty = true;
+        }
+        if ctx_act.fit_requested {
+            self.camera
+                .fit_aabb(self.state.surface.aabb_min, self.state.surface.aabb_max);
+            self.state.viewport_dirty = true;
+        }
+        if ctx_act.import_cad_clicked {
+            self.trigger_import_dialog();
+        }
+        draw_module_config_modal(ctx, &mut self.state);
+        draw_howto_modal(ctx, &mut self.state);
 
         // Central 3D Viewport Panel
         egui::CentralPanel::default()
@@ -501,6 +532,18 @@ impl eframe::App for CfdCockpitApp {
                             let py = (local.y * ppp).round().max(0.0) as u32;
                             let picked = vp.pick_pixel(&rs.device, &rs.queue, &self.camera, px, py);
                             self.state.select_patch(picked);
+                        }
+                    }
+                    if resp.secondary_clicked() {
+                        if let Some(pos) = resp.interact_pointer_pos() {
+                            let local = pos - vp_rect.min;
+                            let px = (local.x * ppp).round().max(0.0) as u32;
+                            let py = (local.y * ppp).round().max(0.0) as u32;
+                            let picked = vp.pick_pixel(&rs.device, &rs.queue, &self.camera, px, py);
+                            self.viewport_ctx_menu.open = true;
+                            self.viewport_ctx_menu.screen_pos = pos;
+                            self.viewport_ctx_menu.picked_patch = picked;
+                            ctx.request_repaint();
                         }
                     }
 

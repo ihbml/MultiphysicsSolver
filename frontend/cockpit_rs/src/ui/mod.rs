@@ -1,6 +1,9 @@
 pub mod bc_hud;
 pub mod block_stack;
 pub mod compare_hud;
+pub mod context_menu;
+pub mod howto_modal;
+pub mod module_config_modal;
 pub mod node_graph;
 pub mod node_inspector;
 pub mod outliner;

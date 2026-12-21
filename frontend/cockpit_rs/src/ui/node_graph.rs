@@ -311,6 +311,9 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
     }
 
     // Draw nodes and collect interactions.
+    let menu_id = ui.id().with("graph_node_ctx_menu");
+    let mut ctx_menu: Option<(String, Pos2)> = ui.data_mut(|d| d.get_temp(menu_id));
+    let mut just_opened_ctx = false;
     let mut node_moves: Vec<(String, [f32; 2])> = Vec::new();
     let mut remove_module_id: Option<String> = None;
 
@@ -345,6 +348,13 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
         }
 
         if let GraphNodeKind::PhysicsModule(mod_id) = &node.kind {
+            if node_resp.secondary_clicked() {
+                if let Some(pos) = node_resp.interact_pointer_pos() {
+                    ctx_menu = Some((mod_id.clone(), pos));
+                    just_opened_ctx = true;
+                    next_selection = Some(GraphSelection::Node(node.id.clone()));
+                }
+            }
             let header_h = NODE_HEADER_H * zoom;
             let close_rect = Rect::from_center_size(
                 Pos2::new(rect.right() - 9.0_f32 * zoom, rect.top() + header_h * 0.5_f32),
@@ -390,6 +400,46 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
         state.remove_block_by_id(&mod_id);
         state.sync_graph();
     }
+    if let Some((ref mod_id, pos)) = ctx_menu {
+        let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let area_resp = egui::Area::new(egui::Id::new("graph_node_ctx_area"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, ACTIVE_BORDER))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(egui::Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(185.0_f32);
+                        if ui.button("Configure Module Parameters...").clicked() {
+                            state.config_modal_module_id = Some(mod_id.clone());
+                            close = true;
+                        }
+                        if ui.button("Auto-Layout Graph").clicked() {
+                            state.graph.auto_layout();
+                            close = true;
+                        }
+                        ui.separator();
+                        if ui.button("Remove Module").clicked() {
+                            state.remove_block_by_id(mod_id);
+                            state.sync_graph();
+                            close = true;
+                        }
+                    });
+            });
+        let outside = ui.input(|i| {
+            i.pointer.any_click()
+                && i.pointer.interact_pos().is_some_and(|p| !area_resp.response.rect.contains(p))
+        });
+        if close || (outside && !just_opened_ctx) {
+            ctx_menu = None;
+        }
+    }
+    ui.data_mut(|d| {
+        if let Some(m) = ctx_menu { d.insert_temp(menu_id, m); } else { d.remove::<(String, Pos2)>(menu_id); }
+    });
 }
 
 fn draw_subtle_grid(painter: &egui::Painter, rect: Rect, pan: [f32; 2]) {

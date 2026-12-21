@@ -54,6 +54,14 @@ fn parse_args() -> LaunchConfig {
             "--pie" => {
                 cfg.open_pie_menu = true;
             }
+            "--howto" => {
+                cfg.open_howto = true;
+            }
+            "--config" => {
+                if let Some(m) = args.next() {
+                    cfg.open_config_module = Some(m);
+                }
+            }
             _ => {}
         }
     }

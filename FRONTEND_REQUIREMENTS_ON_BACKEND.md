@@ -176,6 +176,196 @@ Das Frontend sendet pro Patch aus `FoamMesh.boundaries` eine typisierte Zuordnun
 
 ---
 
+### Paket 3.B (v0.3.0): Ansys-konforme Modul-Schemata, Turbulenz-Konstanten, Thermische Wand-BCs & Rechtsklick-Payloads
+
+Um die am **2026-12-20** in `frontend/design_reference/assets/AnsysOptions/` hinterlegten Referenzmasken (aktuell 16 Screenshots) sowie die darauf aufbauende native UI-Struktur (tab-basierte Modul-Konfiguration, Rechtsklick-Kontextaktionen auf Patches/Blöcken, kontextbezogene Defaults) deklarativ aus `ModuleRegistry.export_ui_schema()` / `schema.get` zu speisen, wird **Paket 3** rückwärtskompatibel erweitert.
+
+#### A. Schema-Erweiterungen für `schema.get` / `ModuleRegistry.export_ui_schema()` (rückwärtskompatibel)
+
+Alle bestehenden Felder aus Paket 3.A bleiben unverändert gültig. In `ParameterSchema` (pro Eintrag unter `parameters.<key>`) werden folgende **optionale** Felder ergänzt:
+
+| Feld | Typ | Beschreibung |
+| :--- | :--- | :--- |
+| `tab` | `string` (optional) | Ziel-Tab im Modul-Konfigurationsdialog (z. B. `"Model"`, `"Options"`, `"Constants"`, `"Thermal"`, `"Shell"`, `"Solidification"`). Ohne Angabe fällt das UI auf `"General"` zurück. |
+| `group` | `string` (optional) | Visuelle Untergruppe / Sektion innerhalb des Tabs (z. B. `"SST Coefficients"`, `"Curvature & Corner"`, `"Radiation"`, `"Segregation"`). |
+| `support_status` | `"supported" \| "planned" \| "unsupported"` (optional) | Kennzeichnet im Frontend, ob der Parameter vom `CaseGenerator` bereits nativ exportiert wird oder nur als Platzhalter/Planung geführt ist. |
+
+Erweiterte **`visible_if`-Prädikate** (alle Bedingungen in einem Objekt werden logisch UND-verknüpft; bestehende Schlüssel bleiben erhalten):
+
+| Prädikat | Werttyp | Bedeutung |
+| :--- | :--- | :--- |
+| `variant_in` | `string[]` | *(bestehend)* Sichtbar, wenn `model_variant` in der Liste liegt. |
+| `variant_not_in` | `string[]` | *(bestehend)* Sichtbar, wenn `model_variant` nicht in der Liste liegt. |
+| `param_eq` | `{ "key": string, "value": any }` | *(neu)* Sichtbar, wenn Parameter `key` exakt gleich `value` ist. |
+| `param_in` | `{ "key": string, "values": any[] }` | *(neu)* Sichtbar, wenn Parameter `key` in `values` enthalten ist. |
+| `param_bool_true` | `string` | *(neu)* Sichtbar, wenn der boolesche Parameter mit Namen `string` auf `true` steht. |
+
+Beispiel-Auszug (rückwärtskompatibel zu Paket 3.A):
+```json
+{
+  "ccurv": {
+    "type": "float",
+    "label": "Curvature Correction C_curv",
+    "tab": "Options",
+    "group": "Curvature & Corner",
+    "default": 1.0,
+    "min": 0.0,
+    "max": 5.0,
+    "unit_si": "-",
+    "visible_if": {
+      "variant_in": ["k-omega SST", "k-omega BSL", "k-omega GEKO", "Spalart-Allmaras"],
+      "param_bool_true": "curvature_correction"
+    }
+  },
+  "h_conv_w_m2k": {
+    "type": "float",
+    "label": "Wärmeübergangskoeffizient h",
+    "tab": "Thermal",
+    "group": "Convection",
+    "default": 10.0,
+    "min": 0.0,
+    "unit_si": "W/(m^2*K)",
+    "visible_if": {
+      "param_in": { "key": "thermal_bc_mode", "values": ["Convective Heat Transfer", "Mixed"] }
+    }
+  }
+}
+```
+
+#### B. Parameter-Tabellen für `Energy` & Thermische Wand-BCs (`module_id: "Energy"`)
+
+Bestehende Modul-Parameter (`t_ref_k`, `cht_coupling_mode`, Varianten `sensibleEnthalpy` / `sensibleInternalEnergy`) bleiben erhalten. Ergänzende Parameter für thermische Wandrandbedingungen, **Shell Conduction** und **Solidification & Melting**:
+
+| Key | Typ | SI-Einheit | Default | Sichtbarkeitsbedingung (`visible_if`) | OpenFOAM-Ziel |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `thermal_bc_mode` | `select` (`Heat Flux`, `Temperature`, `Convective Heat Transfer`, `Radiation`, `Mixed`, `Coupled (CHT)`, `System Coupling`) | `-` | `"Heat Flux"` | immer | `0/T` (Patch-Typ: `externalWallHeatFluxTemperature`, `fixedValue`, `compressible::turbulentTemperatureCoupledBaffleMixed` o. Ä.) |
+| `heat_flux_w_m2` | `float` | `W/m^2` | `0.0` | `param_eq: { key: "thermal_bc_mode", value: "Heat Flux" }` | `0/T` -> `externalWallHeatFluxTemperature` (`mode flux; q`) |
+| `wall_temp_k` | `float` | `K` | `300.0` | `param_eq: { key: "thermal_bc_mode", value: "Temperature" }` | `0/T` -> `fixedValue` (`value uniform`) |
+| `h_conv_w_m2k` | `float` | `W/(m^2*K)` | `10.0` | `param_in: { key: "thermal_bc_mode", values: ["Convective Heat Transfer", "Mixed"] }` | `0/T` -> `externalWallHeatFluxTemperature` (`mode coefficient; h`) |
+| `t_free_stream_k` | `float` | `K` | `300.0` | `param_in: { key: "thermal_bc_mode", values: ["Convective Heat Transfer", "Mixed"] }` | `0/T` -> `externalWallHeatFluxTemperature` (`Ta`) |
+| `ext_emissivity` | `float` | `-` | `1.0` | `param_in: { key: "thermal_bc_mode", values: ["Radiation", "Mixed"] }` | `0/T` -> `externalWallHeatFluxTemperature` (`emissivity` / `qr`) |
+| `t_ext_rad_k` | `float` | `K` | `300.0` | `param_in: { key: "thermal_bc_mode", values: ["Radiation", "Mixed"] }` | `0/T` -> `externalWallHeatFluxTemperature` (`Ta` / Strahlungsumgebung) |
+| `r_contact_m2kw` | `float` | `m^2*K/W` | `0.0` | `param_in: { key: "thermal_bc_mode", values: ["Coupled (CHT)", "System Coupling"] }` | `0/T` -> `thicknessLayers` / `kappaLayers` bzw. `contactResistance` |
+| `shell_conduction_enabled` | `bool` | `-` | `false` | `param_in: { key: "thermal_bc_mode", values: ["Heat Flux", "Temperature", "Convective Heat Transfer", "Radiation", "Mixed", "Coupled (CHT)"] }` | `shellConduction` (1D/3D-Dünnwand-Kopplung / `thicknessLayers`) |
+| `shell_thickness_m` | `float` | `m` | `0.001` | `param_bool_true: "shell_conduction_enabled"` | `0/T` -> `thicknessLayers` / `shellConduction` |
+| `shell_layers` | `int` | `-` | `1` | `param_bool_true: "shell_conduction_enabled"` | `shellConduction` -> Schichtanzahl (planar/multi-layer) |
+| `shell_k_wm_k` | `float` | `W/(m*K)` | `16.27` | `param_bool_true: "shell_conduction_enabled"` | `0/T` -> `kappaLayers` / Material-Wärmeleitfähigkeit |
+| `internal_heat_gen_w_m3` | `float` | `W/m^3` | `0.0` | `param_bool_true: "shell_conduction_enabled"` | `system/fvOptions` (`semiImplicitSource` / Shell-Wärmequelle) |
+| `solidification_enabled` | `bool` | `-` | `false` | immer (`tab: "Solidification"`) | `system/fvOptions` -> `solidificationMeltingSource` |
+| `segregation_rule` | `select` (`Lever`, `Scheil`) | `-` | `"Lever"` | `param_bool_true: "solidification_enabled"` | `solidificationMeltingSource` / Erweiterung *(Rückmeldung Backend nötig)* |
+| `back_diffusion` | `float` | `-` | `0.0` | `param_bool_true: "solidification_enabled"` und `param_eq: { key: "segregation_rule", value: "Scheil" }` | `solidificationMeltingSource` / Erweiterung *(Rückmeldung Backend nötig)* |
+| `mushy_zone_const` | `float` | `kg/(m^3*s)` | `1e5` | `param_bool_true: "solidification_enabled"` | `solidificationMeltingSourceCoeffs` -> `Cu` |
+| `include_pull_velocities` | `bool` | `-` | `false` | `param_bool_true: "solidification_enabled"` | `solidificationMeltingSourceCoeffs` -> Pull-Velocity-Quellterm *(falls unterstützt)* |
+
+#### C. Parameter-Tabellen für `Viscous` (`module_id: "Viscous"`)
+
+**Ziel-Varianten (`variants`):**
+`Inviscid`, `Laminar`, `Spalart-Allmaras`, `k-epsilon`, `k-omega Standard`, `k-omega GEKO`, `k-omega BSL`, `k-omega SST`, `Transition k-kl-omega`, `Transition SST`, `Reynolds Stress`, `SAS`, `DES/IDDES`, `LES WALE`.
+
+*(Bestehende Parameter `turbulence_intensity`, `turbulent_length_scale_m` und `wall_treatment` bleiben bis zur Umstellung auf `near_wall_treatment` kompatibel.)*
+
+**Modell-Optionen (`tab: "Options"`):**
+
+| Key | Typ | SI-Einheit | Default | Sichtbarkeitsbedingung (`visible_if`) | OpenFOAM-Ziel |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `near_wall_treatment` | `select` (`Standard`, `Enhanced`, `Scalable`, `Menter-Lechner`, `Non-Equilibrium`) | `-` | `"Enhanced"` | `variant_in: ["k-epsilon", "Reynolds Stress"]` | `0/nut`, `0/k`, `0/epsilon` (Wandfunktionen / Low-Re-Setup) |
+| `low_re_corrections` | `bool` | `-` | `false` | `variant_in: ["k-omega Standard", "k-omega BSL", "k-omega SST"]` | `kOmegaSSTCoeffs` / Low-Re-Dämpfung *(Mapping klären)* |
+| `viscous_work` | `bool` | `-` | `false` | `variant_not_in: ["Inviscid"]` | Energiegleichung (`viscousWork` / `heRhoThermo`) |
+| `curvature_correction` | `bool` | `-` | `false` | `variant_in: ["Spalart-Allmaras", "k-epsilon", "k-omega Standard", "k-omega GEKO", "k-omega BSL", "k-omega SST"]` | `kOmegaSST` / `SpalartAllmaras` Curvature-Correction *(Mapping klären)* |
+| `ccurv` | `float` | `-` | `1.0` | `param_bool_true: "curvature_correction"` | `RAS` -> Curvature-Korrekturfaktor |
+| `corner_flow_correction` | `bool` | `-` | `false` | `variant_in: ["k-omega GEKO", "k-omega SST", "k-omega BSL"]` | Nichtlineares / Corner-Flow-Korrekturmodell *(Mapping klären)* |
+| `ccorner` | `float` | `-` | `1.2` | `param_bool_true: "corner_flow_correction"` | Corner-Flow-Konstante |
+| `production_kato_launder` | `bool` | `-` | `false` | `variant_in: ["k-omega SST", "k-omega BSL", "k-epsilon"]` | Produktions-Modifikator (`S*Omega`-Formulierung) |
+| `production_limiter` | `bool` | `-` | `true` | `variant_in: ["k-omega Standard", "k-omega GEKO", "k-omega BSL", "k-omega SST", "Transition SST"]` | `kOmegaSSTCoeffs` -> `c1` / Produktionsbegrenzer |
+| `transition_model` | `select` (`None`, `Gamma-ReTheta`, `Intermittency`, `Algebraic`) | `-` | `"None"` | `variant_in: ["k-omega SST", "Transition SST", "Transition k-kl-omega"]` | `RASModel` (`kOmegaSSTLM` / `kkLOmega`) |
+
+**Exakte SST-Konstanten aus `AnsysOptions` (`tab: "Constants"`, `group: "SST Coefficients"`):**
+
+| Key | Typ | SI-Einheit | Default | Sichtbarkeitsbedingung (`visible_if`) | OpenFOAM-Ziel |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `alpha_star_inf` | `float` | `-` | `1.0` | `variant_in: ["k-omega SST", "Transition SST"]` | Fluent `alpha*_inf`; kein direktes 1:1-Feld in `kOmegaSSTCoeffs` *(Mapping klären)* |
+| `alpha_inf` | `float` | `-` | `0.52` | `variant_in: ["k-omega SST", "Transition SST"]` | Fluent `alpha_inf`; in OpenFOAM über `gamma1` / `gamma2` abgebildet *(Mapping klären)* |
+| `beta_star_inf` | `float` | `-` | `0.09` | `variant_in: ["k-omega SST", "Transition SST", "k-omega BSL", "k-omega Standard"]` | `constant/turbulenceProperties` -> `kOmegaSSTCoeffs.betaStar` |
+| `a1` | `float` | `-` | `0.31` | `variant_in: ["k-omega SST", "Transition SST"]` | `constant/turbulenceProperties` -> `kOmegaSSTCoeffs.a1` |
+| `beta_i_inner` | `float` | `-` | `0.075` | `variant_in: ["k-omega SST", "Transition SST"]` | `constant/turbulenceProperties` -> `kOmegaSSTCoeffs.beta1` |
+| `beta_i_outer` | `float` | `-` | `0.0828` | `variant_in: ["k-omega SST", "Transition SST"]` | `constant/turbulenceProperties` -> `kOmegaSSTCoeffs.beta2` |
+| `tke_inner_prandtl` | `float` | `-` | `1.176` | `variant_in: ["k-omega SST", "Transition SST"]` | `kOmegaSSTCoeffs.alphaK1` ($\approx 1 / 1.176 = 0.850$) |
+| `tke_outer_prandtl` | `float` | `-` | `1.0` | `variant_in: ["k-omega SST", "Transition SST"]` | `kOmegaSSTCoeffs.alphaK2` ($= 1 / 1.0 = 1.0$) |
+| `sdr_inner_prandtl` | `float` | `-` | `2.0` | `variant_in: ["k-omega SST", "Transition SST"]` | `kOmegaSSTCoeffs.alphaOmega1` ($= 1 / 2.0 = 0.5$) |
+| `sdr_outer_prandtl` | `float` | `-` | `1.168` | `variant_in: ["k-omega SST", "Transition SST"]` | `kOmegaSSTCoeffs.alphaOmega2` ($\approx 1 / 1.168 = 0.856$) |
+| `energy_prandtl` | `float` | `-` | `0.85` | `variant_in: ["k-omega SST", "Transition SST", "k-omega BSL", "k-epsilon"]` | `constant/turbulenceProperties` -> `RAS.Prt` *(bzw. Solver-`Prt`)* |
+| `wall_prandtl` | `float` | `-` | `0.85` | `variant_in: ["k-omega SST", "Transition SST", "k-omega BSL", "k-epsilon"]` | `0/alphat` -> `compressible::alphatWallFunction` (`Prt`) |
+| `prod_limiter_clip` | `float` | `-` | `10.0` | `variant_in: ["k-omega SST", "Transition SST"]` und `param_bool_true: "production_limiter"` | `constant/turbulenceProperties` -> `kOmegaSSTCoeffs.c1` |
+
+#### D. Kompakter Überblick über die 12 weiteren `AnsysOptions`-Module
+
+| Modul | Geplante Ansys-konforme Varianten / Hauptgruppen | Zentrale OpenFOAM-/Backend-Konzepte |
+| :--- | :--- | :--- |
+| **`Radiation`** | Rosseland, P1, DO (`fvDOM`), Surface-to-Surface, Monte Carlo, **Solar Load** (Solar Ray Tracing / DO Irradiation) | `constant/radiationProperties`, `solarLoad` / `viewFactor` |
+| **`Multiphase`** | **VOF**, **Mixture**, **Wet Steam**, **Eulerian** (inkl. Implicit/Explicit, Surface Tension, Kavitation) | `interFoam` / `multiphaseEulerFoam`, `transportProperties` / `phaseProperties` |
+| **`Species`** | Species Transport, Non-Premixed, Premixed, Partially Premixed, Composition PDF, Oberflächenkatalyse | `constant/chemistryProperties`, `constant/reactions`, `thermophysicalProperties` |
+| **`DPM`** | Discrete Phase Tracking (steady/unsteady, 1-Way/2-Way, DEM/DDPM) + **10 Force-Flags** (u. a. Drag, Gravity/Buoyancy, Virtual Mass, Pressure Gradient, Saffman Lift, Thermophoretic, Brownian, Magnus, Rotation/Coriolis, Turbulent Dispersion — exakter 1:1-Abgleich gegen `AnsysOptions/` vorbehalten) | `constant/kinematicCloudProperties` / `reactingCloud1Properties` |
+| **`Battery`** | **MSMD** Submodelle: **ECM**, **P2D** (Newman), **NTGK** (inkl. Thermal Abuse / Kurzschluss / Pack-Vernetzung) | `constant/batteryProperties`, `chtMultiRegionFoam` |
+| **`Acoustics`** | Ffowcs Williams-Hawkings (FWH), Broadband Noise Source, Wave Equation, Modal/CAA | `system/acousticProperties` (`noise` FunctionObject) |
+| **`EWF`** | Eulerian Wall Film (Momentum, Energy, Phase Change, Stripping, Splashing, Separation) | `constant/surfaceFilmProperties` |
+| **`Porous/HEX`** | Porous Zone (Darcy-Forchheimer / Power-Law) & Heat Exchanger (**Dual-Cell** & **Macro**) | `system/fvOptions` (`explicitPorositySource` / `effectivenessHeatExchangerSource`) |
+| **`Structural/FSI`** | Intrinsic FSI / Linear Elasticity, Ein-/Zwei-Wege-Kopplung, Modal-/Spannungs-Kopplung | `MonolithicFSIModule` / `solidDisplacementFoam` |
+| **`Potential/Electrochemistry`** | Electric Potential, Lithium-Ion / Fuel Cell, Galvanik, Faraday-Reaktionen, Joulesche Erwärmung | `electricPotential` / `electrochemical` *(Backend-Status klären)* |
+| **`VBM`** | Virtual Blade Model (Actuator Disk / Rotor-Quellterme, Polaren, Drehzahl) | `system/fvOptions` (`actuationDiskSource` / Rotor-Modelle) |
+| **`Fiber`** | Fiber Orientation / Short- & Long-Fiber-Transport (Folgar-Tucker / Suspension) | Tensor-Orientierungstransport *(geplant / custom solver)* |
+
+> [!NOTE]
+> **Laufend wachsende Referenz:** Der Ordner `frontend/design_reference/assets/AnsysOptions/` wird kontinuierlich um weitere Screenshots und Detailoptionen erweitert. `schema.get` / `ModuleRegistry` müssen daher **modular erweiterbar** bleiben (z. B. datengetriebene `ModuleSpec`-Registrierung ohne hartcodierte UI-Sonderfälle), sodass neue Parameter, Tabs und Varianten automatisch im Frontend erscheinen.
+
+#### E. Per-Patch Thermal-BC- & Rechtsklick-Payload (`geometry.patches.update` / `case.generate`)
+
+Bestehende Felder (`geometry_id`, `geometry_revision`, `patch_assignments`, `output_buffer_path`) bleiben unverändert. Für Rechtsklick-Kontextaktionen auf selektierten Flächen bzw. Regeln schlägt das Frontend folgende rückwärtskompatible Erweiterung pro Patch-Eintrag vor:
+
+```json
+{
+  "geometry_id": "geo_a1b2c3d4",
+  "geometry_revision": 2,
+  "patch_assignments": [
+    {
+      "patch_name": "blade_hot_wall",
+      "patch_type": "wall",
+      "face_indices": [104, 105, 106, 107],
+      "flow_bc_kind": "no_slip_wall",
+      "thermal_bc_mode": "Mixed",
+      "thermal_params": {
+        "h_conv_w_m2k": 1450.0,
+        "t_free_stream_k": 1120.0,
+        "ext_emissivity": 0.82,
+        "t_ext_rad_k": 980.0,
+        "r_contact_m2kw": 0.0
+      },
+      "shell_conduction": {
+        "enabled": true,
+        "thickness_m": 0.0015,
+        "layers": 3,
+        "k_wm_k": 16.27,
+        "internal_heat_gen_w_m3": 0.0
+      },
+      "spatial_rule_dsl": "patch_type == 'wall' && normal.z > 0.25 && center.x >= -0.05"
+    }
+  ]
+}
+```
+* Bei Übergabe von `spatial_rule_dsl` kann `face_indices` optional leer bleiben, sofern das Backend die Regel topologie-unabhängig nach dem Remeshing auswertet (vgl. Wunsch 2 aus dem Übergabe-Eintrag `2026-12-17`).
+* In `case.generate` sollte derselbe Per-Patch-Abschnitt (`patches[]` mit `flow_bc_kind`, `thermal_bc_mode`, `thermal_params`, `shell_conduction`, `spatial_rule_dsl`) akzeptiert werden.
+
+#### F. Offene Rückfrage an das Backend
+
+Bitte um kurze Bestätigung (gerne direkt via `support_status` in `schema.get` / `system.hello` oder als Eintrag in `COMMUNICATION_BACKEND_FRONTEND.md`):
+1. Welche der oben genannten Konstanten und BC-Modi werden bereits **direkt** durch `CaseGenerator` / `ModuleRegistry` gemappt — insbesondere:
+   * `kOmegaSSTCoeffs` (`beta1`, `beta2`, `betaStar`, `a1`, `alphaK1/2`, `alphaOmega1/2`, `c1`) sowie `alpha_star_inf` / `alpha_inf` und `Prt`?
+   * `externalWallHeatFluxTemperature` für die Modi `Heat Flux`, `Convective Heat Transfer`, `Radiation`, `Mixed`?
+   * `shellConduction` (inkl. Multi-Layer & `internal_heat_gen_w_m3`)?
+   * `solidificationMeltingSource` (inkl. `segregation_rule` Lever/Scheil, `back_diffusion`, `mushy_zone_const`, `include_pull_velocities`)?
+2. Welche Parameter bzw. welche der 12 weiteren `AnsysOptions`-Module (`Radiation` Solar Load, `Multiphase` Wet Steam, `DPM` 10 Force-Flags, `Battery` P2D/NTGK, `Potential/Electrochemistry`, `VBM`, `Fiber`, …) sollen vorerst explizit als **`planned`** oder **`unsupported`** markiert werden, damit das Frontend keine wirkungslosen Controls vortäuscht?
+
+---
+
 ### Paket 4: Solver-Kontrolle & Echtzeit-Streaming (`WslSimulationRunner`)
 
 * **Inputs vom Frontend (UI -> Backend):**

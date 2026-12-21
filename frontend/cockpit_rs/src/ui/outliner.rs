@@ -4,6 +4,7 @@ use egui::{RichText, Stroke};
 
 use crate::state::spatial_rules::BcKind;
 use crate::state::CockpitState;
+use crate::ui::context_menu::{assign_patch_flow_bc, assign_patch_thermal_bc, THERMAL_BC_MODES};
 use crate::ui::theme::{
     matte_toggle, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE_TINT, EMERALD_OK, HAIRLINE, OBSIDIAN,
     TEXT_MUTED, TEXT_PRIMARY,
@@ -51,9 +52,14 @@ pub fn draw_outliner_and_inspector(ctx: &egui::Context, state: &mut CockpitState
                     .default_open(true)
                     .show(ui, |ui| {
                         let mut clicked_patch: Option<u32> = None;
+                        let mut synth_patch: Option<u32> = None;
+                        let mut thermal_assign: Option<(u32, &'static str)> = None;
+                        let mut flow_assign: Option<(u32, BcKind)> = None;
+                        let mut open_energy_cfg = false;
                         for p in &mut state.patches {
-                            let is_sel = state.selected_patch == Some(p.id);
-                            let conflict = state.spatial_rules.group_has_conflict(p.id);
+                            let pid = p.id;
+                            let is_sel = state.selected_patch == Some(pid);
+                            let conflict = state.spatial_rules.group_has_conflict(pid);
                             ui.horizontal(|ui| {
                                 let (eye_rect, eye_resp) = ui.allocate_exact_size(
                                     egui::vec2(14.0, 14.0),
@@ -83,9 +89,56 @@ pub fn draw_outliner_and_inspector(ctx: &egui::Context, state: &mut CockpitState
                                 } else {
                                     TEXT_PRIMARY
                                 });
-                                if ui.selectable_label(is_sel, txt).clicked() {
-                                    clicked_patch = Some(p.id);
+                                let lbl_resp = ui.selectable_label(is_sel, txt);
+                                if lbl_resp.clicked() {
+                                    clicked_patch = Some(pid);
                                 }
+                                lbl_resp.context_menu(|ui| {
+                                    let sel_lbl = if is_sel {
+                                        "Deselect Patch"
+                                    } else {
+                                        "Select Patch"
+                                    };
+                                    if ui.button(sel_lbl).clicked() {
+                                        clicked_patch = Some(pid);
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Toggle Visibility").clicked() {
+                                        p.visible = !p.visible;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Synthesize Spatial Rule").clicked() {
+                                        synth_patch = Some(pid);
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    ui.menu_button("Assign Thermal BC", |ui| {
+                                        for mode in THERMAL_BC_MODES {
+                                            if ui.button(mode).clicked() {
+                                                thermal_assign = Some((pid, mode));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                    ui.menu_button("Assign Flow BC", |ui| {
+                                        for (label, kind) in [
+                                            ("Inlet", BcKind::Inlet),
+                                            ("Outlet", BcKind::Outlet),
+                                            ("Wall", BcKind::Wall),
+                                            ("CHT", BcKind::ChtWall),
+                                        ] {
+                                            if ui.button(label).clicked() {
+                                                flow_assign = Some((pid, kind));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                                    ui.separator();
+                                    if ui.button("Configure Energy Module...").clicked() {
+                                        open_energy_cfg = true;
+                                        ui.close_menu();
+                                    }
+                                });
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -106,6 +159,19 @@ pub fn draw_outliner_and_inspector(ctx: &egui::Context, state: &mut CockpitState
                                 Some(pid)
                             };
                             state.select_patch(next);
+                        }
+                        if let Some(pid) = synth_patch {
+                            state.select_patch(Some(pid));
+                            state.spatial_rules.propose_from_patch(pid);
+                        }
+                        if let Some((pid, mode)) = thermal_assign {
+                            assign_patch_thermal_bc(state, pid, mode);
+                        }
+                        if let Some((pid, kind)) = flow_assign {
+                            assign_patch_flow_bc(state, pid, kind);
+                        }
+                        if open_energy_cfg {
+                            state.config_modal_module_id = Some("Energy".into());
                         }
                     });
                 });

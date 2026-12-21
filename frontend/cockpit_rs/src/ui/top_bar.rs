@@ -71,7 +71,16 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                     if ui.checkbox(&mut state.zen_mode, "Zen Inspect (Shift+Space)").changed() {
                         state.viewport_dirty = true;
                     }
+                    ui.separator();
+                    if ui.button("How-To & Shortcuts (F1)").clicked() {
+                        state.howto_open = !state.howto_open;
+                        ui.close_menu();
+                    }
                 });
+
+                if crate::ui::theme::matte_toggle(ui, state.howto_open, "? How-To").clicked() {
+                    state.howto_open = !state.howto_open;
+                }
 
                 // Right zone: Primary Run Solver CTA + status dot
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
