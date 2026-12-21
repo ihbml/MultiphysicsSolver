@@ -65,13 +65,25 @@ from backend.meshing.topology_wsrd import (
 logger = logging.getLogger(__name__)
 
 
-def _copy_c_array(ptr: Any, shape: Tuple[int, ...], default: Optional[np.ndarray] = None) -> np.ndarray:
-    """Copy a C buffer pointer into an owning NumPy array."""
+def _copy_c_array(
+    ptr: Any,
+    shape: Tuple[int, ...],
+    default_fill: Optional[float | int] = None,
+    default_dtype: Any = np.float64,
+) -> np.ndarray:
+    """Copy a C buffer pointer into an owning NumPy array without eager default allocation."""
     if ptr:
         return np.copy(np.ctypeslib.as_array(ptr, shape=shape))
-    if default is not None:
-        return default
+    if default_fill is not None:
+        return np.full(shape, default_fill, dtype=default_dtype)
     raise RuntimeError(f"Expected non-null C-ABI pointer for shape {shape}")
+
+
+def _has_multiple_regions(cell_regions: Optional[np.ndarray]) -> bool:
+    """Zero-allocation check whether cell_regions contains more than one distinct region ID."""
+    if cell_regions is None or cell_regions.size <= 1:
+        return False
+    return bool(np.any(cell_regions != cell_regions[0]))
 
 
 def _extract_native_soa_fields(
@@ -93,53 +105,63 @@ def _extract_native_soa_fields(
     non_ortho = _copy_c_array(
         dll.cfd_mesher_get_non_orthogonality_ptr(mesh_handle),
         (actual_n_faces,),
-        np.zeros(actual_n_faces, dtype=np.float64),
+        0.0,
+        np.float64,
     )
     skewness = _copy_c_array(
         dll.cfd_mesher_get_skewness_ptr(mesh_handle),
         (actual_n_faces,),
-        np.zeros(actual_n_faces, dtype=np.float64),
+        0.0,
+        np.float64,
     )
     aspect_ratio = _copy_c_array(
         dll.cfd_mesher_get_aspect_ratio_ptr(mesh_handle),
         (actual_n_cells,),
-        np.ones(actual_n_cells, dtype=np.float64),
+        1.0,
+        np.float64,
     )
     stab_mask = _copy_c_array(
         dll.cfd_mesher_get_stabilization_mask_ptr(mesh_handle),
         (actual_n_faces,),
-        np.zeros(actual_n_faces, dtype=np.int32),
+        0,
+        np.int32,
     )
     cell_regions = _copy_c_array(
         dll.cfd_mesher_get_cell_regions_ptr(mesh_handle),
         (actual_n_cells,),
-        np.zeros(actual_n_cells, dtype=np.int32),
+        0,
+        np.int32,
     )
 
     m_skew = _copy_c_array(
         dll.cfd_mesher_get_m_skew_ptr(mesh_handle) if hasattr(dll, "cfd_mesher_get_m_skew_ptr") else None,
         (actual_n_faces, 3),
-        np.zeros((actual_n_faces, 3), dtype=np.float64),
+        0.0,
+        np.float64,
     )
     k_f_comp = _copy_c_array(
         dll.cfd_mesher_get_k_f_comp_ptr(mesh_handle) if hasattr(dll, "cfd_mesher_get_k_f_comp_ptr") else None,
         (actual_n_faces, 3),
-        np.zeros((actual_n_faces, 3), dtype=np.float64),
+        0.0,
+        np.float64,
     )
     beta_upwind = _copy_c_array(
         dll.cfd_mesher_get_beta_upwind_ptr(mesh_handle) if hasattr(dll, "cfd_mesher_get_beta_upwind_ptr") else None,
         (actual_n_faces,),
-        np.ones(actual_n_faces, dtype=np.float64),
+        1.0,
+        np.float64,
     )
     omega_cell = _copy_c_array(
         dll.cfd_mesher_get_omega_cell_ptr(mesh_handle) if hasattr(dll, "cfd_mesher_get_omega_cell_ptr") else None,
         (actual_n_cells,),
-        np.ones(actual_n_cells, dtype=np.float64),
+        1.0,
+        np.float64,
     )
     wsrd_alpha = _copy_c_array(
         dll.cfd_mesher_get_wsrd_alpha_ptr(mesh_handle) if hasattr(dll, "cfd_mesher_get_wsrd_alpha_ptr") else None,
         (actual_n_cells,),
-        np.ones(actual_n_cells, dtype=np.float64),
+        1.0,
+        np.float64,
     )
 
     return {
@@ -291,23 +313,29 @@ def compute_difvm_topology_native(
     n_cells = len(cells)
 
     offsets = np.zeros(n_cells + 1, dtype=np.int64)
-    cur = 0
-    for i, c in enumerate(cells):
-        offsets[i] = cur
-        cur += len(c)
-    offsets[-1] = cur
-    flat_nodes = np.ascontiguousarray(np.concatenate(cells), dtype=np.int64) if cur > 0 else np.empty(0, dtype=np.int64)
+    if n_cells > 0:
+        lengths = np.fromiter((len(c) for c in cells), dtype=np.int64, count=n_cells)
+        np.cumsum(lengths, out=offsets[1:])
+    cur = int(offsets[-1])
+    if cur > 0:
+        flat_nodes = np.empty(cur, dtype=np.int64)
+        np.concatenate(cells, out=flat_nodes)
+    else:
+        flat_nodes = np.empty(0, dtype=np.int64)
 
     cell_regions_ptr = None
+    has_input_multiregion = False
     regions_arr = None
     if regions is not None:
         regions_arr = np.ascontiguousarray(regions, dtype=np.int32)
+        has_input_multiregion = _has_multiple_regions(regions_arr)
         cell_regions_ptr = regions_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
 
     mesh_handle = dll.cfd_mesher_create()
     if not mesh_handle:
         raise RuntimeError("cfd_mesher_create failed to allocate native mesh handle.")
 
+    handle_freed = False
     try:
         res = dll.cfd_mesher_build_from_cells(
             mesh_handle,
@@ -334,21 +362,33 @@ def compute_difvm_topology_native(
         face_offsets, face_nodes, cell_offsets, cell_nodes = _copy_csr_buffers(
             dll, mesh_handle, actual_n_faces, actual_n_cells
         )
-        if cell_offsets is None or cell_nodes is None:
-            cell_offsets = offsets
-            cell_nodes = flat_nodes
-
+        has_native_face_offsets = hasattr(dll, "cfd_mesher_get_face_offsets_ptr")
         cell_types: Optional[np.ndarray] = None
         if hasattr(dll, "cfd_mesher_get_cell_types_ptr"):
             ct_ptr = dll.cfd_mesher_get_cell_types_ptr(mesh_handle)
             if ct_ptr:
                 cell_types = np.copy(np.ctypeslib.as_array(ct_ptr, shape=(actual_n_cells,)))
-        if cell_types is None:
-            cell_types = np.array([_classify_cell_type(c, pts).value for c in cells], dtype=np.int32)
-
         topological_dim = 3
         if hasattr(dll, "cfd_mesher_get_topological_dim"):
             topological_dim = dll.cfd_mesher_get_topological_dim(mesh_handle)
+        boundaries: Dict[str, Tuple[int, int]] = {}
+        baffles: List[Dict[str, Any]] = []
+        if has_native_face_offsets and face_offsets is not None and face_nodes is not None:
+            boundaries, baffles = _extract_native_patches(dll, mesh_handle, soa["neighbour"], actual_n_faces)
+
+        # Free native mesh buffers immediately before Python WSRD / CHT allocations.
+        dll.cfd_mesher_free(mesh_handle)
+        handle_freed = True
+        regions_arr = None
+
+        if cell_offsets is None or cell_nodes is None:
+            cell_offsets = offsets
+            cell_nodes = flat_nodes
+        else:
+            del offsets, flat_nodes
+
+        if cell_types is None:
+            cell_types = np.array([_classify_cell_type(c, pts).value for c in cells], dtype=np.int32)
         if topological_dim <= 0:
             topological_dim = (
                 2
@@ -357,7 +397,7 @@ def compute_difvm_topology_native(
             )
 
         faces_list: Optional[List[np.ndarray]] = None
-        if face_offsets is None or face_nodes is None or not hasattr(dll, "cfd_mesher_get_face_offsets_ptr"):
+        if face_offsets is None or face_nodes is None or not has_native_face_offsets:
             py_mesh = compute_difvm_topology_python(pts, cells, regions=regions)
             faces_list = list(py_mesh.faces) if py_mesh.faces is not None else None
             face_offsets, face_nodes = None, None
@@ -382,8 +422,6 @@ def compute_difvm_topology_native(
             soa["k_f"] = py_mesh.k_f
             boundaries = dict(py_mesh.boundaries)
             baffles = list(py_mesh.baffles)
-        else:
-            boundaries, baffles = _extract_native_patches(dll, mesh_handle, soa["neighbour"], actual_n_faces)
 
         wsrd_weights, wsrd_redist_map, error_map = _build_wsrd_and_error_map(
             soa, actual_n_cells, actual_n_faces, config
@@ -392,16 +430,16 @@ def compute_difvm_topology_native(
         mesh = UnstructuredMesh(
             points=pts,
             cells=[] if cell_offsets is not None else cells,
-            owner=soa["owner"],
-            neighbour=soa["neighbour"],
-            face_areas=soa["face_areas"],
-            face_centres=soa["face_centres"],
-            cell_centres=soa["cell_centres"],
-            cell_volumes=soa["cell_volumes"],
-            delta_f=soa["delta_f"],
-            k_f=soa["k_f"],
+            owner=soa.pop("owner"),
+            neighbour=soa.pop("neighbour"),
+            face_areas=soa.pop("face_areas"),
+            face_centres=soa.pop("face_centres"),
+            cell_centres=soa.pop("cell_centres"),
+            cell_volumes=soa.pop("cell_volumes"),
+            delta_f=soa.pop("delta_f"),
+            k_f=soa.pop("k_f"),
             boundaries=boundaries,
-            cell_regions=soa["cell_regions"],
+            cell_regions=soa.pop("cell_regions"),
             baffles=baffles,
             error_map=error_map,
             faces=faces_list,
@@ -417,11 +455,13 @@ def compute_difvm_topology_native(
             cell_offsets=cell_offsets,
             cell_nodes=cell_nodes,
         )
-        if regions_arr is not None and len(np.unique(regions_arr)) > 1:
+        soa.clear()
+        if has_input_multiregion:
             mesh = extract_cht_twin_faces(mesh)
         return mesh
     finally:
-        dll.cfd_mesher_free(mesh_handle)
+        if not handle_freed:
+            dll.cfd_mesher_free(mesh_handle)
 
 
 def generate_hexcore_native(
@@ -500,6 +540,7 @@ def generate_hexcore_native(
     if not mesh_handle:
         raise RuntimeError("cfd_mesher_create failed to allocate native mesh handle.")
 
+    handle_freed = False
     try:
         res = dll.cfd_mesher_generate_hexcore(
             mesh_handle,
@@ -524,29 +565,38 @@ def generate_hexcore_native(
         cell_types = _copy_c_array(
             dll.cfd_mesher_get_cell_types_ptr(mesh_handle),
             (actual_n_cells,),
-            np.full(actual_n_cells, CellType.HEXAHEDRON.value, dtype=np.int32),
+            CellType.HEXAHEDRON.value,
+            np.int32,
         )
         topological_dim = dll.cfd_mesher_get_topological_dim(mesh_handle)
 
         fo, fn, co, cn = _copy_csr_buffers(dll, mesh_handle, actual_n_faces, actual_n_cells)
         boundaries, baffles = _extract_native_patches(dll, mesh_handle, soa["neighbour"], actual_n_faces)
+
+        # Free native octree/mesh handle immediately before Python WSRD / CHT allocations.
+        dll.cfd_mesher_free(mesh_handle)
+        handle_freed = True
+        del pts, faces, bbox_arr
+
         wsrd_weights, wsrd_redist_map, error_map = _build_wsrd_and_error_map(
             soa, actual_n_cells, actual_n_faces, config
         )
+        cell_regions = soa.pop("cell_regions")
+        has_multiregion = _has_multiple_regions(cell_regions)
 
         mesh = UnstructuredMesh(
             points=pts_out,
             cells=[],
-            owner=soa["owner"],
-            neighbour=soa["neighbour"],
-            face_areas=soa["face_areas"],
-            face_centres=soa["face_centres"],
-            cell_centres=soa["cell_centres"],
-            cell_volumes=soa["cell_volumes"],
-            delta_f=soa["delta_f"],
-            k_f=soa["k_f"],
+            owner=soa.pop("owner"),
+            neighbour=soa.pop("neighbour"),
+            face_areas=soa.pop("face_areas"),
+            face_centres=soa.pop("face_centres"),
+            cell_centres=soa.pop("cell_centres"),
+            cell_volumes=soa.pop("cell_volumes"),
+            delta_f=soa.pop("delta_f"),
+            k_f=soa.pop("k_f"),
             boundaries=boundaries,
-            cell_regions=soa["cell_regions"],
+            cell_regions=cell_regions,
             baffles=baffles,
             error_map=error_map,
             faces=None,
@@ -563,11 +613,13 @@ def generate_hexcore_native(
             cell_offsets=co,
             cell_nodes=cn,
         )
-        if len(np.unique(soa["cell_regions"])) > 1:
+        soa.clear()
+        if has_multiregion:
             mesh = extract_cht_twin_faces(mesh)
         return mesh
     finally:
-        dll.cfd_mesher_free(mesh_handle)
+        if not handle_freed:
+            dll.cfd_mesher_free(mesh_handle)
 
 
 def compute_difvm_topology(

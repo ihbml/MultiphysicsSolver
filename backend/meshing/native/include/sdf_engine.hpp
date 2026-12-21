@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace cfd {
@@ -17,6 +18,13 @@ struct AABBNode {
   int32_t right = -1;
   int32_t tri_start = -1;
   int32_t tri_count = 0;
+};
+static_assert(sizeof(AABBNode) == 64, "AABBNode must fit in a single 64-byte cache line");
+
+struct FlatTriangle {
+  Vec3 a;
+  Vec3 b;
+  Vec3 c;
 };
 
 class TriangleAABBTree {
@@ -30,14 +38,15 @@ class TriangleAABBTree {
                      Vec3& out_q, int32_t& out_facet,
                      Vec3& out_bary, double& out_dist) const;
 
+  double closest_dist_sq_capped(const Vec3& p, double max_dist_sq,
+                                int32_t prev_facet, int32_t& out_facet) const noexcept;
+
   bool segment_intersects(const Vec3& a, const Vec3& b) const;
 
   size_t memory_bytes() const noexcept {
     return vertices_.capacity() * sizeof(Vec3)
          + faces_.capacity() * sizeof(std::array<int32_t, 3>)
-         + tri_bmin_.capacity() * sizeof(Vec3)
-         + tri_bmax_.capacity() * sizeof(Vec3)
-         + tri_centroids_.capacity() * sizeof(Vec3)
+         + flat_tris_.capacity() * sizeof(FlatTriangle)
          + tri_indices_.capacity() * sizeof(int32_t)
          + nodes_.capacity() * sizeof(AABBNode);
   }
@@ -56,15 +65,15 @@ class TriangleAABBTree {
  private:
   std::vector<Vec3> vertices_;
   std::vector<std::array<int32_t, 3>> faces_;
-  std::vector<Vec3> tri_bmin_;
-  std::vector<Vec3> tri_bmax_;
-  std::vector<Vec3> tri_centroids_;
+  std::vector<FlatTriangle> flat_tris_;
   std::vector<int32_t> tri_indices_;
   std::vector<AABBNode> nodes_;
 
-  int32_t build_recursive(int32_t start, int32_t count, int32_t leaf_size);
-  void point_to_triangle(const Vec3& p, int32_t tid, Vec3& out_q,
-                         Vec3& out_bary, double& out_dist) const;
+  int32_t build_recursive(int32_t start, int32_t count, int32_t leaf_size,
+                          const std::vector<Vec3>& tri_bmin,
+                          const std::vector<Vec3>& tri_bmax,
+                          const std::vector<Vec3>& tri_centroids,
+                          int32_t depth);
 };
 
 class Pseudonormals {
@@ -84,15 +93,24 @@ class Pseudonormals {
   std::vector<std::array<int32_t, 3>> face_edge_map_;
 };
 
+class WindingAABBTree;
+
 class MeshSDF {
  public:
   MeshSDF(const double* vertices, int64_t n_vertices,
           const int32_t* faces, int64_t n_faces);
+  ~MeshSDF();
 
   int32_t evaluate(const double* points, int64_t n_points,
                    double* out_phi, double* out_grad) const;
 
   double evaluate_point(const Vec3& p, int32_t& prev_facet) const;
+
+  double evaluate_point_unsigned_capped(const Vec3& p, double max_dist,
+                                        int32_t& prev_facet) const noexcept;
+
+  void evaluate_point_with_grad(const Vec3& p, int32_t& prev_facet,
+                                double& out_phi, Vec3& out_grad) const;
 
   int32_t segments_blocked(const double* pts_a, const double* pts_b,
                            int64_t n_seg, uint8_t* out_blocked) const;
@@ -100,9 +118,7 @@ class MeshSDF {
   int32_t winding_number(const double* points, int64_t n_points,
                          double* out_wn) const;
 
-  size_t memory_bytes() const noexcept {
-    return tree_.memory_bytes();
-  }
+  size_t memory_bytes() const noexcept;
 
   static int32_t voromesh_loss(
       const double* points, int64_t n_points,
@@ -115,6 +131,11 @@ class MeshSDF {
  private:
   TriangleAABBTree tree_;
   Pseudonormals pseudonormals_;
+  Vec3 root_bmin_{0, 0, 0};
+  Vec3 root_bmax_{0, 0, 0};
+  double root_bbox_tol_ = 0.0;
+  mutable std::once_flag wn_once_;
+  mutable std::unique_ptr<WindingAABBTree> wn_tree_;
 };
 
 }  // namespace cfd

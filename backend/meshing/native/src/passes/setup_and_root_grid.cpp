@@ -145,10 +145,11 @@ std::vector<double> buildGradedAxisCoords(
   return coords;
 }
 
-static int64_t findAxisIdx(const std::vector<double>& coords, double val, int64_t n) {
+static inline int64_t findAxisIdx(const std::vector<double>& coords, double val, int64_t n) noexcept {
   if (n <= 1) return 0;
-  auto it = std::upper_bound(coords.begin() + 1, coords.end() - 1, val);
-  int64_t idx = static_cast<int64_t>(it - coords.begin()) - 1;
+  const double* data = coords.data();
+  const double* it = std::upper_bound(data + 1, data + n, val);
+  const int64_t idx = static_cast<int64_t>(it - data) - 1;
   return std::clamp<int64_t>(idx, 0, n - 1);
 }
 
@@ -257,6 +258,9 @@ int32_t passSetupAndRootGrid(
   // Shift geometry to local surface-midpoint origin for 10^6+ m translation invariance (AUD-031)
   st.origin_shift = (raw_s_min + raw_s_max) * 0.5;
   st.shifted_surf_points.resize(static_cast<size_t>(n_points) * 3);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n_points >= 65536)
+#endif
   for (int64_t i = 0; i < n_points; ++i) {
     st.shifted_surf_points[static_cast<size_t>(3 * i + 0)] = surf_points[3 * i + 0] - st.origin_shift.x;
     st.shifted_surf_points[static_cast<size_t>(3 * i + 1)] = surf_points[3 * i + 1] - st.origin_shift.y;
@@ -315,6 +319,9 @@ int32_t passSetupAndRootGrid(
       st.is_closed_surface = all_even;
     }
   }
+
+  // MeshSDF already owns its copy of shifted vertices; release staging buffer immediately
+  std::vector<double>().swap(st.shifted_surf_points);
 
   if (farfield_bbox) {
     st.dom_min = Vec3(farfield_bbox[0], farfield_bbox[1], farfield_bbox[2]) - st.origin_shift;

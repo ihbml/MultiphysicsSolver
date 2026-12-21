@@ -61,8 +61,18 @@ from backend.meshing.models import (
     UnstructuredMesh,
 )
 from backend.meshing.native_loader import _env_strict_native, raise_native_status_error
+from backend.solver.hardware_autotuner import apply_resource_guards, check_ram_budget
 
 logger = logging.getLogger(__name__)
+
+
+def _guard_meshing_resources(context: str) -> None:
+    """Enforce CFD_MAX_THREADS / OMP_NUM_THREADS and CFD_MAX_RAM_MB before meshing."""
+    limits = apply_resource_guards()
+    rss_mb = check_ram_budget(context=context)
+    if limits.max_ram_mb is not None and not os.environ.get("CFD_MAX_OCTREE_NODES", "").strip():
+        rem_mb = max(0.0, limits.max_ram_mb - rss_mb)
+        os.environ["CFD_MAX_OCTREE_NODES"] = str(max(65536, int((rem_mb * 1024.0 * 1024.0) // 1024.0)))
 
 
 class MeshEngine:
@@ -90,6 +100,7 @@ class MeshEngine:
         if self.strict_native and self._native_dll is None:
             load_err = get_native_load_error()
             raise RuntimeError(f"Strict native mode enabled but native mesher DLL could not be loaded: {load_err}")
+        apply_resource_guards()
 
     @property
     def has_native_core(self) -> bool:
@@ -130,13 +141,15 @@ class MeshEngine:
         if path.is_dir():
             return self.mesh_multi_region(path, h0=eff_h0, scale=scale, config=active_cfg)
 
+        _guard_meshing_resources("mesh_cad_file")
         cad_engine = CADGeometryEngine()
         cad_engine.load(path)
         sm: SurfaceMesh = cad_engine.current_mesh
+        del cad_engine
         if sm is None or len(sm.vertices) == 0:
             raise ValueError(f"Failed to extract 2-manifold surface mesh from CAD file: {path}")
 
-        verts = sm.vertices * scale
+        verts = sm.vertices if scale == 1.0 else (sm.vertices * scale)
         norm_faces, shell_stats = normalize_closed_shell_orientations(verts, sm.faces)
         is_solid_only = (active_cfg.domain_mode == "solid_only")
 
@@ -151,15 +164,17 @@ class MeshEngine:
         clean_mesh = SurfaceMesh(
             vertices=verts,
             faces=norm_faces,
-            normals=sm.normals.copy() if sm.normals is not None else None,
+            normals=sm.normals,
             patches=dict(sm.patches) if sm.patches else {},
         )
-        return self.mesh_hexcore(
+        del sm
+        return self._mesh_hexcore_normalized(
             clean_mesh,
-            scale=1.0,
             h0=eff_h0,
             domain_mode=active_cfg.domain_mode,
+            farfield_bbox=None,
             config=active_cfg,
+            shell_stats=shell_stats,
         )
 
     def generate_gci_hierarchy(
@@ -217,14 +232,35 @@ class MeshEngine:
                 f"Unsupported config.domain_mode {effective_domain_mode!r}; expected one of {sorted(valid_modes)}"
             )
 
-        scaled_verts = surface.vertices * scale
+        scaled_verts = surface.vertices if scale == 1.0 else (surface.vertices * scale)
         norm_faces, shell_stats = normalize_closed_shell_orientations(scaled_verts, surface.faces)
         scaled_surf = SurfaceMesh(
             vertices=scaled_verts,
             faces=norm_faces,
-            normals=surface.normals.copy() if surface.normals is not None else None,
+            normals=surface.normals,
             patches=dict(surface.patches) if surface.patches else {},
         )
+        return self._mesh_hexcore_normalized(
+            scaled_surf,
+            h0=h0,
+            domain_mode=effective_domain_mode,
+            farfield_bbox=farfield_bbox,
+            config=active_cfg,
+            shell_stats=shell_stats,
+        )
+
+    def _mesh_hexcore_normalized(
+        self,
+        scaled_surf: SurfaceMesh,
+        h0: float,
+        domain_mode: str,
+        farfield_bbox: Optional[Union[Tuple[float, float, float, float, float, float], Tuple[Tuple[float, float, float], Tuple[float, float, float]]]],
+        config: MeshingConfig,
+        shell_stats: Dict[str, Any],
+    ) -> UnstructuredMesh:
+        _guard_meshing_resources("mesh_hexcore")
+        active_cfg = config
+        effective_domain_mode = domain_mode
         if effective_domain_mode == "external_fluid" and farfield_bbox is None:
             bmin = np.min(scaled_surf.vertices, axis=0)
             bmax = np.max(scaled_surf.vertices, axis=0)
@@ -351,12 +387,12 @@ class MeshEngine:
         h0: float,
         active_cfg: MeshingConfig,
     ) -> UnstructuredMesh:
-        scaled_verts = surface.vertices * scale
+        scaled_verts = surface.vertices if scale == 1.0 else (surface.vertices * scale)
         norm_faces, shell_stats = normalize_closed_shell_orientations(scaled_verts, surface.faces)
         scaled_surf = SurfaceMesh(
             vertices=scaled_verts,
             faces=norm_faces,
-            normals=surface.normals.copy() if surface.normals is not None else None,
+            normals=surface.normals,
             patches=dict(surface.patches) if surface.patches else {},
         )
         bmin = np.min(scaled_surf.vertices, axis=0)
@@ -468,6 +504,7 @@ class MeshEngine:
         if self.use_native and self._native_dll is not None:
             m_ptr = self._native_dll.cfd_mesher_create()
             if m_ptr:
+                m_freed = False
                 try:
                     cfg_c = MeshingConfigC()
                     cfg_c.enable_rcm = 1 if (active_cfg and active_cfg.rcm_reorder) else 0
@@ -513,16 +550,19 @@ class MeshEngine:
                         face_offsets, face_nodes, cell_offsets, cell_nodes = _copy_csr_buffers(
                             self._native_dll, m_ptr, n_faces, n_cells
                         )
-                        real_cells: List[np.ndarray] = []
-                        if cell_offsets is None or cell_nodes is None:
-                            _, ear_tris = ear_clipping_triangulate(poly)
-                            real_cells = [ear_tris[i].copy() for i in range(len(ear_tris))]
-
                         cell_types = np.full(n_cells, CellType.TRIANGLE.value, dtype=np.int32)
                         if hasattr(self._native_dll, "cfd_mesher_get_cell_types_ptr"):
                             ct_ptr = self._native_dll.cfd_mesher_get_cell_types_ptr(m_ptr)
                             if ct_ptr:
                                 cell_types = np.copy(np.ctypeslib.as_array(ct_ptr, shape=(n_cells,)))
+
+                        self._native_dll.cfd_mesher_free(m_ptr)
+                        m_freed = True
+
+                        real_cells: List[np.ndarray] = []
+                        if cell_offsets is None or cell_nodes is None:
+                            _, ear_tris = ear_clipping_triangulate(poly)
+                            real_cells = [ear_tris[i].copy() for i in range(len(ear_tris))]
 
                         internal_count = int(np.sum(neighbour >= 0))
                         bnd_count = n_faces - internal_count
@@ -566,7 +606,8 @@ class MeshEngine:
                         raise RuntimeError(f"Strict native mode enabled and native 2D mesher execution failed: {e}") from e
                     logger.error("Native 2D mesher execution failed: %s, falling back to pure Python", e, exc_info=True)
                 finally:
-                    self._native_dll.cfd_mesher_free(m_ptr)
+                    if not m_freed:
+                        self._native_dll.cfd_mesher_free(m_ptr)
         elif is_strict:
             load_err = get_native_load_error()
             raise RuntimeError(f"Strict native mode enabled but native mesher core is unavailable (error: {load_err}).")

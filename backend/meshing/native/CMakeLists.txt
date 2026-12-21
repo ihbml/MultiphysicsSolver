@@ -13,6 +13,7 @@ if(MSVC)
         /Oi             # Enable intrinsic functions
         /Ot             # Favor fast code
         /fp:precise     # Precise IEEE-754 floating point model
+        /arch:AVX2      # AVX2 SIMD codegen (strictly preserving /fp:precise)
         /openmp         # Multi-threading for cell loops
         /W4             # High warning level
         /MP             # Multi-processor compilation

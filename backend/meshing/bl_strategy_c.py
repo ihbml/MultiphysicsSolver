@@ -14,10 +14,15 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 import numpy as np
 
 from backend.geometry.models import SurfaceMesh
+from backend.meshing._bl_helpers import (
+    check_bl_stack_validity_vec as _check_bl_stack_validity_vec,
+    compute_fvm_metrics as _compute_fvm_metrics,
+    precompute_bl_wedges as _precompute_bl_wedges,
+    recompute_geometry_vec as _recompute_geometry_vec,
+    split_nonplanar_quad as _split_nonplanar_quad,
+)
 from backend.meshing._engine_zones import normalize_closed_shell_orientations
-from backend.meshing._models_quality import compute_prism_jacobian_bound
 from backend.meshing.geometry_sdf import CADMeshSDF
-from backend.meshing.invariants import recompute_geometry_from_nodes
 from backend.meshing.models import CellType, MeshingConfig, UnstructuredMesh
 
 
@@ -77,14 +82,27 @@ def _eval_sdf(sdf_fn: Any, points: np.ndarray, fd_eps: float = 1e-6) -> Tuple[np
 
 
 def _compute_vertex_normals(vertices: np.ndarray, faces: Sequence[Sequence[int]]) -> np.ndarray:
-    """Compute area-weighted unit vertex normals from surface faces."""
+    """Compute area-weighted unit vertex normals from surface faces (vectorized for triangles)."""
     v_normals = np.zeros_like(vertices, dtype=np.float64)
-    for f in faces:
-        if len(f) < 3:
-            continue
-        fn = np.cross(vertices[int(f[1])] - vertices[int(f[0])], vertices[int(f[2])] - vertices[int(f[0])])
-        for vi in f:
-            v_normals[int(vi)] += fn
+    if len(faces) == 0:
+        return v_normals
+    arr = faces if isinstance(faces, np.ndarray) else None
+    if arr is None:
+        try:
+            arr = np.asarray(faces, dtype=np.int64)
+        except ValueError:
+            arr = None
+    if arr is not None and arr.ndim == 2 and arr.shape[1] >= 3:
+        fn = np.cross(vertices[arr[:, 1]] - vertices[arr[:, 0]], vertices[arr[:, 2]] - vertices[arr[:, 0]])
+        for col in range(arr.shape[1]):
+            np.add.at(v_normals, arr[:, col], fn)
+    else:
+        for f in faces:
+            if len(f) < 3:
+                continue
+            fn = np.cross(vertices[int(f[1])] - vertices[int(f[0])], vertices[int(f[2])] - vertices[int(f[0])])
+            for vi in f:
+                v_normals[int(vi)] += fn
     norms = np.linalg.norm(v_normals, axis=1, keepdims=True)
     return v_normals / np.where(norms > 1e-15, norms, 1.0)
 
@@ -131,21 +149,69 @@ def bl_prep_thickness_field(
         t_reach[idx_bis] = lo
 
     delta = np.maximum(np.minimum(delta_soll, eta_val * t_reach), 0.0)
-    adj: List[List[Tuple[int, float]]] = [[] for _ in range(n_verts)]
-    seen_edges: Set[Tuple[int, int]] = set()
-    for f in faces:
-        m = len(f)
-        for i in range(m):
-            u, v = int(f[i]), int(f[(i + 1) % m])
-            if u == v:
-                continue
-            key = (u, v) if u < v else (v, u)
-            if key not in seen_edges:
-                seen_edges.add(key)
-                cap = float(max_grad) * float(np.linalg.norm(pts[u] - pts[v]))
-                adj[u].append((v, cap))
-                adj[v].append((u, cap))
+    f_arr = faces if isinstance(faces, np.ndarray) else None
+    if f_arr is None:
+        try:
+            f_arr = np.asarray(faces, dtype=np.int64)
+        except ValueError:
+            f_arr = None
 
+    if f_arr is not None and f_arr.ndim == 2 and f_arr.shape[1] >= 3:
+        m_cols = f_arr.shape[1]
+        e_parts = [f_arr[:, [i, (i + 1) % m_cols]] for i in range(m_cols)]
+        edges_raw = np.vstack(e_parts).astype(np.int64, copy=False)
+        edges_raw = edges_raw[edges_raw[:, 0] != edges_raw[:, 1]]
+        if len(edges_raw) > 0:
+            edges_raw = np.sort(edges_raw, axis=1)
+            if n_verts < 1_000_000_000:
+                nv = np.int64(n_verts)
+                ukeys = np.unique(edges_raw[:, 0] * nv + edges_raw[:, 1])
+                eu, ev = ukeys // nv, ukeys % nv
+            else:
+                ue = np.unique(edges_raw, axis=0)
+                eu, ev = ue[:, 0], ue[:, 1]
+            caps = float(max_grad) * np.linalg.norm(pts[eu] - pts[ev], axis=1)
+        else:
+            eu = ev = np.empty(0, dtype=np.int64)
+            caps = np.empty(0, dtype=np.float64)
+    else:
+        seen_edges: Set[Tuple[int, int]] = set()
+        eu_list: List[int] = []
+        ev_list: List[int] = []
+        for f in faces:
+            m = len(f)
+            for i in range(m):
+                u, v = int(f[i]), int(f[(i + 1) % m])
+                if u == v:
+                    continue
+                key = (u, v) if u < v else (v, u)
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    eu_list.append(key[0])
+                    ev_list.append(key[1])
+        eu = np.asarray(eu_list, dtype=np.int64)
+        ev = np.asarray(ev_list, dtype=np.int64)
+        caps = float(max_grad) * np.linalg.norm(pts[eu] - pts[ev], axis=1) if len(eu) > 0 else np.empty(0, dtype=np.float64)
+
+    if len(eu) == 0:
+        return delta, t_reach
+
+    if n_verts > 2000:
+        try:
+            from scipy.sparse import csr_matrix as _csr_matrix
+            from scipy.sparse.csgraph import dijkstra as _csgraph_dijkstra
+            src = n_verts
+            v_ids = np.arange(n_verts, dtype=np.int64)
+            rows = np.concatenate([np.full(n_verts, src, dtype=np.int64), eu, ev])
+            cols = np.concatenate([v_ids, ev, eu])
+            weights = np.concatenate([delta, caps, caps])
+            dists = _csgraph_dijkstra(_csr_matrix((weights, (rows, cols)), shape=(n_verts + 1, n_verts + 1)), directed=True, indices=src)[:n_verts]
+            return np.minimum(delta, dists), t_reach
+        except ImportError:
+            pass
+    adj: List[List[Tuple[int, float]]] = [[] for _ in range(n_verts)]
+    for u, v, cap in zip(eu.tolist(), ev.tolist(), caps.tolist()):
+        adj[u].append((v, cap)); adj[v].append((u, cap))
     pq: List[Tuple[float, int]] = [(float(delta[i]), i) for i in range(n_verts)]
     heapq.heapify(pq)
     while pq:
@@ -155,8 +221,7 @@ def bl_prep_thickness_field(
         for v, cap in adj[u]:
             cand = d_u + cap
             if cand < delta[v] - 1e-15:
-                delta[v] = cand
-                heapq.heappush(pq, (cand, v))
+                delta[v] = cand; heapq.heappush(pq, (cand, v))
     return delta, t_reach
 
 
@@ -179,18 +244,26 @@ def solve_strand_growth_rates(
     else:
         short_mask = lengths <= (n * y1_val)
         y1_eff[short_mask] = np.maximum(lengths[short_mask], 0.0) / float(n)
-        for idx in np.where(~short_mask)[0]:
-            target, lo, hi = float(lengths[idx]), 1.0, 2.0
-            while y1_val * (hi ** n - 1.0) / (hi - 1.0) < target and hi < 1e6:
-                hi *= 2.0
+        long_mask = ~short_mask
+        if np.any(long_mask):
+            targets = lengths[long_mask]
+            lo = np.ones(len(targets), dtype=np.float64)
+            hi = np.full(len(targets), 2.0, dtype=np.float64)
+            while True:
+                grow = (y1_val * (hi ** n - 1.0) / (hi - 1.0) < targets) & (hi < 1e6)
+                if not np.any(grow):
+                    break
+                hi[grow] *= 2.0
+            n_f = float(n)
             for _ in range(60):
                 mid = 0.5 * (lo + hi)
-                s_val = y1_val * float(n) if (mid - 1.0 < 1e-12) else y1_val * (mid ** n - 1.0) / (mid - 1.0)
-                if s_val < target:
-                    lo = mid
-                else:
-                    hi = mid
-            growth[idx] = 0.5 * (lo + hi)
+                dm = mid - 1.0
+                safe_dm = np.where(dm < 1e-12, 1.0, dm)
+                s_val = np.where(dm < 1e-12, y1_val * n_f, y1_val * (mid ** n - 1.0) / safe_dm)
+                less = s_val < targets
+                lo = np.where(less, mid, lo)
+                hi = np.where(less, hi, mid)
+            growth[long_mask] = 0.5 * (lo + hi)
 
     return (float(growth[0]), float(y1_eff[0]), float(bl_scale[0])) if is_scalar else (growth, y1_eff, bl_scale)
 
@@ -243,78 +316,23 @@ def _strand_layer_positions(
         return coords
     diff = cap - foot
     lengths = np.linalg.norm(diff, axis=1)
-    dirs = diff / np.where(lengths > 1e-15, lengths, 1.0)[:, None]
-    cum_h = np.zeros((len(foot), n_layers), dtype=np.float64)
-    for k in range(1, n_layers):
-        cum_h[:, k] = cum_h[:, k - 1] + y1_eff * (growth ** (k - 1))
-        coords[:, k, :] = foot + np.where(lengths > 1e-15, np.minimum(cum_h[:, k], lengths), 0.0)[:, None] * dirs
+    safe_len = np.where(lengths > 1e-15, lengths, 1.0)
+    dirs = diff / safe_len[:, None]
+    ks = np.arange(n_layers - 1, dtype=np.float64)[None, :]
+    step_h = y1_eff[:, None] * (growth[:, None] ** ks)
+    cum_h = np.cumsum(step_h, axis=1)
+    t_vals = np.where(lengths[:, None] > 1e-15, np.minimum(cum_h, lengths[:, None]), 0.0)
+    coords[:, 1:, :] = foot[:, None, :] + t_vals[:, :, None] * dirs[:, None, :]
     return coords
 
 
 def _check_bl_stack_validity(
     all_pts: np.ndarray, cap_faces: List[np.ndarray], cap_to_strand: Dict[int, int], n_layers: int, base_off: int
 ) -> Tuple[bool, Set[int]]:
-    bad_strands: Set[int] = set()
-    for f_nodes in cap_faces:
-        m = len(f_nodes)
-        s_ids = [cap_to_strand[int(v)] for v in f_nodes]
-        for k in range(n_layers):
-            bot = [base_off + s * n_layers + k for s in s_ids]
-            top = [int(f_nodes[idx]) if k == n_layers - 1 else (base_off + s_ids[idx] * n_layers + k + 1) for idx in range(m)]
-            for j in range(1, m - 1):
-                wedge = [bot[0], bot[j + 1], bot[j], top[0], top[j + 1], top[j]]
-                bound = compute_prism_jacobian_bound(all_pts, wedge)
-                p0, p1, p2, q0, q1, q2 = (all_pts[idx] for idx in wedge)
-                if not np.isfinite(bound) or bound <= 1e-9 or any(
-                    float(np.dot(b - a, np.cross(c - a, d - a))) <= 1e-18
-                    for a, b, c, d in ((p0, p1, p2, q0), (p1, p2, q0, q1), (p2, q0, q1, q2))
-                ):
-                    bad_strands.update(s_ids)
-                    break
-            if bad_strands and s_ids[0] in bad_strands:
-                break
-    return len(bad_strands) == 0, bad_strands
-
-
-def _compute_fvm_metrics(
-    sf: np.ndarray, cf: np.ndarray, cell_cc: np.ndarray, owner: np.ndarray, neighbour: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    n_faces = len(sf)
-    delta_f, k_f = np.zeros((n_faces, 3), dtype=np.float64), np.zeros((n_faces, 3), dtype=np.float64)
-    non_ortho, skewness = np.zeros(n_faces, dtype=np.float64), np.zeros(n_faces, dtype=np.float64)
-    stab_mask = np.zeros(n_faces, dtype=np.int32)
-
-    int_mask = neighbour >= 0
-    if np.any(int_mask):
-        idx_i = np.where(int_mask)[0]
-        ow_i, nb_i, s_i = owner[idx_i], neighbour[idx_i], sf[idx_i]
-        df = cell_cc[nb_i] - cell_cc[ow_i]
-        sf_dot_df = np.einsum("ij,ij->i", s_i, df)
-        valid = sf_dot_df > 1e-15
-        delta = np.where(valid[:, None], df * (np.einsum("ij,ij->i", s_i, s_i) / np.where(valid, sf_dot_df, 1.0))[:, None], s_i)
-        delta_f[idx_i], k_f[idx_i] = delta, np.where(valid[:, None], s_i - delta, 0.0)
-
-        s_norm, df_norm = np.linalg.norm(s_i, axis=1), np.linalg.norm(df, axis=1)
-        theta = np.degrees(np.arccos(np.clip(sf_dot_df / np.maximum(s_norm * df_norm, 1e-30), -1.0, 1.0)))
-        non_ortho[idx_i] = np.where((s_norm > 1e-15) & (df_norm > 1e-15), theta, 0.0)
-
-        nf = s_i / np.maximum(s_norm, 1e-30)[:, None]
-        df_dot_nf = np.einsum("ij,ij->i", df, nf)
-        t_proj = np.einsum("ij,ij->i", cf[idx_i] - cell_cc[ow_i], nf) / np.where(np.abs(df_dot_nf) > 1e-15, df_dot_nf, 1.0)
-        skew = np.linalg.norm(cf[idx_i] - (cell_cc[ow_i] + df * t_proj[:, None]), axis=1) / np.maximum(df_norm, 1e-30)
-        skew = np.where((np.abs(df_dot_nf) > 1e-15) & (df_norm > 1e-15), skew, 0.0)
-        skewness[idx_i] = skew
-
-        mask_i = np.zeros(len(idx_i), dtype=np.int32)
-        mask_i[(theta >= 40.0) | (skew >= 0.4)] = 1
-        mask_i[(theta >= 65.0) | (skew >= 0.7)] = 2
-        mask_i[(theta >= 75.0) | (skew >= 1.0) | (~valid)] = 3
-        stab_mask[idx_i] = mask_i
-
-    bnd_mask = ~int_mask
-    if np.any(bnd_mask):
-        delta_f[bnd_mask] = cf[bnd_mask] - cell_cc[owner[bnd_mask]]
-    return delta_f, k_f, non_ortho, skewness, stab_mask
+    wedges, w_fids = _precompute_bl_wedges(cap_faces, cap_to_strand, n_layers, base_off)
+    cap_face_strands = [[cap_to_strand[int(v)] for v in fn] for fn in cap_faces]
+    ok, bad, _ = _check_bl_stack_validity_vec(all_pts, wedges, w_fids, cap_face_strands)
+    return ok, bad
 
 
 def generate_conformal_bl_strategy_c(
@@ -337,7 +355,7 @@ def generate_conformal_bl_strategy_c(
         raise ValueError(f"wall_patch '{wall_patch}' has zero faces.")
 
     core_faces = _extract_mesh_faces(core_mesh)
-    core_pts = np.array(core_mesh.points, dtype=np.float64, copy=True)
+    core_pts = np.asarray(core_mesh.points, dtype=np.float64)
     n_core_pts, n_core_cells = len(core_pts), core_mesh.num_cells
     cap_faces = [core_faces[fi] for fi in range(w_start, w_start + w_count)]
     cap_core_owners = [int(core_mesh.owner[fi]) for fi in range(w_start, w_start + w_count)]
@@ -394,10 +412,14 @@ def generate_conformal_bl_strategy_c(
     foot = _project_to_sdf_constrained(cap_pos, wall_sdf_fn, constraint_bases)
     delta_target = _target_thickness(y1, growth_rate, n_layers)
 
+    wedges, wedge_face_ids = _precompute_bl_wedges(cap_faces, cap_to_strand, n_layers, n_core_pts)
+    cap_face_strands = [[cap_to_strand[int(v)] for v in fn] for fn in cap_faces]
     all_pts = np.zeros((n_core_pts + n_strands * n_layers, 3), dtype=np.float64)
     all_pts[:n_core_pts] = core_pts
     growth = np.ones(n_strands, dtype=np.float64)
     bl_scale = np.ones(n_strands, dtype=np.float32)
+    y1_eff = np.full(n_strands, y1, dtype=np.float64)
+    last_min_bound = -1.0
 
     for outer_it in range(3):
         valid, bad_strands = False, set()
@@ -405,7 +427,9 @@ def generate_conformal_bl_strategy_c(
             lengths = np.linalg.norm(cap_pos - foot, axis=1)
             growth, y1_eff, bl_scale = solve_strand_growth_rates(lengths, y1, n_layers, delta_target)
             all_pts[n_core_pts:] = _strand_layer_positions(foot, cap_pos, growth, y1_eff, n_layers).reshape(-1, 3)
-            valid, bad_strands = _check_bl_stack_validity(all_pts, cap_faces, cap_to_strand, n_layers, n_core_pts)
+            valid, bad_strands, last_min_bound = _check_bl_stack_validity_vec(
+                all_pts, wedges, wedge_face_ids, cap_face_strands
+            )
             if valid or inner_it == 5:
                 break
             relax_set = set(bad_strands)
@@ -418,8 +442,9 @@ def generate_conformal_bl_strategy_c(
                     continue
                 disp = 0.5 * (np.mean(foot[list(strand_adj[s])], axis=0) - foot[s])
                 nw = g_wall[s]
-                if float(np.linalg.norm(nw)) > 1e-12:
-                    nw = nw / float(np.linalg.norm(nw))
+                n_len = float(np.linalg.norm(nw))
+                if n_len > 1e-12:
+                    nw = nw / n_len
                     disp -= float(np.dot(disp, nw)) * nw
                 if s in constraint_bases:
                     disp -= constraint_bases[s] @ (constraint_bases[s].T @ disp)
@@ -481,19 +506,31 @@ def generate_conformal_bl_strategy_c(
             if ia > ib:
                 ia, ua, va, ib, ub, vb = ib, ub, vb, ia, ua, va
             for k in range(n_layers):
-                int_entries.append((_bl_cell(ia, k), _bl_cell(ib, k), np.array([_nid(ua, k), _nid(ua, k + 1), _nid(va, k + 1), _nid(va, k)], dtype=np.int64)))
+                quad = (_nid(ua, k), _nid(ua, k + 1), _nid(va, k + 1), _nid(va, k))
+                for f_sub in _split_nonplanar_quad(all_pts, quad):
+                    int_entries.append((_bl_cell(ia, k), _bl_cell(ib, k), f_sub))
         else:
             plist = patch_faces.setdefault(ff_edge_patch.get(ekey, "sides"), [])
             for i_s, us, vs in entries:
                 for k in range(n_layers):
-                    plist.append((_bl_cell(i_s, k), np.array([_nid(us, k), _nid(us, k + 1), _nid(vs, k + 1), _nid(vs, k)], dtype=np.int64)))
+                    quad = (_nid(us, k), _nid(us, k + 1), _nid(vs, k + 1), _nid(vs, k))
+                    for f_sub in _split_nonplanar_quad(all_pts, quad):
+                        plist.append((_bl_cell(i_s, k), f_sub))
 
-    int_entries.sort(key=lambda item: (item[0], item[1]))
-    all_face_list = [item[2] for item in int_entries]
-    owner_list = [item[0] for item in int_entries]
-    neighbour_list = [item[1] for item in int_entries]
+    n_int_entries = len(int_entries)
+    if n_int_entries > 1:
+        ow_i_arr = np.fromiter((item[0] for item in int_entries), dtype=np.int64, count=n_int_entries)
+        nb_i_arr = np.fromiter((item[1] for item in int_entries), dtype=np.int64, count=n_int_entries)
+        perm = np.lexsort((nb_i_arr, ow_i_arr))
+        all_face_list = [int_entries[idx][2] for idx in perm.tolist()]
+        owner_list = ow_i_arr[perm].tolist()
+        neighbour_list = nb_i_arr[perm].tolist()
+    else:
+        all_face_list = [item[2] for item in int_entries]
+        owner_list = [item[0] for item in int_entries]
+        neighbour_list = [item[1] for item in int_entries]
     boundaries: Dict[str, Tuple[int, int]] = {}
-    cursor = len(int_entries)
+    cursor = n_int_entries
     for pname, plist in patch_faces.items():
         if not plist:
             continue
@@ -512,17 +549,24 @@ def generate_conformal_bl_strategy_c(
     np.cumsum([len(c) for c in all_cells], out=cell_offsets[1:])
     cell_nodes = np.concatenate([np.asarray(c, dtype=np.int64) for c in all_cells]) if cell_offsets[-1] > 0 else np.empty(0, dtype=np.int64)
 
-    sf, cf, cell_vol, cell_cc = recompute_geometry_from_nodes(all_pts, face_offsets, face_nodes, owner_arr, neighbour_arr, n_total_cells)
+    sf, cf, cell_vol, cell_cc = _recompute_geometry_vec(all_pts, face_offsets, face_nodes, owner_arr, neighbour_arr, n_total_cells)
     delta_f, k_f, non_ortho, skewness, stab_mask = _compute_fvm_metrics(sf, cf, cell_cc, owner_arr, neighbour_arr)
 
     aspect_ratio = np.ones(n_total_cells, dtype=np.float64)
-    for ci in range(n_total_cells):
-        cn = cell_nodes[int(cell_offsets[ci]) : int(cell_offsets[ci + 1])]
-        if len(cn) > 0:
-            sp = np.max(all_pts[cn], axis=0) - np.min(all_pts[cn], axis=0)
-            vsp = sp[sp > 1e-12]
-            if len(vsp) >= 2:
-                aspect_ratio[ci] = max(1.0, float(np.max(vsp) / max(float(np.min(vsp)), 1e-15)))
+    non_empty_c = np.flatnonzero(cell_offsets[1:] > cell_offsets[:-1])
+    if len(non_empty_c) > 0 and len(cell_nodes) > 0:
+        c_pts = all_pts[cell_nodes]
+        starts_c = cell_offsets[non_empty_c]
+        c_min = np.minimum.reduceat(c_pts, starts_c, axis=0)
+        c_max = np.maximum.reduceat(c_pts, starts_c, axis=0)
+        spans = c_max - c_min
+        pos_spans = np.where(spans > 1e-12, spans, np.nan)
+        n_valid = np.sum(spans > 1e-12, axis=1)
+        ok = n_valid >= 2
+        if np.any(ok):
+            s_max = np.nanmax(pos_spans[ok], axis=1)
+            s_min = np.maximum(np.nanmin(pos_spans[ok], axis=1), 1e-15)
+            aspect_ratio[non_empty_c[ok]] = np.maximum(1.0, s_max / s_min)
 
     bl_scale_cell = np.ones(n_total_cells, dtype=np.float32)
     if bl_cell_scales:

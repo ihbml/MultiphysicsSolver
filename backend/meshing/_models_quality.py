@@ -37,6 +37,138 @@ class MeshQualityReport:
     j_ens_min: float = 1.0
     j_ens_mean: float = 1.0
     inverted_pyramids: int = 0
+    ortho_quality_min: float = 1.0
+    ortho_quality_p01: float = 1.0
+    ortho_quality_mean: float = 1.0
+    volume_change_ratio_max: float = 1.0
+    volume_change_ratio_mean: float = 1.0
+
+
+def compute_orthogonal_quality(mesh: "UnstructuredMesh") -> np.ndarray:
+    """Compute Ansys-Fluent per-cell Orthogonal Quality (vectorized, zero per-cell lists).
+
+    For cell P and incident face f with outward S_f^{(P)}, centroid x_f, cell centroid x_P:
+    c1 = dot(S_f^{(P)}, x_f - x_P) / (||S_f|| ||x_f - x_P||), and on internal faces
+    c2 = dot(S_f, x_N - x_P) / (||S_f|| ||x_N - x_P||), clamped to [-1, 1].
+    Cell orthogonal quality is min_f min(c1, c2); degenerate vectors give 0.0.
+    """
+    n_cells, n_faces = mesh.num_cells, mesh.num_faces
+    if n_cells == 0:
+        return np.empty(0, dtype=np.float64)
+    if n_faces == 0:
+        return np.zeros(n_cells, dtype=np.float64)
+
+    owner = np.asarray(mesh.owner, dtype=np.int64)
+    neighbour = np.asarray(mesh.neighbour, dtype=np.int64)
+    sf = np.asarray(mesh.face_areas, dtype=np.float64)
+    cf = np.asarray(mesh.face_centres, dtype=np.float64)
+    cc = np.asarray(mesh.cell_centres, dtype=np.float64)
+    sf_norm = np.linalg.norm(sf, axis=1)
+    oq = np.ones(n_cells, dtype=np.float64)
+    has_face = np.zeros(n_cells, dtype=bool)
+
+    def _safe_cos(a: np.ndarray, a_n: np.ndarray, b: np.ndarray) -> np.ndarray:
+        den = a_n * np.linalg.norm(b, axis=1)
+        ok = den > 1e-30
+        out = np.where(ok, np.einsum("ij,ij->i", a, b) / np.where(ok, den, 1.0), 0.0)
+        return np.clip(out, -1.0, 1.0)
+
+    valid_ow = (owner >= 0) & (owner < n_cells)
+    if np.any(valid_ow):
+        ow_idx = owner[valid_ow]
+        c1_o = _safe_cos(sf[valid_ow], sf_norm[valid_ow], cf[valid_ow] - cc[ow_idx])
+        np.minimum.at(oq, ow_idx, c1_o)
+        has_face[ow_idx] = True
+
+    int_mask = valid_ow & (neighbour >= 0) & (neighbour < n_cells)
+    if np.any(int_mask):
+        ow_i, nb_i = owner[int_mask], neighbour[int_mask]
+        sf_i, sf_ni = sf[int_mask], sf_norm[int_mask]
+        c1_n = _safe_cos(-sf_i, sf_ni, cf[int_mask] - cc[nb_i])
+        c2 = _safe_cos(sf_i, sf_ni, cc[nb_i] - cc[ow_i])
+        np.minimum.at(oq, nb_i, c1_n)
+        np.minimum.at(oq, ow_i, c2)
+        np.minimum.at(oq, nb_i, c2)
+        has_face[nb_i] = True
+
+    oq[~has_face] = 0.0
+    return oq
+
+
+def compute_fluent_quality_metrics(mesh: "UnstructuredMesh") -> Dict[str, Any]:
+    """Compute vectorized Ansys-Fluent quality summary without per-cell Python lists."""
+    n_cells = mesh.num_cells
+    if n_cells == 0:
+        return {
+            "orthogonal_quality": {"min": 0.0, "p01": 0.0, "mean": 0.0},
+            "skewness": {"max": 0.0, "p99": 0.0, "mean": 0.0},
+            "non_orthogonality_deg": {"max": 0.0, "p99": 0.0, "mean": 0.0},
+            "aspect_ratio": {"max": 1.0, "p99": 1.0, "mean": 1.0},
+            "volume_change_ratio": {"max": 1.0, "p99": 1.0, "mean": 1.0},
+            "ortho_quality_min": 0.0, "ortho_quality_p01": 0.0, "ortho_quality_mean": 0.0,
+            "skewness_max": 0.0, "skewness_mean": 0.0,
+            "non_orthogonality_deg_max": 0.0, "non_orthogonality_deg_mean": 0.0,
+            "aspect_ratio_max": 1.0, "aspect_ratio_mean": 1.0,
+            "volume_change_ratio_max": 1.0, "volume_change_ratio_mean": 1.0,
+        }
+
+    oq = compute_orthogonal_quality(mesh)
+    oq_min, oq_p01, oq_mean = float(np.min(oq)), float(np.percentile(oq, 1.0)), float(np.mean(oq))
+    owner = np.asarray(mesh.owner, dtype=np.int64)
+    neighbour = np.asarray(mesh.neighbour, dtype=np.int64)
+    sf, cf = np.asarray(mesh.face_areas, dtype=np.float64), np.asarray(mesh.face_centres, dtype=np.float64)
+    cc, cv = np.asarray(mesh.cell_centres, dtype=np.float64), np.asarray(mesh.cell_volumes, dtype=np.float64)
+
+    int_mask = (owner >= 0) & (owner < n_cells) & (neighbour >= 0) & (neighbour < n_cells)
+    if np.any(int_mask):
+        ow_i, nb_i = owner[int_mask], neighbour[int_mask]
+        sf_i, cf_i, d_pn = sf[int_mask], cf[int_mask], cc[nb_i] - cc[ow_i]
+        sf_n, d_n = np.linalg.norm(sf_i, axis=1), np.linalg.norm(d_pn, axis=1)
+        safe = (sf_n * d_n) > 1e-30
+        cos_a = np.where(safe, np.einsum("ij,ij->i", sf_i, d_pn) / np.where(safe, sf_n * d_n, 1.0), 1.0)
+        non_ortho = np.degrees(np.arccos(np.clip(cos_a, -1.0, 1.0)))
+        nf = sf_i / np.where(sf_n > 1e-30, sf_n, 1.0)[:, None]
+        d_dot_n = np.einsum("ij,ij->i", d_pn, nf)
+        vs = (np.abs(d_dot_n) > 1e-15) & (d_n > 1e-15)
+        t_p = np.einsum("ij,ij->i", cf_i - cc[ow_i], nf) / np.where(vs, d_dot_n, 1.0)
+        skew = np.where(vs, np.linalg.norm(cf_i - (cc[ow_i] + d_pn * t_p[:, None]), axis=1) / np.where(d_n > 1e-15, d_n, 1.0), 0.0)
+        vp, vn = np.abs(cv[ow_i]), np.abs(cv[nb_i])
+        v_rat = np.maximum(vp, vn) / np.maximum(np.minimum(vp, vn), 1e-30)
+        no_max, no_p99, no_mean = float(np.max(non_ortho)), float(np.percentile(non_ortho, 99.0)), float(np.mean(non_ortho))
+        sk_max, sk_p99, sk_mean = float(np.max(skew)), float(np.percentile(skew, 99.0)), float(np.mean(skew))
+        vr_max, vr_p99, vr_mean = float(np.max(v_rat)), float(np.percentile(v_rat, 99.0)), float(np.mean(v_rat))
+    else:
+        no_max = no_p99 = no_mean = sk_max = sk_p99 = sk_mean = 0.0
+        vr_max = vr_p99 = vr_mean = 1.0
+
+    emap_ar = (mesh.error_map or {}).get("aspect_ratio")
+    if emap_ar is not None and len(emap_ar) == n_cells:
+        ar = np.asarray(emap_ar, dtype=np.float64)
+    else:
+        max_d, min_d = np.zeros(n_cells, dtype=np.float64), np.full(n_cells, np.inf, dtype=np.float64)
+        valid_ow = (owner >= 0) & (owner < n_cells)
+        if np.any(valid_ow):
+            do = np.linalg.norm(cf[valid_ow] - cc[owner[valid_ow]], axis=1)
+            np.maximum.at(max_d, owner[valid_ow], do); np.minimum.at(min_d, owner[valid_ow], do)
+        if np.any(int_mask):
+            dn = np.linalg.norm(cf[int_mask] - cc[neighbour[int_mask]], axis=1)
+            np.maximum.at(max_d, neighbour[int_mask], dn); np.minimum.at(min_d, neighbour[int_mask], dn)
+        ok_ar = np.isfinite(min_d) & (min_d > 1e-30) & (max_d > 0.0)
+        ar = np.where(ok_ar, np.maximum(1.0, max_d / np.where(ok_ar, min_d, 1.0)), 1.0)
+    ar_max, ar_p99, ar_mean = float(np.max(ar)), float(np.percentile(ar, 99.0)), float(np.mean(ar))
+
+    return {
+        "orthogonal_quality": {"min": oq_min, "p01": oq_p01, "mean": oq_mean},
+        "skewness": {"max": sk_max, "p99": sk_p99, "mean": sk_mean},
+        "non_orthogonality_deg": {"max": no_max, "p99": no_p99, "mean": no_mean},
+        "aspect_ratio": {"max": ar_max, "p99": ar_p99, "mean": ar_mean},
+        "volume_change_ratio": {"max": vr_max, "p99": vr_p99, "mean": vr_mean},
+        "ortho_quality_min": oq_min, "ortho_quality_p01": oq_p01, "ortho_quality_mean": oq_mean,
+        "skewness_max": sk_max, "skewness_mean": sk_mean,
+        "non_orthogonality_deg_max": no_max, "non_orthogonality_deg_mean": no_mean,
+        "aspect_ratio_max": ar_max, "aspect_ratio_mean": ar_mean,
+        "volume_change_ratio_max": vr_max, "volume_change_ratio_mean": vr_mean,
+    }
 
 
 def compute_nodal_scaled_jacobian(

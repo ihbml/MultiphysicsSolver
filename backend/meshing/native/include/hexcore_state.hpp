@@ -17,12 +17,16 @@ inline constexpr uint8_t kFlagFolded   = 4;
 struct OctreeNode {
   Vec3 bmin;
   Vec3 bmax;
-  int64_t first_child = -1;
-  int64_t cell_index = -1;
+  union {
+    int64_t first_child;
+    int64_t cell_index;
+  };
   int32_t level = 0;
   int16_t region = 0;
   uint8_t is_leaf = 1;
   uint8_t is_active = 0;
+
+  OctreeNode() noexcept : first_child(-1) {}
 
   inline Vec3 center() const noexcept { return (bmin + bmax) * 0.5; }
   inline Vec3 size() const noexcept { return bmax - bmin; }
@@ -31,11 +35,11 @@ struct OctreeNode {
     return s.x * s.y * s.z;
   }
 };
-static_assert(sizeof(OctreeNode) <= 80, "OctreeNode must remain compact (<= 80 bytes)");
+static_assert(sizeof(OctreeNode) == 64, "OctreeNode must fit in a single 64-byte cache line");
 
 class ChunkedNodePool {
  public:
-  static constexpr size_t kChunkShift = 16;  // 65,536 nodes/chunk (~4.7 MB)
+  static constexpr size_t kChunkShift = 14;  // 16,384 nodes/chunk (exact 1.0 MB)
   static constexpr size_t kChunkSize = size_t{1} << kChunkShift;
   static constexpr size_t kChunkMask = kChunkSize - 1;
 
@@ -51,7 +55,7 @@ class ChunkedNodePool {
   void resize(size_t new_size) {
     const size_t needed_chunks = (new_size == 0) ? 0 : (((new_size - 1) >> kChunkShift) + 1);
     while (chunks_.size() < needed_chunks) {
-      chunks_.push_back(std::make_unique<OctreeNode[]>(kChunkSize));
+      chunks_.push_back(std::make_unique_for_overwrite<OctreeNode[]>(kChunkSize));
     }
     size_ = new_size;
   }

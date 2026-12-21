@@ -1080,6 +1080,48 @@ Dahinter stehen drei strikt getrennte Schichten:
   4. **CHT-Leckage-Schutz:** Harmonische Flächen-Interpolation von $\lambda(\bar{\gamma})$ inkl. exakter Ableitung + automatischer **Péclet-Leckage-Wächter** ($\max_{\bar{\gamma} < 0{,}05} |\mathbf{u}|/U_{\text{in}} < 10^{-3}$).
   5. **Phase-4B/4C-Ausbau:** Parametrisierbares Heaviside-$\eta$ schon ab 4A für spätere **3-Feld-Robust-Projektion** ($\bar{\gamma}^e, \bar{\gamma}^i, \bar{\gamma}^d$), virtuelles Konnektivitäts-Diffusionsfeld (Anti-Insel/Tasche), Brinkman-$k\text{-}\omega$-SST-Penalisierung ($k\to 0, \omega\to\omega_{\text{wall}}$) & Grenzflächen-Indikator ($\|\nabla\tilde{\gamma}\|_2$ / Level-Set $\psi = 0$).
 
+---
+
+## 19. Quality-of-Life (CAD-Ops & Native LLM/MCP), Mesher-Fluent-Parität & Performance-Programm (Stand: 2026-12-21)
+
+### 19.1 Verbindliche Hardware- & Benchmark-Leitplanke (Parallelbetrieb zu Ansys Fluent)
+* **Striktes Ressourcen-Limit:** Alle lokalen Tests, Mesher-Benchmarks und Fluent-Vergleichsläufe laufen ohne HPC-Cluster unter einem harten Limit von **$\le 12$ CPU-Kernen** (Standard `OMP_NUM_THREADS=8`, konfigurierbar via `CFD_MAX_THREADS`) und knappem RAM-Budget (**`< 4–6 GB` Peak-RSS**, konfigurierbar via `CFD_MAX_RAM_MB`) im `hardware_autotuner.py` und in `MeshEngine`.
+* **Anti-Cheating-Vertrag für Mesher- & Solver-Optimierungen:** Geschwindigkeits- und RAM-Verbesserungen werden ausschließlich bei **gleicher oder höherer Zellzahl**, voller Geometrie-Treue und vollständiger Einhaltung aller FVM-Invarianten [`INVARIANTS.md`](INVARIANTS.md) (`I-01`..`I-11`), `compute_polynomial_exactness` (`P0`..`P4`) sowie bit-identischer Thread-Deterministik (`1T == 8T`) gewertet.
+
+### 19.2 Mesher-Optimierung: Ansys-Fluent-Qualitätsparität, Speed & RAM-Effizienz
+* **Live-Messbefund vom 2026-12-21 (`.prt`-Parser-Test):**
+  * `PRTParser` (`SPLMSSTR` + ISO-14306 JT v9.4) lädt `TestCAD.prt` in `1,7 ms` (`6,53 nm` Fehler vs. STL), `BladeFullRev1CFD.prt` (11 wasserdichte Körper) in `63,4 ms` und `BladeRev1CFD.prt` (18 Körper, 17/18 wasserdicht) in `74,4 ms`.
+  * **Aufgedeckter Flaschenhals & Bug in `backend/geometry/audit/surface_auditor.py`:** `CADGeometryEngine.load() + audit()` dauerte `5,36 s` (`BladeFullRev1CFD.prt`) bzw. `6,15 s` (`BladeRev1CFD.prt`) wegen eines $\mathcal{O}(N^2)$ Pure-Python-Möller-Self-Intersection-Tests (`max_faces_self_intersection = 5000`); außerdem blieb `AuditReport.surface_area == 0.0`. Fix: BVH-/vektorisierte AABB-Broad-Phase (`< 10 ms`) + exakte Flächensumme.
+* **Ziel-Metriken für Fluent-Qualitätsparität (Mosaic / Poly-Hexcore):**
+  * **Min. Orthogonal Quality:** `>= 0.15` (Ziel `>= 0.25`, Mittelwert `>= 0.90` auf Hexcore), **0** invertierte/gefaltete Flächen, **0** negative Zellvolumina (`I-02`).
+  * **Max. Skewness:** `< 0.85` (Ziel `< 0.70`), **Max. Non-Orthogonality:** `< 65°` (Ziel `< 55°`, Mittelwert `< 10°`), glatte 2:1-Übergänge und positive quadratische Prismen-Jacobi-Determinanten in Strategie-C-BL.
+  * **Speed & RAM bei gleicher Zellzahl:** `/arch:AVX2` (bei striktem `/fp:precise`), kompaktere `HexcoreState`-Strukturen (sofortige Freigabe transienter Pass-Puffer, Vermeidung doppelter `RawQuad`/Python-NumPy-Kopien, Ziel `< 600–900 B/Zelle` End-to-End-Peak-RSS), schnellerer BVH in `sdf_engine.cpp` und konforme Qualitätsglättung in `snap.cpp`/`geometry.cpp`/`small_cell_merge.cpp`.
+
+### 19.3 CAD Quality-of-Life (`backend/geometry/ops/` + IPC & Frontend Paket 3.B)
+1. **3D-Fluid-Volumenextraktion (`geometry.extract_volume`):**
+   * *Außenströmung (Enclosure):* Parametrische Box, Zylinder oder Rotationssektor ($\Omega_{\text{farfield}} \setminus \Omega_{\text{solid}}$) mit automatischen Patches (`inlet`, `outlet`, `sides`/`symmetry`, `wall`).
+   * *Innenströmung (Internal Volume + Auto-Capping):* Erkennung offener Rand-Loops an Flanschen/Rohrenden, automatisches planares Capping (`inlet`/`outlet`) + Floodfill / Generalized-Winding-Number ab Saatpunkt.
+2. **Körper- & Flächen-Aufspaltung (`geometry.split_bodies`, `geometry.split_faces`):**
+   * Multi-Body-Zerlegung (z. B. 11/18 Körper aus `.prt`/`.stp`) inkl. Filter für offene Sheet-/Konstruktionskörper.
+   * Ebenen-Schnitt (*Plane Split* / Symmetrie-Halbschnitt) und automatische Knickwinkel-Patch-Segmentierung (`feature_angle_deg`).
+3. **Frontend-Kontrakt Paket 3.B (v0.3.0):** Rückwärtskompatible Erweiterung von `schema.get` (`tab`, `group`, `support_status`, `param_eq`/`param_in`/`param_bool_true`) und `geometry.patches.update` / `case.generate` um `spatial_rule_dsl` sowie Per-Patch-Thermal-/Shell-Conduction-Payloads.
+
+### 19.4 Native, modellagnostische LLM-/Agent-Verknüpfung (`backend/mcp_server.py`)
+* **Nativer MCP-Server + JSON-Tool-Schema** direkt über `IPCService` (nutzbar mit lokalen LLMs wie Ollama/llama.cpp sowie Gemini/Claude/OpenAI und optional direkt aus dem Rust-Cockpit über `assistant.*`-Endpunkte).
+* Exponierte Tools: CAD-Import/Audit/Volumenextraktion/Split, `GLOBE`-Preview, Meshing & Qualitätsprüfung, Physik-Setup & `spatial_rule_dsl`, Validierung, Solver-Start (mit erzwungenem Core-/RAM-Cap) und Ergebnisabfrage.
+* **Eingebaute Leitplanken:** Strikte SI-Einheitenprüfung, `ModuleRegistry`-Validierung, `Dry-Run`-Planvorschau und Ressourcen-Caps (`max_cores <= 12`, `max_ram_mb`).
+
+### 19.5 Performance-Programm & Fluent-Head-to-Head-Benchmarks ($\le 12$ Cores)
+* **Solver-Hebel nach dem Mesher-Sprint:** Zero-Allocation-Scratch-Pools, Lagged-Overwrite-Schedule (RAM-Reduktion), persistenter Native-Mesh/Solver-Handle ohne wiederholten C-ABI-Rebuild, AVX2-Branchless-`regular_faces`-Kernel und $\mathcal{H}^2$-Grobgitter-Preconditioner (`GPU_NeuralH2_Precond_2605.13343v3.pdf`).
+* **Geplante Fluent-Vergleichsbenchmarks (8–12 Cores, `< 4–6 GB` RAM):**
+  1. Kanal/Krümmer bzw. Backward-Facing Step (`pitzDaily`): $\Delta p$, Rückströmzone, Zeit/Iter bei identischem Residuum ($10^{-6}$).
+  2. CHT-Kühlkanal (Fluid + Solid): $T_w$, Wärmebilanz, $y^+$.
+  3. Reale CAD-Geometrie (`BladeFullRev1CFD.prt` / `.stp`): Import $\to$ Volumenextraktion $\to$ Vernetzung $\to$ `k-omega SST`, Vergleich von Mesh-Qualität, Durchsatz, Druckverlust, Kräften und Gesamtlaufzeit.
+
+### 19.6 Verbindlicher Branch-Vertrag (`optimization` vs. `main`)
+* **Branch `optimization`:** Sämtliche Performance-, Mesher- und Solver-Optimierungen (inkl. Benchmark-Harness [`tools/mesher_fluent_bench.py`](tools/mesher_fluent_bench.py), C++20/AVX2-Tuning, RAM-Reduktion, `SurfaceAuditor`-BVH & Ressourcen-Guards) werden zunächst isoliert auf dem Branch `optimization` committet, gepusht und gegen den Anti-Cheating-Vertrag (`§19.1`, `OMP_NUM_THREADS=8`, `≤ 12 Cores`, `I-01..I-11`, `1T == 8T`) abgenommen, bevor sie in `main` gemergt werden.
+* **Branch `main`:** Bleibt stabil für Produktiv-Integrationen sowie Frontend-IPC-/Schema-Verträge (Paket 3.B / 3.C) ohne Vermischung mit laufenden Performance-Umbauten.
+
 
 
 

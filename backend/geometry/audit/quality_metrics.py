@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Set, Tuple
+from typing import List, Optional, Set, Tuple
 import numpy as np
 
 from backend.geometry.models import SurfaceMesh
@@ -18,6 +18,41 @@ class QualityMetrics:
     """Evaluates geometric quality metrics matching OpenFOAM surfaceCheck utility."""
 
     @staticmethod
+    def compute_triangle_areas(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
+        """Compute exact Euclidean area for every triangle face (vectorized)."""
+        if len(faces) == 0 or len(vertices) == 0:
+            return np.empty(0, dtype=np.float64)
+        v0 = vertices[faces[:, 0]]
+        v1 = vertices[faces[:, 1]]
+        v2 = vertices[faces[:, 2]]
+        return 0.5 * np.linalg.norm(np.cross(v1 - v0, v2 - v0), axis=1)
+
+    @staticmethod
+    def compute_surface_area(mesh: SurfaceMesh) -> float:
+        """Compute exact total triangle surface area of a SurfaceMesh in square metres."""
+        if len(mesh.faces) == 0 or len(mesh.vertices) == 0:
+            return 0.0
+        return float(np.sum(QualityMetrics.compute_triangle_areas(mesh.vertices, mesh.faces)))
+
+    @staticmethod
+    def _unique_undirected_edges(faces: np.ndarray, n_verts: int) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+        """Extract unique sorted undirected edges (E, 2) int32 and optional int64 keys."""
+        if len(faces) == 0:
+            return np.empty((0, 2), dtype=np.int32), np.empty(0, dtype=np.int64)
+        edges = np.vstack((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
+        edges = np.sort(edges, axis=1)
+        if 0 < n_verts < 1_000_000_000:
+            nv = np.int64(n_verts)
+            keys = edges[:, 0].astype(np.int64) * nv + edges[:, 1].astype(np.int64)
+            ukeys = np.unique(keys)
+            u_edges = np.empty((len(ukeys), 2), dtype=np.int32)
+            u_edges[:, 0] = (ukeys // nv).astype(np.int32)
+            u_edges[:, 1] = (ukeys % nv).astype(np.int32)
+            return u_edges, ukeys
+        u_edges = np.unique(edges, axis=0).astype(np.int32)
+        return u_edges, None
+
+    @staticmethod
     def compute_edge_lengths(mesh: SurfaceMesh) -> Tuple[np.ndarray, float, float, float]:
         """Compute Euclidean lengths of all unique mesh edges.
 
@@ -27,26 +62,26 @@ class QualityMetrics:
         if len(mesh.faces) == 0:
             return np.empty(0, dtype=np.float64), 0.0, 0.0, 0.0
 
-        # Extract unique edges
-        unique_edges: Set[Tuple[int, int]] = set()
-        for f in mesh.faces:
-            for i in range(3):
-                u, v = int(f[i]), int(f[(i + 1) % 3])
-                unique_edges.add((min(u, v), max(u, v)))
+        edge_array, _ = QualityMetrics._unique_undirected_edges(mesh.faces, len(mesh.vertices))
+        if len(edge_array) == 0:
+            return np.empty(0, dtype=np.float64), 0.0, 0.0, 0.0
 
-        edge_array = np.array(list(unique_edges), dtype=np.int32)
         v0 = mesh.vertices[edge_array[:, 0]]
         v1 = mesh.vertices[edge_array[:, 1]]
         lengths = np.linalg.norm(v1 - v0, axis=1)
 
-        min_len = float(np.min(lengths)) if len(lengths) > 0 else 0.0
-        max_len = float(np.max(lengths)) if len(lengths) > 0 else 0.0
-        avg_len = float(np.mean(lengths)) if len(lengths) > 0 else 0.0
+        min_len = float(np.min(lengths))
+        max_len = float(np.max(lengths))
+        avg_len = float(np.mean(lengths))
 
         return lengths, min_len, max_len, avg_len
 
     @staticmethod
-    def find_illegal_faces(mesh: SurfaceMesh, area_tol: float = 1e-14) -> List[int]:
+    def find_illegal_faces(
+        mesh: SurfaceMesh,
+        area_tol: float = 1e-14,
+        areas: Optional[np.ndarray] = None,
+    ) -> List[int]:
         """Detect illegal triangles: duplicate vertex indices or near-zero area.
 
         Matches OpenFOAM surfaceCheck illegalFaces rule.
@@ -54,34 +89,25 @@ class QualityMetrics:
         Args:
             mesh: Input SurfaceMesh.
             area_tol: Minimum allowable face area in square meters.
+            areas: Optional precomputed triangle area array of shape (F,).
 
         Returns:
             List of illegal face indices.
         """
-        illegal: List[int] = []
         if len(mesh.faces) == 0:
-            return illegal
+            return []
 
-        # 1. Topological check: duplicate vertex index in face
         f = mesh.faces
         dup_mask = (f[:, 0] == f[:, 1]) | (f[:, 0] == f[:, 2]) | (f[:, 1] == f[:, 2])
-        illegal.extend(np.where(dup_mask)[0].tolist())
-
-        # 2. Geometric check: triangle area < area_tol
-        v0 = mesh.vertices[f[:, 0]]
-        v1 = mesh.vertices[f[:, 1]]
-        v2 = mesh.vertices[f[:, 2]]
-        cross = np.cross(v1 - v0, v2 - v0)
-        areas = 0.5 * np.linalg.norm(cross, axis=1)
-
-        zero_area_mask = (areas < area_tol) & (~dup_mask)
-        illegal.extend(np.where(zero_area_mask)[0].tolist())
-
-        return sorted(list(set(illegal)))
+        tri_areas = areas if areas is not None else QualityMetrics.compute_triangle_areas(mesh.vertices, f)
+        illegal_mask = dup_mask | (tri_areas < area_tol)
+        return np.flatnonzero(illegal_mask).tolist()
 
     @staticmethod
     def compute_equilateral_quality(
-        mesh: SurfaceMesh, min_q_tol: float = 1e-5
+        mesh: SurfaceMesh,
+        min_q_tol: float = 1e-5,
+        areas: Optional[np.ndarray] = None,
     ) -> Tuple[float, float, List[int], List[int]]:
         """Compute OpenFOAM equilateral triangle quality Q = 4*sqrt(3)*Area / (a^2 + b^2 + c^2).
 
@@ -98,36 +124,26 @@ class QualityMetrics:
         v1 = mesh.vertices[mesh.faces[:, 1]]
         v2 = mesh.vertices[mesh.faces[:, 2]]
 
-        # Edge vectors
         e0 = v1 - v0
         e1 = v2 - v1
         e2 = v0 - v2
 
-        # Squared edge lengths
-        a2 = np.sum(e0 * e0, axis=1)
-        b2 = np.sum(e1 * e1, axis=1)
-        c2 = np.sum(e2 * e2, axis=1)
+        a2 = np.einsum("ij,ij->i", e0, e0)
+        b2 = np.einsum("ij,ij->i", e1, e1)
+        c2 = np.einsum("ij,ij->i", e2, e2)
 
-        # Cross product and Area
-        cross = np.cross(e0, -e2)
-        areas = 0.5 * np.linalg.norm(cross, axis=1)
+        tri_areas = areas if areas is not None else 0.5 * np.linalg.norm(np.cross(e0, -e2), axis=1)
 
         denominator = a2 + b2 + c2
-        # Avoid division by zero
         safe_denom = np.where(denominator < 1e-18, 1e-18, denominator)
 
-        # Q = 4 * sqrt(3) * Area / (a^2 + b^2 + c^2)
-        q = (4.0 * np.sqrt(3.0) * areas) / safe_denom
+        q = (4.0 * np.sqrt(3.0) * tri_areas) / safe_denom
         q = np.clip(q, 0.0, 1.0)
 
         q_min = float(np.min(q))
         q_max = float(np.max(q))
+        bad_faces = np.flatnonzero(q < min_q_tol).tolist()
 
-        # Flag bad faces (Q < min_q_tol)
-        bad_faces = np.where(q < min_q_tol)[0].tolist()
-
-        # 20 histogram bins between 0 and 1
-        # Bins: [0, 0.05), [0.05, 0.10), ..., [0.95, 1.0]
         bin_counts, _ = np.histogram(q, bins=20, range=(0.0, 1.0))
         histogram = [int(c) for c in bin_counts]
 
@@ -144,42 +160,45 @@ class QualityMetrics:
         Returns:
             List of (vertex_u, vertex_v) pairs.
         """
-        if len(mesh.vertices) < 2:
+        n_verts = len(mesh.vertices)
+        if n_verts < 2:
             return []
 
         bbox = mesh.get_bounding_box()
         dist_threshold = max(tol_rel * bbox.diagonal, 1e-12)
 
-        # Collect existing mesh edges
-        mesh_edges: Set[Tuple[int, int]] = set()
-        for f in mesh.faces:
-            for i in range(3):
-                u, v = int(f[i]), int(f[(i + 1) % 3])
-                mesh_edges.add((min(u, v), max(u, v)))
-
-        close_pairs: List[Tuple[int, int]] = []
+        u_edges, ukeys = QualityMetrics._unique_undirected_edges(mesh.faces, n_verts)
 
         if HAS_CKDTREE:
             tree = cKDTree(mesh.vertices)
-            # Find all pairs within distance
-            pairs = tree.query_pairs(r=dist_threshold)
-            for u, v in pairs:
-                edge = (min(u, v), max(u, v))
-                if edge not in mesh_edges:
-                    close_pairs.append(edge)
+            pairs_arr = tree.query_pairs(r=dist_threshold, output_type="ndarray")
+            if len(pairs_arr) == 0:
+                return []
+            pairs_arr = np.sort(pairs_arr, axis=1)
+        elif n_verts <= 1000:
+            diff = mesh.vertices[:, np.newaxis, :] - mesh.vertices[np.newaxis, :, :]
+            dists = np.linalg.norm(diff, axis=-1)
+            iu = np.triu_indices(n_verts, k=1)
+            close_mask = dists[iu] < dist_threshold
+            if not np.any(close_mask):
+                return []
+            pairs_arr = np.column_stack((iu[0][close_mask], iu[1][close_mask]))
         else:
-            # Fallback for moderate vertex counts
-            n = len(mesh.vertices)
-            if n <= 1000:
-                diff = mesh.vertices[:, np.newaxis, :] - mesh.vertices[np.newaxis, :, :]
-                dists = np.linalg.norm(diff, axis=-1)
-                iu = np.triu_indices(n, k=1)
-                close_mask = dists[iu] < dist_threshold
-                idx_u = iu[0][close_mask]
-                idx_v = iu[1][close_mask]
-                for u, v in zip(idx_u, idx_v):
-                    edge = (min(int(u), int(v)), max(int(u), int(v)))
-                    if edge not in mesh_edges:
-                        close_pairs.append(edge)
+            return []
 
-        return close_pairs
+        if ukeys is not None and len(ukeys) > 0:
+            nv = np.int64(n_verts)
+            pkeys = pairs_arr[:, 0].astype(np.int64) * nv + pairs_arr[:, 1].astype(np.int64)
+            pos = np.searchsorted(ukeys, pkeys)
+            in_bounds = pos < len(ukeys)
+            connected = np.zeros(len(pkeys), dtype=bool)
+            connected[in_bounds] = ukeys[pos[in_bounds]] == pkeys[in_bounds]
+            unconn = pairs_arr[~connected]
+            return [(int(u), int(v)) for u, v in unconn]
+
+        mesh_edges: Set[Tuple[int, int]] = {(int(u), int(v)) for u, v in u_edges}
+        return [
+            (int(u), int(v))
+            for u, v in pairs_arr
+            if (int(u), int(v)) not in mesh_edges
+        ]

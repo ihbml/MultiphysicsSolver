@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 from dataclasses import asdict, dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 import platform
@@ -14,6 +15,20 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.solver.insitu_postproc import get_cuda_info
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ResourceLimits:
+    """Resolved CPU thread and host RAM limits honoring CFD_MAX_THREADS / CFD_MAX_RAM_MB."""
+
+    logical_cpus: int
+    max_threads: int
+    max_ram_mb: Optional[float]
+    max_cells_ram: int
+    cfd_max_threads_env: Optional[int] = None
+    omp_num_threads_env: Optional[int] = None
 
 
 @dataclass
@@ -286,7 +301,18 @@ def probe_hardware() -> HardwareProfile:
 
     tot_ram, avail_ram = _probe_ram_gib()
     rec_threads = max(1, min(logical, p_cores if hybrid else phys))
-    max_cells_ram = int((max(1.0, avail_ram) * (1024 ** 3) * 0.70) // 1200)
+    cfd_max_t = _parse_env_positive_int("CFD_MAX_THREADS")
+    omp_env_t = _parse_env_omp_threads("OMP_NUM_THREADS")
+    if cfd_max_t is not None:
+        rec_threads = min(rec_threads, max(1, min(cfd_max_t, logical)))
+    if omp_env_t is not None:
+        rec_threads = min(rec_threads, max(1, min(omp_env_t, logical)))
+
+    eff_ram_gib = max(1.0, avail_ram)
+    cfd_max_ram_mb = _parse_env_positive_float("CFD_MAX_RAM_MB")
+    if cfd_max_ram_mb is not None:
+        eff_ram_gib = min(eff_ram_gib, max(1.0 / 1024.0, cfd_max_ram_mb / 1024.0))
+    max_cells_ram = int((eff_ram_gib * (1024 ** 3) * 0.70) // 1200)
 
     nvcc_avail = shutil.which("nvcc") is not None
     cuda_info = get_cuda_info()
@@ -350,7 +376,176 @@ def load_hardware_profile(path: Path | str) -> HardwareProfile:
     return HardwareProfile.from_dict(data)
 
 
-def apply_recommended_env(profile: HardwareProfile) -> None:
-    os.environ.setdefault("OMP_NUM_THREADS", str(profile.recommended_omp_threads))
+def _parse_env_positive_int(name: str) -> Optional[int]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid integer %s=%r", name, raw)
+        return None
+    return max(1, val)
+
+
+def _parse_env_omp_threads(name: str) -> Optional[int]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    first = raw.split(",", 1)[0].strip()
+    try:
+        val = int(first)
+    except ValueError:
+        logger.warning("Ignoring invalid OpenMP thread count %s=%r", name, raw)
+        return None
+    return max(1, val)
+
+
+def _parse_env_positive_float(name: str) -> Optional[float]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+    except ValueError:
+        logger.warning("Ignoring invalid float %s=%r", name, raw)
+        return None
+    if val <= 0.0:
+        logger.warning("Ignoring non-positive %s=%r", name, raw)
+        return None
+    return val
+
+
+def get_process_rss_mb() -> float:
+    """Return current process resident working set in MiB (cross-platform, zero external deps)."""
+    if platform.system() == "Windows":
+        try:
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi = ctypes.windll.psapi
+            psapi.GetProcessMemoryInfo.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_PMC),
+                ctypes.c_uint32,
+            ]
+            psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(_PMC)
+            if psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
+                return float(pmc.WorkingSetSize) / (1024.0 * 1024.0)
+        except Exception:
+            return 0.0
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        try:
+            for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return float(int(parts[1])) / 1024.0
+        except Exception:
+            pass
+    try:
+        import resource
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return float(rss) / (1024.0 * 1024.0 if platform.system() == "Darwin" else 1024.0)
+    except Exception:
+        return 0.0
+
+
+def resolve_resource_limits(profile: Optional[HardwareProfile] = None) -> ResourceLimits:
+    """Resolve effective core/RAM budgets from environment guards and host hardware.
+
+    Honors:
+    - CFD_MAX_THREADS: hard upper bound on worker/OpenMP/BLAS threads (clamped to [1, logical_cpus]).
+    - OMP_NUM_THREADS: respected and never exceeded; clamped down if > CFD_MAX_THREADS or logical_cpus.
+    - CFD_MAX_RAM_MB: hard process RSS cap in MiB (clamped to host total RAM when larger).
+    """
+    logical = max(1, profile.logical_cpus if profile is not None else (os.cpu_count() or 1))
+    base_threads = (
+        max(1, min(logical, profile.recommended_omp_threads))
+        if profile is not None
+        else max(1, min(logical, logical // 2 if logical >= 4 else logical))
+    )
+    cfd_max_t = _parse_env_positive_int("CFD_MAX_THREADS")
+    omp_env_t = _parse_env_omp_threads("OMP_NUM_THREADS")
+
+    candidates = [logical]
+    if cfd_max_t is not None:
+        candidates.append(max(1, min(cfd_max_t, logical)))
+    if omp_env_t is not None:
+        candidates.append(max(1, min(omp_env_t, logical)))
+    if cfd_max_t is None and omp_env_t is None:
+        candidates.append(base_threads)
+    max_threads = max(1, min(candidates))
+
+    tot_ram_gib, avail_ram_gib = (
+        (profile.total_ram_gib, profile.available_ram_gib)
+        if profile is not None
+        else _probe_ram_gib()
+    )
+    cfd_max_ram_mb = _parse_env_positive_float("CFD_MAX_RAM_MB")
+    max_ram_mb: Optional[float] = None
+    eff_ram_mb = max(1.0, avail_ram_gib * 1024.0)
+    if cfd_max_ram_mb is not None:
+        host_total_mb = max(1.0, tot_ram_gib * 1024.0)
+        max_ram_mb = min(cfd_max_ram_mb, host_total_mb)
+        eff_ram_mb = min(eff_ram_mb, max_ram_mb)
+
+    max_cells_ram = int((eff_ram_mb * 1024.0 * 1024.0 * 0.70) // 1200.0)
+    return ResourceLimits(
+        logical_cpus=logical,
+        max_threads=max_threads,
+        max_ram_mb=max_ram_mb,
+        max_cells_ram=max(1, max_cells_ram),
+        cfd_max_threads_env=cfd_max_t,
+        omp_num_threads_env=omp_env_t,
+    )
+
+
+def apply_resource_guards(profile: Optional[HardwareProfile] = None) -> ResourceLimits:
+    """Clamp OpenMP and BLAS thread env vars strictly within CFD_MAX_THREADS / OMP_NUM_THREADS."""
+    limits = resolve_resource_limits(profile)
+    cap_str = str(limits.max_threads)
+    os.environ["OMP_NUM_THREADS"] = cap_str
+    for var in ("MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        cur = _parse_env_positive_int(var)
+        if cur is None or cur > limits.max_threads:
+            os.environ[var] = cap_str
     os.environ.setdefault("OMP_PROC_BIND", "close")
     os.environ.setdefault("OMP_PLACES", "cores")
+    return limits
+
+
+def check_ram_budget(estimated_extra_mb: float = 0.0, *, context: str = "") -> float:
+    """Check current RSS + estimated allocation against CFD_MAX_RAM_MB; raise MemoryError if exceeded."""
+    limits = resolve_resource_limits()
+    rss_mb = get_process_rss_mb()
+    if limits.max_ram_mb is not None and rss_mb > 0.0:
+        projected = rss_mb + max(0.0, float(estimated_extra_mb))
+        if projected > limits.max_ram_mb:
+            label = f" ({context})" if context else ""
+            raise MemoryError(
+                f"RAM resource guard exceeded{label}: rss={rss_mb:.1f} MB + "
+                f"est={max(0.0, float(estimated_extra_mb)):.1f} MB > "
+                f"CFD_MAX_RAM_MB={limits.max_ram_mb:.1f} MB"
+            )
+    return rss_mb
+
+
+def apply_recommended_env(profile: HardwareProfile) -> None:
+    apply_resource_guards(profile)

@@ -169,7 +169,12 @@ void LinearMortonForest::parallel_sort_leaves() {
     try {
       const size_t b = static_cast<size_t>(omp_get_thread_num());
       auto dst = leaves_.begin() + static_cast<ptrdiff_t>(offs[b]);
-      for (size_t t = 0; t < p; ++t) { const auto& src = buckets[t * p + b]; std::copy(src.begin(), src.end(), dst); dst += static_cast<ptrdiff_t>(src.size()); }
+      for (size_t t = 0; t < p; ++t) {
+        auto& src = buckets[t * p + b];
+        std::copy(src.begin(), src.end(), dst);
+        dst += static_cast<ptrdiff_t>(src.size());
+        std::vector<Leaf>().swap(src);
+      }
       std::sort(leaves_.begin() + static_cast<ptrdiff_t>(offs[b]), leaves_.begin() + static_cast<ptrdiff_t>(offs[b + 1]), leaf_less);
     } catch (...) { failed.store(true, std::memory_order_relaxed); }
   }
@@ -476,8 +481,10 @@ int32_t LinearMortonForest::build(
     std::vector<uint8_t> split_mask(static_cast<size_t>(n), 0); update_peak_bytes(split_mask.capacity());
     if (omp_for_range(n, true, [&](int64_t i, int32_t& prev_facet) {
           const Leaf& lf = leaves_[static_cast<size_t>(i)];
-          if (static_cast<int32_t>(leaf_level(lf.key)) == pass &&
-              std::abs(sdf.evaluate_point(leaf_center(lf), prev_facet)) <= 0.85 * leaf_size(lf).norm()) split_mask[static_cast<size_t>(i)] = 1u;
+          if (static_cast<int32_t>(leaf_level(lf.key)) == pass) {
+            const double cap = 0.85 * leaf_size(lf).norm();
+            if (sdf.evaluate_point_unsigned_capped(leaf_center(lf), cap, prev_facet) <= cap) split_mask[static_cast<size_t>(i)] = 1u;
+          }
         }) != 0) return -2;
     if (subdivide_marked(split_mask.data()) != 0) return -2;
   }
@@ -486,7 +493,9 @@ int32_t LinearMortonForest::build(
     build_sample_index();
     const int64_t n = static_cast<int64_t>(leaves_.size());
     auto split_mask = std::make_unique<std::atomic<uint8_t>[]>(static_cast<size_t>(n));
-    for (int64_t i = 0; i < n; ++i) split_mask[static_cast<size_t>(i)].store(0u, std::memory_order_relaxed);
+    if (omp_for_range(n, false, [&](int64_t i, int32_t&) {
+          split_mask[static_cast<size_t>(i)].store(0u, std::memory_order_relaxed);
+        }) != 0) return -2;
     std::atomic<bool> any_split{false}; update_peak_bytes(static_cast<size_t>(n));
     if (omp_for_range(n, true, [&](int64_t i, int32_t&) {
           const Leaf& lf = leaves_[static_cast<size_t>(i)];
