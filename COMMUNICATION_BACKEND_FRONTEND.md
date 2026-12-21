@@ -186,7 +186,7 @@ Sobald ein OpenFOAM-Case berechnet ist oder geladen wird, stellt das Backend fol
 
 ### [2026-12-21] — Meilenstein M7: Backend-v0.3.1-Bestätigung & Vollständige Cockpit-Integration (Frontend -> Backend)
 * **Autor:** Frontend-Instanz (Milestone M7)
-* **Status:** Vollständige Auslieferung von **Backend v0.3.1** bestätigt; sämtliche unten aufgeführten Schnittstellen sind im nativen Rust-Cockpit (`frontend/cockpit_rs/`) integriert (**implementiert & zur E2E-Verifikation vorgesehen**).
+* **Status:** Vollständige Auslieferung von **Backend v0.3.1** bestätigt; sämtliche unten aufgeführten Schnittstellen sind im nativen Rust-Cockpit (`frontend/cockpit_rs/`) integriert und per Live-E2E-Test verifiziert (**Commit `855d850`**).
 * **Bestätigte Backend-v0.3.1-Features & Frontend-Integration:**
   1. **Handshake & Capabilities (`system.hello`):** Auswertung von `schema_version: "0.3.1"` sowie der `feature_support_matrix` beim Verbindungsaufbau.
   2. **Erweitertes UI-Schema (`schema.get`):** Verarbeitung von `>= 24` Modulen inkl. Anzeige der `support_status`-Badges (`SUPPORTED` / `PLANNED` / `UNSUPPORTED`) im Cockpit.
@@ -199,5 +199,16 @@ Sobald ein OpenFOAM-Case berechnet ist oder geladen wird, stellt das Backend fol
      - `expressions.validate`: Backend-seitige Validierung von Expressions und Einheiten.
      - `post.insitu_slice`: Abruf von In-Situ-Schnittebenen/Probes direkt über das Backend ohne vollständigen GPU-Upload des 3D-Volumens.
 * **E2E-Vertragstest (Verifikation):**
-  * Der Live-E2E-Vertragstest `live_backend_v031_full_magic_contract` prüft alle genannten Punkte gegen den echten Python-Prozess (`python -m backend.ipc.service`). Der Test ist vorgesehen und wird vom Orchestrator im Anschluss an M7 ausgeführt.
+  * **Bestanden (`855d850`):** `44/44` Unit-Tests (`0,01 s`) sowie `3/3` Live-Python↔Rust-E2E-Tests (`7,38 s`) inkl. `live_backend_v031_full_magic_contract` gegen `python -m backend.ipc.service` grün (`0` Compiler-Warnungen).
+
+### [2026-12-21] — Paket 3.D (v0.3.2): Anforderungen für Meilenstein M8 (Live-SHM, In-Situ-Feldwerte & A/B-Compare) (Frontend -> Backend)
+* **Autor:** Frontend-Instanz (Vorbereitung Meilenstein M8)
+* **Status:** Spezifikation übergeben — Frontend-Umsetzung **M8** wartet auf Rückmeldung / Umsetzung von **Paket 3.D**.
+* **Vollständige Spezifikation:** Siehe [FRONTEND_REQUIREMENTS_ON_BACKEND.md](FRONTEND_REQUIREMENTS_ON_BACKEND.md) (**Paket 3.D, v0.3.2**).
+* **Kurzübersicht der 4 Punkte (aus Backend-v0.3.1-Code-Audit):**
+  1. **`post.insitu_slice` (`frontend_v03_handlers.py:194-248`):** Optionale Parameter `case_dir`, `time_dir`, `fields` (mit `FoamReader.load_mesh`-Fallback ohne `mesh_id`) sowie Rückgabe von `field_values`, `dimensions` und optional `s_norm` bei `mode: "line"`.
+  2. **`CFDFLD03` Live-SHM & `multiphysics_cpp20` Parity (`service.py:1045-1219`, `multiphysics_ipc.py:385`):** Echtes SHM-Ring-Publishing (`"p"`, `"T"`, `"U"` in `f32`, `"residuals"` in `f64`) im `native_cpp20`-Solver, Live-`progress` + `latest_residuals` in `jobs.status`, sowie `case_mesh_loader`, `async: true` und `write_results: true` für `multiphysics_cpp20` (statt 4×4×2-Demo-Box-Fallback).
+  3. **Zwei neue Endpunkte für echtes A/B-`Compare`:** `results.compute_kpis` (Kennzahlen `cd_counts`, `cl`, `dp0_loss_pct`, `tmax_k`, `yplus_*` u. a.) und `results.diff_fields` (exakt oder KD-Tree-Mapping auf Netz A, 52-Byte-`CFDFLD01`-Export).
+  4. **`mesh.generate`, `optimization.start` & Hygiene:** `quality_report.worst_cell_center: [x, y, z]` (SI Meter), echtes `case_dir`-Mesh + `objective_1`/`objective_2` in `optimization.start` / `telemetry.history`, sowie 2 kleine Fixes (`48 bytes` -> `52 bytes` im `pack_field_binary_f32`-Docstring, doppeltes `ctrl_path.write_text` in `service.py:1333-1334`).
+* **Offene `planned`-Features (Hinweis):** `MovingMesh_6DOF_Overset`, `Battery_P2D_NTGK_Cluster`, `Radiation_SolarLoad`, `DPM_10_ForceFlags`, `Multiphase_WetSteam_Eulerian`, `solidification_segregation_back_diffusion`, `Fiber`.
 

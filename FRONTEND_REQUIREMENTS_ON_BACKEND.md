@@ -403,6 +403,127 @@ Beim Live-Wiring des nativen Rust-Cockpits gegen alle IPC-Endpunkte (`backend/ip
 
 ---
 
+### Paket 3.D (v0.3.2): Live-Daten-Anforderungen für M8 (In-Situ-Feldwerte, Echtes `CFDFLD03`-SHM-Publishing, Compare-KPIs & Cross-Mesh-Diff)
+
+Im Anschluss an die erfolgreich abgeschlossene M7-Verifikation (`855d850`: `44/44` Unit-Tests + `3/3` Live-Python↔Rust-E2E-Tests grün) wurden beim Code-Audit des Backends v0.3.1 vier konkrete Lücken identifiziert, die für **Meilenstein M8** (echte Live-Daten statt Demo-Overlay in Post, Solve, Compare und Optimization) benötigt werden.
+
+#### 1. `post.insitu_slice`: Feldwerte & `case_dir`-Fallback (`backend/ipc/frontend_v03_handlers.py:194-248`)
+
+* **Ist-Zustand:** `run_insitu_slice_endpoint` akzeptiert nur `mesh_id` aus `self._mesh_cache` und liefert ausschließlich `cell_indices` und `points` (ohne Feldwerte). Bei einem über `Open Case...` geöffneten OpenFOAM-Case existiert kein `mesh_id` im Session-Cache.
+* **Anforderung (rückwärtskompatibel):**
+  * Optionale Request-Felder `case_dir`, `time_dir` und `fields` ergänzen:
+    ```json
+    {
+      "mesh_id": "mesh_abc123",
+      "case_dir": "C:/.../case",
+      "time_dir": "1",
+      "mode": "plane",
+      "origin": [0.0, 0.01, 0.0],
+      "normal": [0.0, 1.0, 0.0],
+      "fields": ["p", "T", "U"]
+    }
+    ```
+  * Wenn `mesh_id` fehlt, aber `case_dir` angegeben ist: Zellzentren & Volumina über `FoamReader.load_mesh(case_dir/constant/polyMesh)` laden (optional session-weit cachen).
+  * Wenn `fields` gesetzt ist: Feldwerte exakt in der Reihenfolge von `cell_indices` zurückliefern:
+    ```json
+    {
+      "mesh_id": "...",
+      "mode": "plane",
+      "cell_indices": [12, 48],
+      "points": [[0.01, 0.01, 0.0], [0.02, 0.01, 0.0]],
+      "field_values": {
+        "p": [101325.0, 101280.4],
+        "T": [1210.4, 1198.2],
+        "U": [[12.1, -0.3, 0.0], [11.8, -0.2, 0.0]]
+      },
+      "dimensions": {
+        "p": [1, -1, -2, 0, 0, 0, 0],
+        "T": [0, 0, 0, 1, 0, 0, 0],
+        "U": [0, 1, -1, 0, 0, 0, 0]
+      }
+    }
+    ```
+  * Bei `mode: "line"` optional zusätzlich `s_norm: [0.0 .. 1.0]` entlang `p0 -> p1` für die direkte Darstellung in `Cp(x/c)`- / `Tw(x/c)`- / `|U|`-Diagrammen.
+
+#### 2. Echtes `CFDFLD03` Live-SHM-Publishing & `multiphysics_cpp20`-Parity (`backend/ipc/service.py:1045-1219`, `backend/ipc/multiphysics_ipc.py:385`)
+
+* **Ist-Zustand:**
+  * `solver.start` (`native_cpp20`) liefert zwar einen `shm_ring_name`-String, erzeugt aber keinen echten `ShmFieldRing` und publiziert keine Iterationen. `jobs.status` bleibt während der Laufzeit ohne Zwischenresiduen.
+  * `service.py` ruft `run_multiphysics_job(...)` ohne `case_mesh_loader` auf — `multiphysics_cpp20` fällt daher still auf eine 4×4×2-Demo-Box zurück (`multiphysics_ipc.py:385-388`) statt `case_dir/constant/polyMesh` zu lösen; außerdem fehlen `async: true` und `write_results: true`.
+* **Anforderungen:**
+  1. **`native_cpp20` SHM-Publishing:** Bei `enable_shm: true` (Default) einen echten `CFDFLD03`-Ring unter `shm_ring_name` anlegen, alle `shm_publish_every` Iterationen (Default `5`) `"p"`, `"T"`, `"U"` (`SHM_DTYPE_F32`) sowie `"residuals"` (`SHM_DTYPE_F64`, 6 Elemente: `[iter, res_u, res_p, res_t, courant_max, max_cont_err]`) publizieren und den Ring-Handle bis `solver.stop_graceful` / `solver.abort` in `self._shm_orchestrators` offen halten.
+  2. **Live-Fortschritt in `jobs.status`:** Während `native_cpp20` / `multiphysics_cpp20` läuft, `progress` (`current_iter / max_iters`) fortlaufend aktualisieren und optional `latest_residuals: { "iter", "residual_u", "residual_p", "residual_t", "courant_max" }` mitliefern.
+  3. **`multiphysics_cpp20` Parity:** `case_mesh_loader` in `service.py` über `FoamReader.load_mesh(case_dir/constant/polyMesh)` verdrahten sowie `async: true` und `write_results: true` analog zu `native_cpp20` unterstützen.
+
+#### 3. Zwei neue Endpunkte für echtes A/B-`Compare`: `results.compute_kpis` & `results.diff_fields`
+
+1. **`results.compute_kpis`** (für echte KPI-Pillen `ΔCd`, `Δp0 loss`, `ΔTmax`, `η` & Pareto-Punkte):
+   * **Input:**
+     ```json
+     {
+       "case_dir": "C:/.../case",
+       "time_dir": "1",
+       "wall_patches": ["wall"],
+       "ref_values": { "u_inf": 10.0, "rho_inf": 1.225, "p_inf": 101325.0, "a_ref": 0.05, "l_ref": 0.1 }
+     }
+     ```
+   * **Output:**
+     ```json
+     {
+       "case_dir": "...",
+       "time_dir": "1",
+       "cd_counts": 135.4,
+       "cl": 0.89,
+       "dp0_loss_pct": 3.33,
+       "tmax_k": 1359.0,
+       "tmin_k": 1082.4,
+       "p_mean_pa": 101210.5,
+       "u_max_ms": 42.3,
+       "mass_imbalance_kg_s": 1.2e-7,
+       "yplus_min": 0.35,
+       "yplus_mean": 0.82,
+       "yplus_max": 1.45
+     }
+     ```
+2. **`results.diff_fields`** (für echtes $\Delta\phi = \phi_B - \phi_A$ auch bei unterschiedlichen Netzen nach Shape-Optimierung):
+   * **Input:**
+     ```json
+     {
+       "case_dir_a": "C:/.../run_a",
+       "time_dir_a": "1",
+       "case_dir_b": "C:/.../run_b",
+       "time_dir_b": "1",
+       "field_name": "T",
+       "output_buffer_path": "C:/.../delta_T.cfdfld01"
+     }
+     ```
+   * **Output (52-Byte-`CFDFLD01`-Binärdatei `<8sIQI7i`):**
+     ```json
+     {
+       "field_name": "T",
+       "mapping_mode": "exact",
+       "n_elements": 16530,
+       "dimensions": [0, 0, 0, 1, 0, 0, 0],
+       "min_delta": -52.4,
+       "max_delta": 38.7,
+       "binary_buffer_path": "C:/.../delta_T.cfdfld01",
+       "binary_buffer_bytes": 66172
+     }
+     ```
+     *Hinweis:* `mapping_mode` soll `"exact"` bei deckungsgleicher Topologie und `"nearest_cell_kdtree"` beim Mapping auf Netz A bei unterschiedlichen Zellzahlen/Topologien zurückgeben.
+
+#### 4. `mesh.generate`, `optimization.start`, Hygiene-Fixes & `planned`-Ausblick
+
+* **`mesh.generate` (`quality_report`):** Ergänzung um `"worst_cell_center": [x, y, z]` (SI Meter), damit der Acid-Lime-Defektzellen-Callout (`#B9F500`) im `Solve`-Tab exakt auf die reale schlechteste Zelle verankert wird.
+* **`optimization.start` (`backend/ipc/optimization_ipc.py`):** Optionales Laden des realen `case_dir`-Meshes statt `_build_duct_from_params` sowie Mitliefern von `objective_1` und `objective_2` in `IterationEvent.monitors` (abrufbar über `telemetry.history`) für Live-Pareto-Updates.
+* **Kleine Hygiene-Fixes:**
+  1. `backend/ipc/frontend_v03_handlers.py:137`: Docstring von `pack_field_binary_f32` von `48 bytes` auf **`52 bytes`** korrigieren (`struct.calcsize('<8sIQI7i') == 52`).
+  2. `backend/ipc/service.py:1333-1334`: doppelte Zeile `ctrl_path.write_text(text, encoding="utf-8")` entfernen.
+* **Verbleibende `"planned"`-Features (mittel-/langfristig nach Priorität):**
+  * `MovingMesh_6DOF_Overset`, `Battery_P2D_NTGK_Cluster`, `Radiation_SolarLoad`, `DPM_10_ForceFlags`, `Multiphase_WetSteam_Eulerian`, `solidification_segregation_back_diffusion`, `Fiber`.
+
+---
+
 ### Paket 4: Solver-Kontrolle & Echtzeit-Streaming (`WslSimulationRunner`)
 
 * **Inputs vom Frontend (UI -> Backend):**

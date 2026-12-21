@@ -154,7 +154,7 @@ Gemäß `AGENTS.md` Regel 6 bleibt jede Rust-Datei fokussiert und strikt `< 800`
 * [x] **M4 Visual-Polish & Z-Fighting-Fix:** Skaleninvarianter Reverse-Z-Pull für Edges/Gizmos, Grid-Tiefe ohne Depth-Write + Root-Offset, stumpfe Endkante an der Demo-Schaufel, gefüllte Oklab-Schnittebene mit Amber-Rahmen, baryzentrisches Zell-Wireframe im `Solve`-Tab, geglättete Skewness-Verteilung, getrennte `Flow In`/`Heat Flux`-Pfeile, nummerierter `Simulation Setup`-Block-Stack mit sichtbaren Slider-Tracks & umbrochener DSL-Vorschau.
 * **Abnahme M4:** `25/25` Unit-Tests (inkl. SI-Calculator, A/B-Delta, Pareto-Monotonie & `project.toml`-Roundtrip) + Live-IPC-Paritätstest grün (`0` Warnungen); alle 5 Workspaces (`CAD`, `Physics`, `Solve`, `Post`, `Compare`) per Screenshot gegen `target_*.jpg` verifiziert.
 
-#### **M7 — Backend-v0.3.1-End-to-End-Verdrahtung im Rust-Cockpit (Implementiert — E2E-Verifikation vorgesehen)**
+#### **M7 — Backend-v0.3.1-End-to-End-Verdrahtung im Rust-Cockpit (Abgeschlossen — `855d850`)**
 * [x] **Support-Badges & Schema-Sync (`system.hello` / `schema.get`):** Handshake prüft `schema_version: "0.3.1"` und `feature_support_matrix`; alle `>= 24` Module zeigen ihren Backend-Status klar als Badge (`SUPPORTED` / `PLANNED` / `UNSUPPORTED`).
 * [x] **Custom Material Editor (`materials.upsert`):** Direkte Bearbeitung und Persistenz eigener Materialien inkl. orthotropem Wärmeleitfähigkeitstensor `k` und Sutherland-Parametern.
 * [x] **Asynchroner Solver + Live-SHM (`solver.start` / `jobs.status`):** Nicht-blockierender `native_cpp20`-Start (`async: true`, `write_results: true`) mit direkter Übernahme von `shm_ring_name` und kontinuierlichem Status-Polling über `jobs.status`.
@@ -162,5 +162,13 @@ Gemäß `AGENTS.md` Regel 6 bleibt jede Rust-Datei fokussiert und strikt `< 800`
 * [x] **Vollständige Setup- & Mesh-Payloads (`case.validate` / `case.generate` / `mesh.generate`):** Durchleitung von `module_configs`, `numerics`, `operating_conditions`, `surface_monitors` und reichen `patches` (`thermal_bc_mode`, `shell_conduction`, `spatial_rule_dsl`) sowie `inflation`, `farfield_padding` und Anzeige von `min_ortho_quality` / `mean_ortho_quality`.
 * [x] **In-Situ Slice/Probe (`post.insitu_slice`):** Schnittebenen- und Probe-Abruf direkt vom Backend ohne vollständiges Laden des 3D-Volumens in den GPU-VRAM.
 * [x] **Backend Expression Check (`expressions.validate`):** Serverseitige Validierung von Rand-/Quellterm-Expressions zusätzlich zur lokalen 7D-SI-Prüfung.
-* **Verifikation:** Der E2E-Vertragstest `live_backend_v031_full_magic_contract` gegen den echten Python-Prozess ist implementiert und wird vom Orchestrator im Anschluss ausgeführt.
+* **Abnahme M7:** `44/44` Unit-Tests (`0,01 s`) + `3/3` Live-Python↔Rust-E2E-Tests (`7,38 s`) inkl. `live_backend_v031_full_magic_contract` grün (`0` Compiler-Warnungen); alle `.rs`-Dateien `< 800` Zeilen; Screenshots (`Material Editor`, `Viscous Modal`, `Solve`, `Post`) visuell geprüft; Commit `855d850` auf `origin/main` gepusht.
+
+#### **M8 — Echte Live-Daten, SHM-Streaming, A/B-Compare & Projekt-Import (Geplant — wartet auf Paket 3.D)**
+* [ ] **M8.1 — Live-SHM-Consumer (`CFDFLD03`):** `src/io/shm_consumer.rs` für lockfreies Polling (`list_fields`, `read_field_typed` für `"T"`/`"p"`/`"U"` & `"residuals"`), Live-Viewport-Update und Verankerung des Acid-Lime-Defektzellen-Callouts auf `worst_cell_center`.
+* [ ] **M8.2 — In-Situ-3D-Overlay, echte Probe-Plots & 3D-`U`-Glyphen:** Rendern realer `post.insitu_slice`-Punkte/`field_values`, Befüllung von `Cp(x/c)`/`Tw(x/c)`/`|U|` aus Backend-Daten und GPU-instanzierte 3D-Geschwindigkeitspfeile.
+* [ ] **M8.3 — Echtes A/B-`Compare`:** `Load Run A` / `Load Run B` über `CFDFLD01` sowie Anbindung an `results.compute_kpis` und `results.diff_fields` (inkl. Cross-Mesh-Diff).
+* [ ] **M8.4 — `Open project.toml...`, `refinement_zones`-UI & Display-Units:** Rückwärtskompatibles `project.toml` v2, UI-Liste für lokale Verfeinerungszonen im `Meshing`-Panel und Anzeigeeinheiten (`K <-> °C`, `Pa <-> kPa/bar`, `m <-> mm/µm`) bei strenger SI-Übergabe.
+* [ ] **M8.5 — Phase-4-Optimierungs-Live-Telemetrie:** Pollen von `telemetry.history` inkl. Live-Pareto-Punkten (`objective_1`/`objective_2`) und Konfigurationsfeldern (`Mode`, `Design Mapping`, `Max Iters`).
+* **Backend-Abhängigkeit:** Paket 3.D (v0.3.2) in [FRONTEND_REQUIREMENTS_ON_BACKEND.md](FRONTEND_REQUIREMENTS_ON_BACKEND.md) und [COMMUNICATION_BACKEND_FRONTEND.md](COMMUNICATION_BACKEND_FRONTEND.md).
 
