@@ -163,6 +163,24 @@ Sobald ein OpenFOAM-Case berechnet ist oder geladen wird, stellt das Backend fol
   4. **Status-Rückmeldung (`supported` / `planned` / `unsupported`):** Bitte klar zurückmelden, welche Features (`kOmegaSSTCoeffs`, `externalWallHeatFluxTemperature`, `shellConduction`, `solidificationMeltingSource` sowie die 12 weiteren `AnsysOptions`-Module `Radiation`, `Multiphase`, `Species`, `DPM`, `Battery`, `Acoustics`, `EWF`, `Porous/HEX`, `Structural/FSI`, `Potential/Electrochemistry`, `VBM`, `Fiber`) bereits produktiv vom `CaseGenerator` erzeugt werden und welche vorerst als `planned`/`unsupported` zu kennzeichnen sind.
   5. **Modulare Erweiterbarkeit:** Da `frontend/design_reference/assets/AnsysOptions/` fortlaufend wächst, sollte `schema.get` datengetrieben und modular erweiterbar bleiben.
 
-
-
+### [2026-12-21] — Vollständige 26-Endpunkt-Backend-Anbindung, 17 Profi-Module, Reset-Steuerung & Forderung neuer Backend-Module (Frontend -> Backend)
+* **Autor:** Frontend-Instanz
+* **Was wurde umgesetzt?**
+  1. **Live-IPC-Brücke (26 Endpunkte):** Durchgehende Verdrahtung des nativen Rust-Cockpits gegen `backend/ipc/service.py` über `protocol_ops.rs`, `app_backend.rs` und `backend_session.rs`.
+  2. **17 Profi-Module (`physics_catalog.rs` / `physics_catalog_ext.rs`):** Vollständige Katalog- und Konfigurationsabdeckung inkl. erweiterter Turbulenz-, Thermophysik- und Spezialmodule.
+  3. **Deterministische Reset-Steuerung:** UI-Aktionen `Reset Tab`, `Reset Module Defaults` und `Reset All` zum gezielten Zurücksetzen einzelner Reiter, Module oder der gesamten Konfiguration auf `default`-Werte.
+* **Referenz:** Vollständige Spezifikation in [FRONTEND_REQUIREMENTS_ON_BACKEND.md](FRONTEND_REQUIREMENTS_ON_BACKEND.md) (**Paket 3.C, v0.3.1**).
+* **1. Gefundene Lücken in `backend/ipc/service.py` (5 Punkte):**
+  1. `case.generate` & `case.validate`: Vollständige `module_configs` (`variant` + `parameters` inkl. `kOmegaSSTCoeffs` / `kEpsilonCoeffs` / `SpalartAllmarasCoeffs` / Thermal-BCs / `shellConduction`) und `numerics`-Block akzeptieren statt nur einer Modulnamen-Liste.
+  2. `mesh.generate` (`_generate_mesh_payload`): `inflation` (`n_layers`, `first_layer_thickness_m`, `growth_ratio`), `refinement_zones` und `farfield_padding` an `MeshingConfig` durchreichen (derzeit nur `base_cell_size_m` und `domain_mode`).
+  3. `solver.start` (`native_cpp20` / `multiphysics_cpp20`): `shm_ring_name` immer im Response liefern; optionales `async: true` (non-blocking) sowie optionales Herausschreiben der konvergierten Felder (`U`, `p`, `T`) nach `case_dir/1/` für direktes `results.load`.
+  4. `results.load`: Optionales `output_buffer_path` für binären Float-Dump (analog `CFDGEO01`/`CFDMSH02`) bei Netzen `> 100k` Zellen statt JSON-Array-Serialisierung.
+  5. `schema.get`: Erweiterte Turbulenzkonstanten (`k-epsilon`, `SA`, `Transition SST`, `LES`) und `Energy`-Thermophysik-Parameter (`eos_model`, `cp_model`, `k_model`, `buoyancy_enabled`) analog zu `physics_catalog.rs` / `physics_catalog_ext.rs` liefern — jeweils mit verlässlichen, physikalisch gültigen `default`-Werten für die Reset-Steuerung.
+* **2. Neu geforderte Backend-Module & RPC-Endpunkte (6 Punkte):**
+  1. **`Numerics` (`Solver & Numerics`):** `Coupled (JFNK/AMG)`, `SIMPLE`, `SIMPLEC`, `PISO`, `PIMPLE`; Diskretisierungsschemata (`grad_scheme`, `div_u_scheme`, `div_t_scheme`, `div_turb_scheme`, `pressure_interp`, `n_non_ortho_correctors`, `time_scheme` BDF1/BDF2/Crank-Nicolson); URFs (`p/u/t/k/omega/rho`), Toleranzen & `max_inner_iters`.
+  2. **`OperatingConditions` (`Operating & Reference`):** $p_{\text{op}}$, $T_{\text{op}}$, Referenzdruckpunkt, Gravitationsvektor $\mathbf{g}$, aerodynamische Referenzgrößen ($A_{\text{ref}}, L_{\text{ref}}, U_\infty, \rho_\infty$).
+  3. **`MovingMesh` (`MRF, Sliding Mesh AMI & 6-DOF / Overset`):** Rotationszonen (`RPM`, Achse, Ursprung), `AMI`-Gleitgitter, `6-DOF`-Starrkörper (Masse, Trägheitstensor, Remeshing), `Overset`-Zonen.
+  4. **`SurfaceMonitors` (`Force/Moment Reports, Integrale & Stop-Kriterien`):** Live $C_l, C_d, C_m$ pro Patch, Massenbilanz, Flächen-/Massenstrom-Mittelwerte, Punkt-Probes, automatischer Konvergenz-Stopp.
+  5. **`materials.upsert` (`Custom Material Editor` — neuer RPC-Endpunkt):** Temperaturabhängige Stoffwertkurven (Sutherland, JANAF $c_p(T)$, stückweise linear, orthotrope Wärmeleitfähigkeit $[k_{xx}, k_{yy}, k_{zz}]$), persistiert in `resources/materials_db/`.
+  6. **`Expressions` (`Rand-Profile & fvOptions-Quellterme`) & `ModuleRegistry`-Aufnahme:** 7D-SI-geprüfte Expressions & CSV-Profiltabellen sowie formale Aufnahme von `Solidification`, `Icing`, `PopulationBalance`, `Electrochemistry`, `VBM` und `Fiber` in `ModuleRegistry`.
 

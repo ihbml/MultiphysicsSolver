@@ -13,7 +13,11 @@ use crate::ui::theme::{
 #[derive(Debug, Default)]
 pub struct TopBarActions {
     pub import_cad_clicked: bool,
+    pub open_case_clicked: bool,
     pub save_project_clicked: bool,
+    pub validate_case_clicked: bool,
+    pub generate_case_clicked: bool,
+    pub reset_all_clicked: bool,
     pub run_solver_clicked: bool,
 }
 
@@ -47,8 +51,26 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                         actions.import_cad_clicked = true;
                         ui.close_menu();
                     }
+                    if ui.button("Open OpenFOAM Case Folder...").clicked() {
+                        actions.open_case_clicked = true;
+                        ui.close_menu();
+                    }
                     if ui.button("Save project.toml...").clicked() {
                         actions.save_project_clicked = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Validate Case").clicked() {
+                        actions.validate_case_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Generate OpenFOAM Case").clicked() {
+                        actions.generate_case_clicked = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Reset All Settings to Defaults").clicked() {
+                        actions.reset_all_clicked = true;
                         ui.close_menu();
                     }
                     ui.separator();

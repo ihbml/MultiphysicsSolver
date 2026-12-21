@@ -1,8 +1,10 @@
 //! Central Single-Source-of-Truth state for the CFDSolver Cockpit.
 
+pub mod backend_session;
 pub mod compare_state;
 pub mod gizmos;
 pub mod physics_catalog;
+pub mod physics_catalog_ext;
 pub mod post_state;
 pub mod rule_dsl;
 pub mod solve_state;
@@ -14,6 +16,7 @@ use std::collections::BTreeMap;
 use crate::io::{build_demo_turbine_blade, load_materials_db, MaterialEntry, SurfaceRenderData};
 use crate::ipc::{ModuleSchema, RevisionClock, SystemHelloResult};
 use crate::render::colormaps::ColormapId;
+use crate::state::backend_session::BackendSessionState;
 use crate::state::compare_state::CompareState;
 use crate::state::gizmos::ActorGizmoState;
 use crate::state::post_state::{PostState, ScalarFieldId};
@@ -224,6 +227,7 @@ pub struct CockpitState {
     pub import_cad_requested: bool,
 
     pub backend_status: BackendStatus,
+    pub backend: BackendSessionState,
     pub hello: Option<SystemHelloResult>,
     pub schema_catalog: Vec<ModuleSchema>,
     pub active_blocks: Vec<ActivePhysicsBlock>,
@@ -276,7 +280,7 @@ fn seed_default_physics_blocks() -> Vec<ActivePhysicsBlock> {
             module_id: "Viscous".into(),
             display_name: "Fluid Flow · k-omega SST".into(),
             ui_category: "flow_turbulence".into(),
-            variant: "SST k-omega".into(),
+            variant: "k-omega SST".into(),
             expanded: true,
             values: v_params,
         },
@@ -284,7 +288,7 @@ fn seed_default_physics_blocks() -> Vec<ActivePhysicsBlock> {
             module_id: "Energy".into(),
             display_name: "Multi-Region CHT · Anisotropic".into(),
             ui_category: "thermal".into(),
-            variant: "Coupled CHT".into(),
+            variant: "sensibleEnthalpy".into(),
             expanded: false,
             values: e_params,
         },
@@ -363,6 +367,7 @@ impl Default for CockpitState {
             import_cad_requested: false,
 
             backend_status: BackendStatus::Connecting,
+            backend: BackendSessionState::default(),
             hello: None,
             schema_catalog,
             active_blocks,
@@ -603,6 +608,20 @@ impl CockpitState {
             self.redo_stack.clear();
             self.viewport_dirty = true;
         }
+    }
+
+    pub fn reset_all_to_defaults(&mut self) {
+        for block in &mut self.active_blocks {
+            physics_catalog::reset_block_defaults(block);
+        }
+        self.backend.reset_mesh_defaults();
+        self.backend.reset_solver_defaults();
+        self.solve = SolveState::from_surface(&self.surface);
+        self.sync_graph();
+        self.previz_dirty = true;
+        self.viewport_dirty = true;
+        self.last_status_msg =
+            "All physics, mesh, and solver settings reset to defaults".into();
     }
 
     pub fn undo(&mut self) {

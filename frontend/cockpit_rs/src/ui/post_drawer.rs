@@ -7,6 +7,7 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKi
 use egui_plot::{Corner, Legend, Line, LineStyle, Plot, PlotPoint, PlotPoints, Points, Text, VLine};
 
 use crate::render::colormaps::{build_lut_rgba, pick_signal_color, ColormapId};
+use crate::state::backend_session::BackendAction;
 use crate::state::post_state::ScalarFieldId;
 use crate::state::CockpitState;
 use crate::ui::theme::{
@@ -22,6 +23,9 @@ const PREVIEW_STEPS: usize = 64;
 pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
     ui.spacing_mut().slider_width = 104.0_f32;
     let (mut lut_dirty, mut field_dirty, mut view_dirty) = (false, false, false);
+
+    draw_backend_results_card(ui, state);
+    ui.add_space(5.0_f32);
 
     // 1. Scalar Field Card (Amber Gold semantic stripe)
     draw_striped_card(ui, AMBER_GOLD, |ui| {
@@ -432,6 +436,94 @@ fn format_tick(val: f32) -> String {
         format!("{val:.1}")
     } else {
         format!("{val:.2}")
+    }
+}
+
+fn draw_backend_results_card(ui: &mut egui::Ui, state: &mut CockpitState) {
+    draw_striped_card(ui, ELECTRIC_BLUE_TINT, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Backend Results").strong().size(11.5_f32));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(egui::Button::new(RichText::new("Open Case...").size(9.5_f32).color(TEXT_PRIMARY)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2))).clicked() {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        state.backend.push_action(BackendAction::OpenCaseDir(dir));
+                    }
+                }
+            });
+        });
+        let case_lbl = state
+            .backend
+            .active_case_dir
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "(no case open)".into());
+        ui.label(RichText::new(case_lbl).monospace().size(9.0_f32).color(TEXT_MUTED));
+
+        let cur_time = state.backend.selected_time_dir.clone();
+        let mut next_time = cur_time.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Time").size(10.0_f32).color(TEXT_MUTED));
+            egui::ComboBox::from_id_salt("post_backend_time")
+                .selected_text(if next_time.is_empty() { "(none)" } else { &next_time })
+                .width((ui.available_width() - 4.0_f32).max(80.0_f32))
+                .show_ui(ui, |ui| {
+                    for t in &state.backend.result_times {
+                        ui.selectable_value(&mut next_time, t.name.clone(), &t.name);
+                    }
+                });
+        });
+        if next_time != cur_time && !next_time.is_empty() {
+            state.backend.push_action(BackendAction::ListResultsFields(next_time));
+        }
+
+        let cur_field = state.backend.selected_result_field.clone();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Field").size(10.0_f32).color(TEXT_MUTED));
+            let sel_txt = state
+                .backend
+                .result_fields
+                .iter()
+                .find(|f| f.name == cur_field)
+                .map(format_field_meta)
+                .unwrap_or_else(|| "(none)".into());
+            egui::ComboBox::from_id_salt("post_backend_field")
+                .selected_text(sel_txt)
+                .width((ui.available_width() - 4.0_f32).max(80.0_f32))
+                .show_ui(ui, |ui| {
+                    for f in &state.backend.result_fields {
+                        ui.selectable_value(&mut state.backend.selected_result_field, f.name.clone(), format_field_meta(f));
+                    }
+                });
+        });
+
+        let can_load = state.backend.active_case_dir.is_some()
+            && !state.backend.selected_time_dir.is_empty()
+            && !state.backend.selected_result_field.is_empty();
+        if ui
+            .add_enabled(
+                can_load,
+                egui::Button::new(RichText::new("Load Field").size(10.0_f32).color(TEXT_PRIMARY))
+                    .min_size(egui::vec2(ui.available_width(), 20.0_f32))
+                    .fill(ACTIVE_PILL)
+                    .stroke(Stroke::new(1.0_f32, ELECTRIC_BLUE_TINT)),
+            )
+            .clicked()
+        {
+            state.backend.push_action(BackendAction::LoadResultField {
+                time_dir: state.backend.selected_time_dir.clone(),
+                field_name: state.backend.selected_result_field.clone(),
+            });
+        }
+    });
+}
+
+fn format_field_meta(f: &crate::ipc::protocol_ops::FieldMetaEntry) -> String {
+    if f.dimensions.is_empty() {
+        f.name.clone()
+    } else {
+        let dims: Vec<String> = f.dimensions.iter().map(|d| d.to_string()).collect();
+        format!("{} [{}]", f.name, dims.join(" "))
     }
 }
 

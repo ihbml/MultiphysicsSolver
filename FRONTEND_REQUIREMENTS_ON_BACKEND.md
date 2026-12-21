@@ -366,6 +366,43 @@ Bitte um kurze Bestätigung (gerne direkt via `support_status` in `schema.get` /
 
 ---
 
+### Paket 3.C (v0.3.1): Vollständige Backend-Integration, IPC-Lücken aus `service.py` & Neu geforderte Profi-Module
+
+Beim Live-Wiring des nativen Rust-Cockpits gegen alle IPC-Endpunkte (`backend/ipc/service.py`) und den erweiterten Modulkatalog (`physics_catalog.rs` / `physics_catalog_ext.rs`) wurden folgende konkrete Integrationslücken sowie neu benötigte Profi-Module identifiziert.
+
+#### A. 5 konkrete Lücken im bestehenden `backend/ipc/service.py` (beim Live-Wiring gefunden)
+
+1. **`case.generate` & `case.validate`:** Annahme vollständiger `module_configs` (`variant` + `parameters` inkl. `kOmegaSSTCoeffs` / `kEpsilonCoeffs` / `SpalartAllmarasCoeffs` / Thermal-BCs / `shellConduction`) sowie eines optionalen `numerics`-Blocks statt nur einer flachen Modulnamen-Liste.
+2. **`mesh.generate` (`_generate_mesh_payload`):** Durchreichen von `inflation` (`n_layers`, `first_layer_thickness_m`, `growth_ratio`), `refinement_zones` und `farfield_padding` an `MeshingConfig` (aktuell werden lediglich `base_cell_size_m` und `domain_mode` weitergereicht).
+3. **`solver.start` (`native_cpp20` / `multiphysics_cpp20`):** `shm_ring_name` immer im Response zurückliefern, optionales `async: true` (non-blocking) unterstützen sowie optionales Herausschreiben der konvergierten Felder (`U`, `p`, `T`) nach `case_dir/1/` für sofortiges `results.load`.
+4. **`results.load`:** Optionales `output_buffer_path` für einen binären Float-Dump (analog `CFDGEO01`/`CFDMSH02`) bei Netzen `> 100k` Zellen statt JSON-Array-Serialisierung.
+5. **`schema.get`:** Alle erweiterten Turbulenzkonstanten (`k-epsilon`, `SA`, `Transition SST`, `LES`) sowie `Energy`-Thermophysik-Parameter (`eos_model`, `cp_model`, `k_model`, `buoyancy_enabled`) analog zum Frontend-Katalog (`physics_catalog.rs` / `physics_catalog_ext.rs`) exportieren.
+
+#### B. 6 neu vom Backend eingeforderte Profi-Module & Eingabemöglichkeiten
+
+1. **`Numerics` (`Solver & Numerics`):**
+   * Kopplungs- und Druck-Geschwindigkeits-Algorithmen: `Coupled (JFNK/AMG)`, `SIMPLE`, `SIMPLEC`, `PISO`, `PIMPLE`.
+   * Diskretisierungsschemata: `grad_scheme`, `div_u_scheme`, `div_t_scheme`, `div_turb_scheme`, `pressure_interp`, `n_non_ortho_correctors`, `time_scheme` (`BDF1` / `BDF2` / `Crank-Nicolson`).
+   * Konvergenzsteuerung: Unterrelaxationsfaktoren (`p/u/t/k/omega/rho`), Gleichungstoleranzen & `max_inner_iters`.
+2. **`OperatingConditions` (`Operating & Reference`):**
+   * Betriebszustand: $p_{\text{op}}$, $T_{\text{op}}$, Referenzdruckpunkt, Gravitationsvektor $\mathbf{g}$.
+   * Aerodynamische Referenzgrößen: $A_{\text{ref}}$, $L_{\text{ref}}$, $U_\infty$, $\rho_\infty$.
+3. **`MovingMesh` (`MRF, Sliding Mesh AMI & 6-DOF / Overset`):**
+   * Rotationszonen (`RPM`, Achse, Ursprung), `AMI`-Gleitgitter, `6-DOF`-Starrkörper (Masse, Trägheitstensor, Remeshing) sowie `Overset`-Zonen.
+4. **`SurfaceMonitors` (`Force/Moment Reports, Integrale & Stop-Kriterien`):**
+   * Live $C_l, C_d, C_m$ pro Patch, Massenbilanz, Flächen-/Massenstrom-Mittelwerte, Punkt-Probes und automatischer Konvergenz-Stopp.
+5. **`materials.upsert` (`Custom Material Editor` — neuer RPC-Endpunkt):**
+   * Temperaturabhängige Stoffwertkurven (Sutherland, JANAF $c_p(T)$, stückweise linear, orthotrope Wärmeleitfähigkeit $[k_{xx}, k_{yy}, k_{zz}]$), persistent gespeichert in `resources/materials_db/`.
+6. **`Expressions` (`Rand-Profile & fvOptions-Quellterme`) & Modulregistrierung:**
+   * 7D-SI-geprüfte Expressions und CSV-Profiltabellen für Rand-Profile sowie `fvOptions`-Quellterme.
+   * Formale Aufnahme in `ModuleRegistry` von `Solidification`, `Icing`, `PopulationBalance`, `Electrochemistry`, `VBM` und `Fiber` (inkl. konsistentem `support_status` und Parameter-Schema).
+
+#### C. Hinweis zur UI-Reset-Semantik
+
+* Das Backend sollte in `schema.get` für jeden Parameter verlässliche, physikalisch gültige `default`-Werte (in SI-Einheiten) liefern, damit die Cockpit-Aktionen `Reset Tab`, `Reset Module Defaults` und `Reset All` deterministisch und synchron zum `CaseGenerator` funktionieren.
+
+---
+
 ### Paket 4: Solver-Kontrolle & Echtzeit-Streaming (`WslSimulationRunner`)
 
 * **Inputs vom Frontend (UI -> Backend):**

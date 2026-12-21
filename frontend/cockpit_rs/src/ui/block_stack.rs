@@ -8,6 +8,7 @@
 use egui::{Color32, CornerRadius, Pos2, RichText, Shape, Stroke};
 
 use crate::ipc::ModuleSchema;
+use crate::state::backend_session::BackendAction;
 use crate::state::physics_catalog;
 use crate::state::workflow_graph::GraphSelection;
 use crate::state::{CockpitState, ParamValue, WorkspaceTab};
@@ -164,16 +165,17 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 );
                             });
                             ui.add_space(2.0);
-                            let import_btn = egui::Button::new(
-                                RichText::new("Import CAD...")
-                                    .size(10.5)
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .min_size(egui::vec2(ui.available_width(), 22.0))
-                            .fill(ACTIVE_PILL)
-                            .stroke(Stroke::new(1.0_f32, HAIRLINE));
-                            if ui.add(import_btn).clicked() {
-                                state.import_cad_requested = true;
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 4.0) * 0.5;
+                                if ui.add(egui::Button::new(RichText::new("Import CAD...").size(10.0).color(TEXT_PRIMARY)).min_size(egui::vec2(w, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE))).clicked() {
+                                    state.import_cad_requested = true;
+                                }
+                                if ui.add(egui::Button::new(RichText::new("GLOBE Preview").size(10.0).color(TEXT_PRIMARY)).min_size(egui::vec2(w, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, ELECTRIC_BLUE))).clicked() {
+                                    state.backend.push_action(BackendAction::PreviewGlobe);
+                                }
+                            });
+                            if let Some(gp) = &state.backend.last_globe_preview {
+                                ui.label(RichText::new(format!("Cl {:+.3} · Cd {:.4} · Re {:.2e}", gp.cl_est, gp.cd_p_est + gp.cd_f_est, gp.reynolds_num)).monospace().size(9.0).color(EMERALD_OK));
                             }
                         }
                     });
@@ -184,11 +186,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                     let mut mesh_expanded = ui.data_mut(|d| {
                         *d.get_temp_mut_or(mesh_exp_id, state.tab == WorkspaceTab::Meshing)
                     });
-                    let base_cell_id = ui.id().with("blk_02_base_cell_mm");
-                    let bl_layers_id = ui.id().with("blk_02_bl_layers");
                     let yplus_tmp_id = ui.id().with("blk_02_target_y_plus");
-                    let mut base_cell_mm = ui.data_mut(|d| *d.get_temp_mut_or(base_cell_id, 4.0_f64));
-                    let mut bl_layers = ui.data_mut(|d| *d.get_temp_mut_or(bl_layers_id, 12_u32));
                     let linked_yplus = state.active_blocks.iter().find_map(|b| {
                         if b.module_id == "Viscous" {
                             if let Some(ParamValue::Float(v)) = b.values.get("target_y_plus") {
@@ -250,47 +248,44 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
 
                         if mesh_expanded {
                             ui.add_space(4.0);
-                            draw_mesh_drag_row(ui, "Base Cell [mm]", &mut base_cell_mm, 0.05..=200.0, 0.1, 2);
+                            draw_mesh_drag_row(ui, "Base Cell [mm]", &mut state.backend.mesh_base_cell_mm, 0.05..=200.0, 0.1, 2);
                             ui.horizontal(|ui| {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::DragValue::new(&mut bl_layers)
-                                                .range(0..=40)
-                                                .speed(0.25),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new("BL Layers")
-                                                        .size(10.0)
-                                                        .color(TEXT_MUTED),
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
+                                ui.label(RichText::new("Domain").size(10.0).color(TEXT_MUTED));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    egui::ComboBox::from_id_salt("blk_02_domain_mode").selected_text(state.backend.mesh_domain_mode.clone()).width(122.0).show_ui(ui, |ui| {
+                                        for m in ["internal_fluid", "external_aero", "cht_conjugate"] {
+                                            ui.selectable_value(&mut state.backend.mesh_domain_mode, m.into(), m);
+                                        }
+                                    });
+                                });
                             });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("BL Layers").size(10.0).color(TEXT_MUTED));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add(egui::DragValue::new(&mut state.backend.bl_layers).range(0..=40).speed(0.25));
+                                });
+                            });
+                            draw_mesh_drag_row(ui, "BL Growth", &mut state.backend.bl_growth_ratio, 1.05..=2.0, 0.01, 2);
+                            draw_mesh_drag_row(ui, "1st Layer [µm]", &mut state.backend.bl_first_layer_um, 0.1..=5000.0, 0.5, 1);
                             if draw_mesh_drag_row(ui, "Target y+", &mut target_y_plus, 0.05..=300.0, 0.05, 2) {
-                                if let Some(visc) = state
-                                    .active_blocks
-                                    .iter_mut()
-                                    .find(|b| b.module_id == "Viscous")
-                                {
-                                    if let Some(ParamValue::Float(v)) = visc.values.get_mut("target_y_plus") {
-                                        *v = target_y_plus;
-                                        changed = true;
-                                    }
+                                if let Some(visc) = state.active_blocks.iter_mut().find(|b| b.module_id == "Viscous") {
+                                    if let Some(ParamValue::Float(v)) = visc.values.get_mut("target_y_plus") { *v = target_y_plus; changed = true; }
                                 }
                             }
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                let w = (ui.available_width() - 4.0) * 0.62;
+                                if ui.add(egui::Button::new(RichText::new("Generate Mesh").size(10.0).color(TEXT_PRIMARY)).min_size(egui::vec2(w, 21.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, ACID_LIME))).clicked() {
+                                    state.backend.push_action(BackendAction::GenerateMesh);
+                                }
+                                if ui.add(egui::Button::new(RichText::new("Reset").size(10.0).color(TEXT_MUTED)).min_size(egui::vec2(ui.available_width(), 21.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE))).clicked() {
+                                    state.backend.reset_mesh_defaults();
+                                }
+                            });
                         }
                     });
                     ui.data_mut(|d| {
                         d.insert_temp(mesh_exp_id, mesh_expanded);
-                        d.insert_temp(base_cell_id, base_cell_mm);
-                        d.insert_temp(bl_layers_id, bl_layers);
                         d.insert_temp(yplus_tmp_id, target_y_plus);
                     });
                     ui.add_space(5.0);
@@ -479,6 +474,29 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                     }
                 });
                 ui.data_mut(|d| d.insert_temp(bc_exp_id, show_expr));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let bw = (ui.available_width() - 8.0) / 3.0;
+                    if ui.add(egui::Button::new(RichText::new("Validate").size(10.0).color(TEXT_PRIMARY)).min_size(egui::vec2(bw, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE))).clicked() {
+                        state.backend.push_action(BackendAction::ValidateCase);
+                    }
+                    if ui.add(egui::Button::new(RichText::new("Generate Case").size(9.5).color(TEXT_PRIMARY)).min_size(egui::vec2(bw, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, ELECTRIC_BLUE))).clicked() {
+                        state.backend.push_action(BackendAction::GenerateCase);
+                    }
+                    if ui.add(egui::Button::new(RichText::new("Reset All").size(10.0).color(TEXT_MUTED)).min_size(egui::vec2(bw, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE))).clicked() {
+                        state.backend.push_action(BackendAction::ResetAllDefaults);
+                    }
+                });
+                if let Some(v) = &state.backend.last_validation {
+                    let (msg, col) = if v.is_valid && v.warnings.is_empty() {
+                        (format!("Valid · {}", v.selected_solver), EMERALD_OK)
+                    } else if v.is_valid {
+                        (format!("Valid · {} ({} warn)", v.selected_solver, v.warnings.len()), AMBER_GOLD)
+                    } else {
+                        (format!("{} error(s) · {} warn(s)", v.errors.len(), v.warnings.len()), CRIMSON_RED)
+                    };
+                    ui.label(RichText::new(msg).monospace().size(9.5).color(col));
+                }
 
                 if let Some(id) = open_config {
                     state.config_modal_module_id = Some(id);

@@ -9,6 +9,7 @@ use glam::{DVec3, Vec4};
 
 use crate::render::camera::camera_relative_f32;
 use crate::render::CameraState;
+use crate::state::backend_session::{BackendAction, SolverExecMode};
 use crate::state::CockpitState;
 use crate::ui::theme::{
     ACID_LIME, AMBER_GOLD, CARBON, CRIMSON_RED, ELECTRIC_BLUE_TINT, ELECTRIC_VIOLET, ELEVATED,
@@ -135,8 +136,11 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                 ui.separator();
 
                 ui.horizontal(|ui| {
+                    if action_button(ui, "Start/Run", Color32::WHITE, EMERALD_OK).clicked() {
+                        state.backend.push_action(BackendAction::StartSolver);
+                    }
                     let is_active = state.solve.running && !state.solve.paused;
-                    let (lbl, border) = if is_active { ("Pause", AMBER_GOLD) } else { ("Resume", EMERALD_OK) };
+                    let (lbl, border) = if is_active { ("Pause", AMBER_GOLD) } else { ("Resume", HAIRLINE) };
                     if action_button(ui, lbl, TEXT_PRIMARY, border).clicked() {
                         if is_active {
                             state.solve.paused = true;
@@ -148,17 +152,44 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                         }
                     }
                     if action_button(ui, "Write Now", TEXT_PRIMARY, HAIRLINE).clicked() {
-                        state.last_status_msg = format!("Write requested at iter {}", state.solve.iteration);
+                        state.backend.push_action(BackendAction::WriteNow);
                     }
-                    if action_button(ui, "Stop", CRIMSON_RED, CRIMSON_RED.gamma_multiply(0.6_f32)).clicked() {
-                        state.solve.running = false;
-                        state.solve.paused = false;
-                        state.last_status_msg = format!("Solver stopped at iter {}", state.solve.iteration);
+                });
+                ui.add_space(4.0_f32);
+                ui.horizontal(|ui| {
+                    if action_button(ui, "Stop", AMBER_GOLD, AMBER_GOLD.gamma_multiply(0.6_f32)).clicked() {
+                        state.backend.push_action(BackendAction::StopGraceful);
+                    }
+                    if action_button(ui, "Abort", CRIMSON_RED, CRIMSON_RED.gamma_multiply(0.6_f32)).clicked() {
+                        state.backend.push_action(BackendAction::AbortSolver);
+                    }
+                    if action_button(ui, "Reset Solver", TEXT_PRIMARY, HAIRLINE).clicked() {
+                        state.backend.reset_solver_defaults();
+                        state.last_status_msg = "Solver settings reset to defaults".into();
                     }
                 });
 
                 ui.add_space(6.0_f32);
                 egui::Grid::new("solver_controls_grid").num_columns(2).spacing([8.0_f32, 5.0_f32]).show(ui, |ui| {
+                    ui.label(RichText::new("Solver Mode").size(10.0_f32).color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("solve_exec_mode")
+                        .selected_text(state.backend.selected_solver_mode.label())
+                        .width(136.0_f32)
+                        .show_ui(ui, |ui| {
+                            for mode in SolverExecMode::ALL {
+                                ui.selectable_value(&mut state.backend.selected_solver_mode, mode, mode.label());
+                            }
+                        });
+                    ui.end_row();
+                    ui.label(RichText::new("MPI Ranks").size(10.0_f32).color(TEXT_MUTED));
+                    ui.add(egui::DragValue::new(&mut state.backend.mpi_ranks).range(1..=512).speed(0.2));
+                    ui.end_row();
+                    ui.label(RichText::new("End Time [s]").size(10.0_f32).color(TEXT_MUTED));
+                    ui.add(egui::DragValue::new(&mut state.backend.end_time).range(1.0e-6_f64..=1.0e6_f64).speed(0.05_f64).max_decimals(4));
+                    ui.end_row();
+                    ui.label(RichText::new("Write Interval [s]").size(10.0_f32).color(TEXT_MUTED));
+                    ui.add(egui::DragValue::new(&mut state.backend.write_interval).range(1.0e-6_f64..=1.0e5_f64).speed(0.01_f64).max_decimals(4));
+                    ui.end_row();
                     ui.label(RichText::new("Target Residual").size(10.0_f32).color(TEXT_MUTED));
                     ui.add(egui::DragValue::new(&mut state.solve.target_residual).range(1.0e-12_f64..=1.0e-1_f64).speed(1.0e-7_f64).custom_formatter(|v, _| format!("{v:.1e}")));
                     ui.end_row();
@@ -179,6 +210,50 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                     state.sci_field_dirty = true;
                     state.viewport_dirty = true;
                 }
+
+                ui.add_space(8.0_f32);
+                egui::CollapsingHeader::new(RichText::new("Phase-4 Optimization").strong().size(11.0_f32))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Mode").size(10.0_f32).color(TEXT_MUTED));
+                            let opt_modes = state.backend.opt_modes.clone();
+                            let sel = if state.backend.opt_selected_mode.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                state.backend.opt_selected_mode.clone()
+                            };
+                            egui::ComboBox::from_id_salt("opt_mode_combo")
+                                .selected_text(sel)
+                                .width(150.0_f32)
+                                .show_ui(ui, |ui| {
+                                    for mode in &opt_modes {
+                                        ui.selectable_value(&mut state.backend.opt_selected_mode, mode.clone(), mode);
+                                    }
+                                });
+                        });
+                        ui.add_space(4.0_f32);
+                        ui.horizontal(|ui| {
+                            if action_button(ui, "Start Opt", TEXT_PRIMARY, ELECTRIC_BLUE_TINT).clicked() {
+                                state.backend.push_action(BackendAction::StartOptimization);
+                            }
+                            if state.backend.active_opt_job_id.is_some()
+                                && action_button(ui, "Poll", TEXT_PRIMARY, HAIRLINE).clicked()
+                            {
+                                state.backend.push_action(BackendAction::PollOptimizationJob);
+                            }
+                            if action_button(ui, "Cancel", CRIMSON_RED, CRIMSON_RED.gamma_multiply(0.6_f32)).clicked() {
+                                state.backend.push_action(BackendAction::CancelOptimizationJob);
+                            }
+                        });
+                        ui.add_space(3.0_f32);
+                        ui.label(
+                            RichText::new(&state.backend.opt_status_summary)
+                                .monospace()
+                                .size(9.5_f32)
+                                .color(TEXT_MUTED),
+                        );
+                    });
             });
         });
 }

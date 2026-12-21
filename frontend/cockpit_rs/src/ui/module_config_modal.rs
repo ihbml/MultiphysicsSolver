@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 
 use crate::ipc::{ModuleSchema, ParameterSchema};
-use crate::state::physics_catalog::{build_fallback_schemas, hydrate_block_defaults, reset_block_defaults};
+use crate::state::physics_catalog::{
+    build_fallback_schemas, hydrate_block_defaults, reset_block_defaults, reset_block_tab_defaults,
+};
 use crate::state::{ActivePhysicsBlock, CockpitState, ParamValue};
 use crate::ui::theme::{
     category_stripe_color, ACTIVE_BORDER, ACTIVE_PILL, CARBON, ELECTRIC_BLUE, HAIRLINE, OBSIDIAN,
@@ -18,6 +20,7 @@ struct ModalActions {
     apply_close: bool,
     enable_add: bool,
     reset: bool,
+    reset_tab: bool,
     dirty: bool,
     vis_trigger: bool,
 }
@@ -45,6 +48,7 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
 
     let mut is_open = true;
     let mut act = ModalActions::default();
+    let mut active_tab_name: Option<String> = None;
     let frame = egui::Frame::new().fill(CARBON).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::same(12));
 
     egui::Window::new(format!("{} · Configuration", schema.display_name))
@@ -70,6 +74,7 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
 
                 draw_tab_strip(ui, &tabs, &mut active_tab);
                 ctx.data_mut(|d| d.insert_temp(tab_id, active_tab.clone()));
+                active_tab_name = Some(active_tab.clone());
                 ui.separator();
 
                 let block = &mut state.active_blocks[idx];
@@ -84,7 +89,7 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
             draw_footer_bar(ui, block_idx.is_some(), &mut act);
         });
 
-    apply_modal_actions(ctx, state, &module_id, &schema, from_fallback, is_open, act);
+    apply_modal_actions(ctx, state, &module_id, &schema, from_fallback, active_tab_name.as_deref(), is_open, act);
 }
 
 fn draw_header_card(
@@ -214,8 +219,10 @@ fn draw_inactive_card(ui: &mut egui::Ui, schema: &ModuleSchema, act: &mut ModalA
 fn draw_footer_bar(ui: &mut egui::Ui, has_block: bool, act: &mut ModalActions) {
     ui.horizontal(|ui| {
         if has_block {
-            let btn = egui::Button::new(RichText::new("Reset Defaults").size(11.0).color(TEXT_MUTED)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2));
-            if ui.add(btn).clicked() { act.reset = true; }
+            let rst_mod = egui::Button::new(RichText::new("Reset Module Defaults").size(11.0).color(TEXT_MUTED)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2));
+            if ui.add(rst_mod).clicked() { act.reset = true; }
+            let rst_tab = egui::Button::new(RichText::new("Reset Tab").size(11.0).color(TEXT_MUTED)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2));
+            if ui.add(rst_tab).clicked() { act.reset_tab = true; }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if has_block {
@@ -228,12 +235,14 @@ fn draw_footer_bar(ui: &mut egui::Ui, has_block: bool, act: &mut ModalActions) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_modal_actions(
     ctx: &egui::Context,
     state: &mut CockpitState,
     module_id: &str,
     schema: &ModuleSchema,
     from_fallback: bool,
+    active_tab: Option<&str>,
     is_open: bool,
     act: ModalActions,
 ) {
@@ -259,8 +268,30 @@ fn apply_modal_actions(
             state.sync_graph();
             state.previz_dirty = true;
             state.viewport_dirty = true;
-            state.last_status_msg = format!("Reset {} to defaults", schema.display_name);
+            state.last_status_msg = format!("Reset {} to factory defaults", schema.display_name);
             ctx.request_repaint();
+        }
+    }
+    if act.reset_tab {
+        if let Some(tab_name) = active_tab {
+            if let Some(block) = state.active_blocks.iter_mut().find(|b| b.module_id == module_id) {
+                reset_block_tab_defaults(block, tab_name);
+                if !from_fallback {
+                    let fresh = ActivePhysicsBlock::from_schema(schema);
+                    for (k, p) in &schema.parameters {
+                        if p.tab.as_deref().unwrap_or("General") == tab_name {
+                            if let Some(v) = fresh.values.get(k) {
+                                block.values.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+                state.sync_graph();
+                state.previz_dirty = true;
+                state.viewport_dirty = true;
+                state.last_status_msg = format!("Reset {} · {} to defaults", schema.display_name, tab_name);
+                ctx.request_repaint();
+            }
         }
     }
     if act.dirty {
@@ -299,18 +330,56 @@ fn collect_tabs(schema: &ModuleSchema) -> Vec<String> {
 
 fn tab_order_rank(tab: &str) -> usize {
     match tab {
-        "Model & Options" | "Model Options" | "Tracking" | "Thermal Wall BC" => 0,
-        "Model Constants" | "Physical Models" | "Electrical" | "Shell Conduction" => 1,
-        "Solidification" => 2,
+        "Model & Options"
+        | "Model Options"
+        | "Tracking"
+        | "Thermal Wall BC"
+        | "Discretization"
+        | "Operating Point"
+        | "Motion Setup" => 0,
+        "Model Constants"
+        | "Physical Models"
+        | "Electrical"
+        | "Shell Conduction"
+        | "Relaxation & Tolerances"
+        | "Reference Values"
+        | "Rigid Body / Options" => 1,
+        "Solidification"
+        | "Cavitation & Forces"
+        | "ECM & Thermal Runaway" => 2,
+        "Thermophysics & Sources" => 3,
         _ => 10,
     }
 }
 
 fn group_order_rank(group: &str) -> usize {
     match group {
-        "Inlet Turbulence" | "Phase Setup" | "Boundary Formulation" => 0,
-        "Near-Wall & Options" | "Numerics & Interface" => 1,
-        "Corrections" => 2,
+        "Inlet Turbulence"
+        | "Phase Setup"
+        | "Boundary Formulation"
+        | "Spatial & Temporal Schemes"
+        | "Under-Relaxation Factors"
+        | "Radiation Model"
+        | "Operating Conditions"
+        | "Rotation & Axis"
+        | "2RC Equivalent Circuit" => 0,
+        "Near-Wall & Options"
+        | "Numerics & Interface"
+        | "Angular Discretization"
+        | "Convergence Criteria"
+        | "Reference Quantities"
+        | "6-DOF & Remeshing"
+        | "k-omega SST Constants"
+        | "Thermophysical Laws & Reference"
+        | "Thermal Runaway" => 1,
+        "Corrections"
+        | "k-epsilon Constants"
+        | "ODE & Turbulence-Chemistry"
+        | "Cavitation & Interphase"
+        | "Source Terms & Buoyancy" => 2,
+        "Spalart-Allmaras Constants" => 3,
+        "Transition Constants" => 4,
+        "LES / DES Constants" => 5,
         _ => 10,
     }
 }

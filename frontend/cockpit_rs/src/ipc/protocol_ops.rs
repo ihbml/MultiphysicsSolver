@@ -1,0 +1,309 @@
+//! Typed JSON-RPC 2.0 response payloads for CFDSolver operational IPC endpoints.
+//! Mirrors `backend/ipc/service.py`, `backend/ipc/optimization_ipc.py`, and
+//! `backend/native_rust/foam_reader.py`.
+
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MaterialSummary {
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GlobePreviewResult {
+    pub geometry_id: String,
+    pub n_faces: usize,
+    #[serde(default)]
+    pub cp_surf: Vec<f64>,
+    #[serde(default)]
+    pub tau_w_surf: Vec<[f64; 3]>,
+    pub cl_est: f64,
+    pub cd_p_est: f64,
+    pub cd_f_est: f64,
+    pub reynolds_num: f64,
+    #[serde(default)]
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PatchesUpdateResult {
+    pub geometry_id: String,
+    pub geometry_revision: u64,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub binary_buffer_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MeshQualitySummary {
+    #[serde(default)]
+    pub n_cells: usize,
+    #[serde(default)]
+    pub n_points: usize,
+    #[serde(default)]
+    pub n_faces: usize,
+    #[serde(default)]
+    pub max_skewness: f64,
+    #[serde(default)]
+    pub max_non_ortho: f64,
+    #[serde(default)]
+    pub min_volume: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MeshGenerateResult {
+    pub mesh_id: String,
+    pub mesh_revision: u64,
+    #[serde(default)]
+    pub cell_count: usize,
+    #[serde(rename = "polyMesh_path", default)]
+    pub poly_mesh_path: Option<String>,
+    #[serde(default)]
+    pub quality_report: Option<MeshQualitySummary>,
+    #[serde(default)]
+    pub binary_buffer_path: Option<String>,
+    #[serde(default)]
+    pub binary_buffer_bytes: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ValidationErrorItem {
+    #[serde(default)]
+    pub parameter_path: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaseValidateResult {
+    #[serde(default)]
+    pub is_valid: bool,
+    #[serde(default)]
+    pub selected_solver: String,
+    #[serde(default)]
+    pub errors: Vec<ValidationErrorItem>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaseGenerateResult {
+    pub case_dir: String,
+    pub solver_name: String,
+    #[serde(default)]
+    pub generated_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SolverStartResult {
+    pub run_id: String,
+    pub status: String,
+    #[serde(default)]
+    pub case_dir: String,
+    #[serde(default)]
+    pub solver_mode: String,
+    #[serde(default)]
+    pub iterations: Option<u32>,
+    #[serde(default)]
+    pub converged: Option<bool>,
+    #[serde(default)]
+    pub residual_u: Option<f64>,
+    #[serde(default)]
+    pub residual_p: Option<f64>,
+    #[serde(default)]
+    pub residual_t: Option<f64>,
+    #[serde(default)]
+    pub max_continuity_err: Option<f64>,
+    #[serde(default)]
+    pub shm_ring_name: Option<String>,
+    #[serde(default)]
+    pub active_modules: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SolverActionResult {
+    #[serde(default)]
+    pub run_id: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub case_dir: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TimeDirEntry {
+    #[serde(alias = "time_dir", alias = "dir_name", default)]
+    pub name: String,
+    #[serde(alias = "time", default)]
+    pub time_value: f64,
+    #[serde(alias = "available_fields", default)]
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResultsTimesResult {
+    pub case_dir: String,
+    #[serde(default)]
+    pub times: Vec<TimeDirEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FieldMetaEntry {
+    pub name: String,
+    #[serde(rename = "type", default)]
+    pub field_type: String,
+    #[serde(default)]
+    pub dimensions: Vec<i32>,
+    #[serde(default)]
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResultsFieldsResult {
+    pub time_dir: String,
+    #[serde(default)]
+    pub fields: Vec<FieldMetaEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResultsLoadResult {
+    pub name: String,
+    #[serde(default)]
+    pub dimensions: Vec<i32>,
+    #[serde(default)]
+    pub is_vector: bool,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub internal_field: serde_json::Value,
+    #[serde(default)]
+    pub boundary_fields: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OptCapabilitiesResult {
+    #[serde(default)]
+    pub schema_version: String,
+    #[serde(default)]
+    pub modes: Vec<String>,
+    #[serde(default)]
+    pub design_mappings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct JobStatusResult {
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub progress: Option<f64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub result: Option<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_dir_entry_accepts_foam_reader_and_canonical_keys() {
+        // Shape emitted by backend/native_rust/foam_reader.py TimeStepInfo.to_dict()
+        let raw_backend = r#"{
+            "time": 0.25,
+            "time_dir": "0.25",
+            "reconstructed": true,
+            "available_fields": ["T", "U", "p"]
+        }"#;
+        let t1: TimeDirEntry = serde_json::from_str(raw_backend).expect("parse backend TimeStepInfo");
+        assert_eq!(t1.name, "0.25");
+        assert!((t1.time_value - 0.25).abs() < 1e-12);
+        assert_eq!(t1.fields, vec!["T", "U", "p"]);
+
+        let raw_alt = r#"{"dir_name": "0", "time": 0.0, "fields": ["p"]}"#;
+        let t2: TimeDirEntry = serde_json::from_str(raw_alt).expect("parse dir_name alias");
+        assert_eq!(t2.name, "0");
+        assert_eq!(t2.fields, vec!["p"]);
+
+        let raw_canon = r#"{"name": "1", "time_value": 1.0, "fields": ["U"]}"#;
+        let t3: TimeDirEntry = serde_json::from_str(raw_canon).expect("parse canonical");
+        assert_eq!(t3.name, "1");
+        assert!((t3.time_value - 1.0).abs() < 1e-12);
+        assert_eq!(t3.fields, vec!["U"]);
+    }
+
+    #[test]
+    fn mesh_validate_solver_and_results_payloads_deserialize() {
+        let mesh: MeshGenerateResult = serde_json::from_str(
+            r#"{
+                "mesh_id": "mesh_abc",
+                "mesh_revision": 1,
+                "cell_count": 64,
+                "polyMesh_path": "/tmp/case/constant/polyMesh",
+                "quality_report": {
+                    "n_cells": 64, "n_points": 125, "n_faces": 240,
+                    "max_skewness": 0.12, "max_non_ortho": 5.0, "min_volume": 1e-6
+                },
+                "binary_buffer_path": "/tmp/m.cfdmsh02",
+                "binary_buffer_bytes": 1700
+            }"#,
+        )
+        .expect("parse MeshGenerateResult");
+        assert_eq!(mesh.poly_mesh_path.as_deref(), Some("/tmp/case/constant/polyMesh"));
+        assert_eq!(mesh.quality_report.as_ref().map(|q| q.n_cells), Some(64));
+
+        let val: CaseValidateResult = serde_json::from_str(
+            r#"{
+                "is_valid": false,
+                "selected_solver": "chtMultiRegionFoam",
+                "errors": [{"parameter_path": "materials.foo", "code": "MATERIAL_NOT_FOUND", "message": "missing"}],
+                "warnings": ["check y+"]
+            }"#,
+        )
+        .expect("parse CaseValidateResult");
+        assert!(!val.is_valid);
+        assert_eq!(val.errors.len(), 1);
+        assert_eq!(val.warnings, vec!["check y+"]);
+
+        let solver: SolverStartResult = serde_json::from_str(
+            r#"{"run_id": "run_1", "status": "started", "case_dir": "/tmp/c", "solver_mode": "dry_run_registered"}"#,
+        )
+        .expect("parse SolverStartResult");
+        assert_eq!(solver.run_id, "run_1");
+        assert!(solver.iterations.is_none());
+
+        let fields: ResultsFieldsResult = serde_json::from_str(
+            r#"{"time_dir": "0", "fields": [{"name": "U", "type": "vector", "dimensions": [0,1,-1,0,0,0,0], "location": "cell"}]}"#,
+        )
+        .expect("parse ResultsFieldsResult");
+        assert_eq!(fields.fields[0].field_type, "vector");
+        assert_eq!(fields.fields[0].dimensions.len(), 7);
+
+        let loaded: ResultsLoadResult = serde_json::from_str(
+            r#"{"name": "p", "dimensions": [1,-1,-2,0,0,0,0], "is_vector": false, "location": "cell", "source": "boundary_field", "internal_field": [101325.0], "boundary_fields": {}}"#,
+        )
+        .expect("parse ResultsLoadResult");
+        assert_eq!(loaded.name, "p");
+        assert_eq!(loaded.dimensions.len(), 7);
+
+        let action: SolverActionResult =
+            serde_json::from_str(r#"{"status": "write_requested", "case_dir": "/tmp/c"}"#)
+                .expect("parse SolverActionResult");
+        assert!(action.run_id.is_none());
+        assert_eq!(action.status, "write_requested");
+
+        let mats: Vec<MaterialSummary> =
+            serde_json::from_str(r#"[{"name": "Air", "category": "gas", "density": 1.204}]"#)
+                .expect("parse MaterialSummary");
+        assert_eq!(mats[0].name, "Air");
+        assert_eq!(mats[0].category, "gas");
+    }
+}

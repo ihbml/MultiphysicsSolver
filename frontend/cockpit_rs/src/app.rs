@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use eframe::egui_wgpu;
 use glam::Vec2;
 
-use crate::io::{parse_cfdgeo01, SurfaceRenderData};
-use crate::ipc::{IpcClient, IpcEvent};
+use crate::app_backend::{dispatch_backend_actions, handle_ipc_event};
+use crate::ipc::IpcClient;
 use crate::render::{nan_linear_rgba, CameraPreset, CameraState, SciUniforms, ViewportRenderer};
+use crate::state::backend_session::BackendAction;
 use crate::state::{BackendStatus, CockpitState, OverlayMode, WorkspaceTab};
 use crate::ui::{
     bc_hud::draw_bc_hud_overlays,
@@ -122,6 +123,9 @@ impl CfdCockpitApp {
             Ok(client) => {
                 let _ = client.request_hello();
                 let _ = client.request_schema();
+                let _ = client.request_materials_list();
+                let _ = client.request_physics_capabilities();
+                let _ = client.request_optimization_capabilities();
                 Some(client)
             }
             Err(err) => {
@@ -146,64 +150,17 @@ impl CfdCockpitApp {
     }
 
     fn poll_ipc(&mut self) {
-        let Some(ipc) = &self.ipc else { return };
-        for ev in ipc.poll_events() {
-            match ev {
-                IpcEvent::Hello(h) => {
-                    self.state.backend_status = BackendStatus::Ready(h.backend_version.clone());
-                    self.state.last_status_msg = format!(
-                        "Connected to backend v{} ({} capabilities)",
-                        h.backend_version,
-                        h.capabilities.len()
-                    );
-                    self.state.hello = Some(h);
-                }
-                IpcEvent::SchemaLoaded(schemas) => {
-                    let count = schemas.len();
-                    self.state.install_schema(schemas);
-                    self.state.last_status_msg =
-                        format!("Loaded {count} multiphysics modules from schema.get");
-                }
-                IpcEvent::GeometryImported(res) => {
-                    if let Some(buf_path) = res.binary_buffer_path.as_deref() {
-                        match std::fs::read(buf_path).and_then(|bytes| {
-                            parse_cfdgeo01(&bytes)
-                                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-                        }) {
-                            Ok(geo) => {
-                                let name = self
-                                    .pending_import_file
-                                    .as_ref()
-                                    .and_then(|p| p.file_name())
-                                    .map(|s| s.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| res.geometry_id.clone());
-                                let surf = SurfaceRenderData::from_cfdgeo01(
-                                    name,
-                                    geo,
-                                    res.patches.clone(),
-                                );
-                                self.camera.fit_aabb(surf.aabb_min, surf.aabb_max);
-                                self.state.set_surface(surf);
-                                self.state.last_status_msg = format!(
-                                    "Imported {} ({} tris, watertight={})",
-                                    res.geometry_id, res.n_triangles, res.is_watertight
-                                );
-                            }
-                            Err(e) => {
-                                self.state.last_status_msg =
-                                    format!("Failed to read CFDGEO01 buffer: {e}");
-                            }
-                        }
-                    }
-                }
-                IpcEvent::RpcError { method, message } => {
-                    self.state.last_status_msg = format!("IPC error in {method}: {message}");
-                }
-                IpcEvent::Disconnected(reason) => {
-                    self.state.backend_status = BackendStatus::Error(reason.clone());
-                    self.state.last_status_msg = format!("Backend IPC disconnected: {reason}");
-                }
-            }
+        let Some(ipc) = self.ipc.as_ref() else { return };
+        let events = ipc.poll_events();
+        let pending = self.pending_import_file.as_deref();
+        for ev in events {
+            handle_ipc_event(ev, &mut self.state, &mut self.camera, pending, Some(ipc));
+        }
+    }
+
+    fn trigger_open_case_dialog(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            self.state.backend.push_action(BackendAction::OpenCaseDir(dir));
         }
     }
 
@@ -347,17 +304,24 @@ impl eframe::App for CfdCockpitApp {
         if top_actions.import_cad_clicked {
             self.trigger_import_dialog();
         }
+        if top_actions.open_case_clicked {
+            self.trigger_open_case_dialog();
+        }
         if top_actions.save_project_clicked {
             self.trigger_save_project();
         }
+        if top_actions.validate_case_clicked {
+            self.state.backend.push_action(BackendAction::ValidateCase);
+        }
+        if top_actions.generate_case_clicked {
+            self.state.backend.push_action(BackendAction::GenerateCase);
+        }
+        if top_actions.reset_all_clicked {
+            self.state.backend.push_action(BackendAction::ResetAllDefaults);
+        }
         if top_actions.run_solver_clicked {
             self.state.set_tab(WorkspaceTab::Solve);
-            self.state.solve.running = true;
-            self.state.solve.paused = false;
-            self.state.last_status_msg = format!(
-                "Solving coupled FVM (iter {}/{})",
-                self.state.solve.iteration, self.state.solve.max_iterations
-            );
+            self.state.backend.push_action(BackendAction::StartSolver);
         }
 
         let logs = self
@@ -397,6 +361,7 @@ impl eframe::App for CfdCockpitApp {
         }
         draw_module_config_modal(ctx, &mut self.state);
         draw_howto_modal(ctx, &mut self.state);
+        dispatch_backend_actions(&mut self.state, self.ipc.as_ref(), &mut self.camera);
 
         // Central 3D Viewport Panel
         egui::CentralPanel::default()
