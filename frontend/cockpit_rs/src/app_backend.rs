@@ -2,7 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::io::{foam_mesh_to_surface, parse_cfdgeo01, parse_cfdmsh02, SurfaceRenderData};
+use crate::app_backend_payloads::{
+    build_mesh_generate_params, build_module_configs_json, build_rich_patches_json,
+    extract_module_params_json,
+};
+use crate::io::{
+    foam_mesh_to_surface, load_materials_db, open_shm_ring, parse_cfdgeo01, parse_cfdfld01,
+    parse_cfdmsh02, SurfaceRenderData,
+};
 use crate::ipc::{IpcClient, IpcEvent};
 use crate::render::colormaps::ColormapId;
 use crate::render::CameraState;
@@ -18,13 +25,6 @@ fn map_module_name(module_id: &str) -> String {
     }
 }
 
-fn map_patch_bc_type(bc_type: &str) -> &'static str {
-    let l = bc_type.to_ascii_lowercase();
-    if l.contains("inlet") { "velocity_inlet" }
-    else if l.contains("outlet") { "pressure_outlet" }
-    else if l.contains("sym") { "symmetry" }
-    else { "wall" }
-}
 fn active_backend_modules(state: &CockpitState) -> Vec<String> { state.active_blocks.iter().map(|b| map_module_name(&b.module_id)).collect() }
 fn temp_cases_root() -> PathBuf { std::env::temp_dir().join("cfdsolver_cases") }
 fn report_rpc(state: &mut CockpitState, label: &str, res: Result<u64, String>, ok_msg: String) {
@@ -32,14 +32,34 @@ fn report_rpc(state: &mut CockpitState, label: &str, res: Result<u64, String>, o
 }
 
 fn trigger_generate_case(state: &mut CockpitState, ipc: Option<&IpcClient>) {
-    let Some(ipc) = ipc else { state.last_status_msg = "Offline mode — cannot generate OpenFOAM case".into(); return; };
-    let patches: serde_json::Map<String, serde_json::Value> = state.patches.iter()
-        .map(|p| (p.name.clone(), serde_json::Value::String(map_patch_bc_type(&p.bc_type).into()))).collect();
-    let res = ipc.request_case_generate(
-        &state.backend.case_name, &temp_cases_root(), &state.backend.recommended_solver,
-        state.backend.end_time, state.solve.dt_s, state.backend.write_interval,
-        state.backend.mpi_ranks, serde_json::Value::Object(patches),
-    );
+    let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot generate OpenFOAM case".into(); return; };
+    let mut params = serde_json::json!({
+        "case_name": state.backend.case_name,
+        "target_dir": temp_cases_root().to_string_lossy(),
+        "solver_name": state.backend.recommended_solver,
+        "end_time": state.backend.end_time,
+        "delta_t": state.solve.dt_s,
+        "write_interval": state.backend.write_interval,
+        "mpi_ranks": state.backend.mpi_ranks,
+        "patches": build_rich_patches_json(state),
+        "active_modules": active_backend_modules(state),
+        "module_configs": build_module_configs_json(state),
+    });
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(gid) = &state.backend.active_geometry_id {
+            obj.insert("geometry_id".into(), serde_json::json!(gid));
+        }
+        for (key, mod_id) in [
+            ("numerics", "Numerics"),
+            ("operating_conditions", "OperatingConditions"),
+            ("surface_monitors", "SurfaceMonitors"),
+        ] {
+            if let Some(val) = extract_module_params_json(state, mod_id) {
+                obj.insert(key.into(), val);
+            }
+        }
+    }
+    let res = ipc.request_case_generate_full(params);
     let ok = format!("Generating OpenFOAM case '{}' ({})...", state.backend.case_name, state.backend.recommended_solver);
     report_rpc(state, "case.generate", res, ok);
 }
@@ -144,17 +164,23 @@ pub fn dispatch_backend_actions(
                 report_rpc(state, "geometry.preview_globe", ipc.request_geometry_preview_globe(&geo_id, [10.0, 0.0, 0.0], rho, nu, 101325.0), format!("Running GLOBE preview on {geo_id}..."));
             }
             BackendAction::GenerateMesh => {
-                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode — cannot generate mesh".into(); continue; };
+                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot generate mesh".into(); continue; };
                 let case_dir = temp_cases_root().join(&state.backend.case_name);
                 let out_buf = case_dir.join("preview.cfdmsh02");
-                let base_h = (state.backend.mesh_base_cell_mm * 1.0e-3).max(1.0e-6);
-                let res = ipc.request_mesh_generate(state.backend.active_geometry_id.as_deref(), state.backend.active_cad_path.as_deref(), Some(&case_dir), base_h, &state.backend.mesh_domain_mode, Some(&out_buf));
-                report_rpc(state, "mesh.generate", res, format!("Generating {} mesh (h={:.2} mm)...", state.backend.mesh_domain_mode, state.backend.mesh_base_cell_mm));
+                let params = build_mesh_generate_params(state, &case_dir, &out_buf);
+                report_rpc(state, "mesh.generate", ipc.request_mesh_generate_full(params), format!("Generating {} mesh (h={:.2} mm)...", state.backend.mesh_domain_mode, state.backend.mesh_base_cell_mm));
             }
             BackendAction::ValidateCase => {
-                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode — cannot validate case".into(); continue; };
-                let (mods, mats) = (active_backend_modules(state), vec![state.selected_fluid_material.clone()]);
-                report_rpc(state, "case.validate", ipc.request_case_validate(&mods, &mats), "Validating case configuration...".into());
+                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot validate case".into(); continue; };
+                let mut params = serde_json::json!({
+                    "active_modules": active_backend_modules(state),
+                    "materials": vec![state.selected_fluid_material.clone()],
+                    "module_configs": build_module_configs_json(state),
+                });
+                if let (Some(obj), Some(num)) = (params.as_object_mut(), extract_module_params_json(state, "Numerics")) {
+                    obj.insert("numerics".into(), num);
+                }
+                report_rpc(state, "case.validate", ipc.request_case_validate_full(params), "Validating case configuration...".into());
             }
             BackendAction::GenerateCase => trigger_generate_case(state, ipc),
             BackendAction::StartSolver => dispatch_start_solver(state, ipc),
@@ -183,8 +209,9 @@ pub fn dispatch_backend_actions(
             }
             BackendAction::LoadResultField { time_dir, field_name } => {
                 if let (Some(ipc), Some(dir)) = (ipc, state.backend.active_case_dir.clone()) {
-                    report_rpc(state, "results.load", ipc.request_results_load(&dir, &time_dir, &field_name, None), format!("Loading field '{field_name}' at t={time_dir}..."));
-                } else { state.last_status_msg = "Offline mode — cannot load OpenFOAM result field".into(); }
+                    let out_buf = temp_cases_root().join(format!("field_{field_name}.cfdfld01"));
+                    report_rpc(state, "results.load", ipc.request_results_load_binary(&dir, &time_dir, &field_name, None, &out_buf), format!("Loading field '{field_name}' at t={time_dir}..."));
+                } else { state.last_status_msg = "Offline mode - cannot load OpenFOAM result field".into(); }
             }
             BackendAction::StartOptimization => {
                 let Some(ipc) = ipc else { state.backend.opt_status_summary = "Offline (IPC disconnected)".into(); continue; };
@@ -199,6 +226,61 @@ pub fn dispatch_backend_actions(
             BackendAction::CancelOptimizationJob => if let (Some(ipc), Some(id)) = (ipc, state.backend.active_opt_job_id.clone()) {
                 state.backend.opt_status_summary = match ipc.request_jobs_cancel(&id) { Ok(_) => format!("Cancelling {id}..."), Err(e) => format!("Cancel failed: {e}") };
             } else { state.backend.opt_status_summary = "No active optimization job".into(); },
+            BackendAction::UpsertMaterial { spec, persist } => {
+                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot upsert material".into(); continue; };
+                report_rpc(state, "materials.upsert", ipc.request_materials_upsert(spec, persist), "Saving material to backend...".into());
+            }
+            BackendAction::ValidateExpression { expression, target_unit_si } => {
+                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot validate expression".into(); continue; };
+                report_rpc(state, "expressions.validate", ipc.request_expressions_validate(&expression, &target_unit_si), "Validating expression...".into());
+            }
+            BackendAction::SyncPatchesToBackend => {
+                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot sync patches".into(); continue; };
+                let Some(geo_id) = state.backend.active_geometry_id.clone() else {
+                    state.last_status_msg = "Import a CAD file first to sync patches".into();
+                    continue;
+                };
+                let tmp_geo = std::env::temp_dir().join("cfdsolver_patches_latest.cfdgeo01");
+                let res = ipc.request_geometry_patches_update(&geo_id, state.backend.active_geometry_rev, build_rich_patches_json(state), Some(&tmp_geo));
+                report_rpc(state, "geometry.patches.update", res, format!("Syncing patches for {geo_id} (rev {})...", state.backend.active_geometry_rev));
+            }
+            BackendAction::RunInsituSlice { mode } => {
+                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot run in-situ slice".into(); continue; };
+                let Some(mesh_id) = state.backend.active_mesh_id.clone() else {
+                    state.last_status_msg = "Generate a mesh first to run in-situ slice".into();
+                    continue;
+                };
+                let origin_off = [
+                    0.5 * (state.surface.aabb_min[0] + state.surface.aabb_max[0]),
+                    0.5 * (state.surface.aabb_min[1] + state.surface.aabb_max[1]),
+                    0.5 * (state.surface.aabb_min[2] + state.surface.aabb_max[2]),
+                ];
+                let to_world = |p: [f32; 3]| -> [f64; 3] {
+                    [f64::from(p[0]) + origin_off[0], f64::from(p[1]) + origin_off[1], f64::from(p[2]) + origin_off[2]]
+                };
+                let params = if mode == "line" {
+                    serde_json::json!({
+                        "mesh_id": mesh_id,
+                        "mode": "line",
+                        "p0": to_world(state.post.line_probe.point_a),
+                        "p1": to_world(state.post.line_probe.point_b),
+                        "n_samples": state.post.line_probe.n_samples,
+                    })
+                } else {
+                    serde_json::json!({
+                        "mesh_id": mesh_id,
+                        "mode": "plane",
+                        "origin": to_world(state.post.section_plane.origin),
+                        "normal": state.post.section_plane.normal,
+                    })
+                };
+                report_rpc(state, "post.insitu_slice", ipc.request_post_insitu_slice(params), format!("Running in-situ {mode} slice on {mesh_id}..."));
+            }
+            BackendAction::PollSolverJob => if let (Some(ipc), Some(id)) = (ipc, state.backend.active_solver_job_id.clone()) {
+                if let Err(e) = ipc.request_jobs_status(&id) {
+                    state.last_status_msg = format!("Solver job poll failed: {e}");
+                }
+            },
         }
     }
 }
@@ -226,6 +308,21 @@ fn dispatch_start_solver(state: &mut CockpitState, ipc: Option<&IpcClient>) {
             "dt_s": state.solve.dt_s,
             "target_residual": state.solve.target_residual,
             "shm_ring_name": state.solve.shm_ring_name,
+        }))
+    } else if mode == SolverExecMode::NativeCpp20 {
+        ipc.request_solver_start_full(serde_json::json!({
+            "case_dir": case_dir.to_string_lossy(),
+            "solver_name": state.backend.recommended_solver,
+            "solver_mode": "native_cpp20",
+            "mpi_ranks": state.backend.mpi_ranks,
+            "execute_binary": false,
+            "async": state.backend.solver_async_mode,
+            "write_results": state.backend.solver_write_results,
+            "shm_ring_name": state.solve.shm_ring_name,
+            "solver_config": {
+                "max_iters": state.backend.solver_max_iters,
+                "target_residual": state.solve.target_residual,
+            },
         }))
     } else {
         ipc.request_solver_start(
@@ -258,7 +355,9 @@ pub fn handle_ipc_event(
         IpcEvent::Hello(h) => {
             state.backend_status = BackendStatus::Ready(h.backend_version.clone());
             state.backend.capabilities = h.capabilities.clone();
-            state.last_status_msg = format!("Connected to backend v{} ({} capabilities)", h.backend_version, h.capabilities.len());
+            state.backend.schema_version = h.schema_version.clone();
+            state.backend.feature_support_matrix = h.feature_support_matrix.clone();
+            state.last_status_msg = format!("Connected to backend v{} schema v{} ({} capabilities)", h.backend_version, h.schema_version, h.capabilities.len());
             state.hello = Some(h);
         }
         IpcEvent::SchemaLoaded(schemas) => {
@@ -317,6 +416,10 @@ pub fn handle_ipc_event(
         }
         IpcEvent::MeshGenerated(res) => {
             state.backend.active_mesh_id = Some(res.mesh_id.clone());
+            if let Some(q) = &res.quality_report {
+                state.backend.min_ortho_quality = q.min_ortho_quality;
+                state.backend.mean_ortho_quality = q.mean_ortho_quality;
+            }
             if let Some(case_dir) = res.poly_mesh_path.as_deref().and_then(|p| Path::new(p).parent()).and_then(|p| p.parent()) {
                 state.backend.active_case_dir = Some(case_dir.to_path_buf());
                 load_case_polymesh(case_dir, state, camera);
@@ -345,7 +448,15 @@ pub fn handle_ipc_event(
         }
         IpcEvent::SolverStarted(res) => {
             state.backend.active_run_id = Some(res.run_id.clone());
+            if res.status == "started" {
+                state.backend.active_solver_job_id = res.job_id.clone();
+            } else if res.status == "completed" {
+                state.backend.active_solver_job_id = None;
+            }
             if let Some(ring) = res.shm_ring_name.clone() {
+                if open_shm_ring(&ring).is_ok() {
+                    state.solve.shm_connected = true;
+                }
                 state.solve.shm_ring_name = ring;
             }
             if let Some(iters) = res.iterations {
@@ -376,6 +487,7 @@ pub fn handle_ipc_event(
             if matches!(method.as_str(), "solver.stop_graceful" | "solver.abort") {
                 state.solve.running = false;
                 state.solve.paused = false;
+                state.backend.active_solver_job_id = None;
             }
             state.last_status_msg = format!("{method}: {}", result.status);
         }
@@ -395,7 +507,20 @@ pub fn handle_ipc_event(
             }
         }
         IpcEvent::ResultsLoaded(res) => {
-            let vals = extract_field_scalars(&res.internal_field);
+            let mut used_cfdfld01 = false;
+            let vals = if let Some(bin_path) = res.binary_buffer_path.as_deref() {
+                match std::fs::read(bin_path).and_then(|b| {
+                    parse_cfdfld01(&b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(fld) => {
+                        used_cfdfld01 = true;
+                        fld.to_scalar_magnitudes()
+                    }
+                    Err(_) => extract_field_scalars(&res.internal_field),
+                }
+            } else {
+                extract_field_scalars(&res.internal_field)
+            };
             let n_tris = state.surface.triangle_count();
             let mapped = if vals.len() == 1 && n_tris > 0 {
                 vec![vals[0]; n_tris]
@@ -404,18 +529,126 @@ pub fn handle_ipc_event(
             } else if vals.len() == n_tris {
                 vals
             } else {
-                state.last_status_msg = format!("Loaded '{}' ({} entries) — incompatible with {} surface tris", res.name, vals.len(), n_tris);
+                state.last_status_msg = format!("Loaded '{}' ({} entries) - incompatible with {} surface tris", res.name, vals.len(), n_tris);
                 return;
             };
             apply_cell_scalars_to_post(state, mapped, None, false);
-            state.last_status_msg = format!("Loaded field '{}' ({} · [{:.3e}, {:.3e}])", res.name, res.location, state.post.min_val, state.post.max_val);
+            let tag = if used_cfdfld01 { " [CFDFLD01]" } else { "" };
+            state.last_status_msg = format!("Loaded field '{}'{tag} ({} · [{:.3e}, {:.3e}])", res.name, res.location, state.post.min_val, state.post.max_val);
+        }
+        IpcEvent::MaterialUpserted(res) => {
+            let name = res.material.get("name").and_then(|v| v.as_str()).unwrap_or("material");
+            let msg = format!("Saved {name} (persisted={})", res.persisted);
+            state.backend.last_material_upsert_msg = Some(msg.clone());
+            if res.persisted {
+                state.materials = load_materials_db();
+            }
+            if let Some(ipc) = ipc {
+                let _ = ipc.request_materials_list();
+            }
+            state.last_status_msg = msg;
+        }
+        IpcEvent::ExpressionValidated(res) => {
+            let summary = if res.is_valid {
+                if res.sample_values.is_empty() {
+                    "OK".to_string()
+                } else {
+                    let vals: Vec<String> = res
+                        .sample_values
+                        .iter()
+                        .take(4)
+                        .map(|v| {
+                            if v.abs() > 0.0 && !(1e-3..1e4).contains(&v.abs()) {
+                                format!("{v:.2e}")
+                            } else {
+                                format!("{v:.3}")
+                            }
+                        })
+                        .collect();
+                    format!("samples [{}]", vals.join(", "))
+                }
+            } else if res.errors.is_empty() {
+                "invalid expression".to_string()
+            } else {
+                res.errors.join("; ")
+            };
+            state.backend.last_expression_check = Some((res.is_valid, summary.clone()));
+            state.last_status_msg = format!("Expression {}: {summary}", if res.is_valid { "OK" } else { "ERR" });
+        }
+        IpcEvent::InsituSliced(res) => {
+            let summary = if res.mode == "line" {
+                format!("Line: {} samples", res.n_samples.unwrap_or(res.cell_indices.len()))
+            } else if res.mode == "plane" {
+                format!("Plane: {} cells", res.n_cells_sliced.unwrap_or(res.cell_indices.len()))
+            } else {
+                format!("{}: {} cells", res.mode, res.cell_indices.len())
+            };
+            state.last_status_msg = format!("In-situ slice complete -> {summary}");
+            state.backend.last_insitu_slice_summary = Some(summary);
         }
         IpcEvent::JobStatus(job) => {
-            let done = matches!(job.status.as_str(), "completed" | "failed" | "cancelled");
-            let pct = job.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
-            let err = job.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
-            state.backend.opt_status_summary = format!("{} [{}]{pct}{err}", job.job_id, job.status);
-            state.backend.active_opt_job_id = if done { None } else { Some(job.job_id) };
+            if state.backend.active_solver_job_id.as_deref() == Some(job.job_id.as_str()) {
+                let done = matches!(job.status.as_str(), "completed" | "failed" | "cancelled");
+                if done {
+                    state.backend.active_solver_job_id = None;
+                    state.solve.running = false;
+                    state.solve.paused = false;
+                }
+                if job.status == "completed" {
+                    let mut case_dir_opt = state.backend.active_case_dir.clone();
+                    if let Some(r) = &job.result {
+                        let iters = r.get("iterations").and_then(|v| v.as_u64()).map(|v| v as u32);
+                        let res_u = r.get("residual_u").and_then(|v| v.as_f64());
+                        let res_p = r.get("residual_p").and_then(|v| v.as_f64());
+                        let res_t = r.get("residual_t").and_then(|v| v.as_f64());
+                        let converged = r.get("converged").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let written: Vec<&str> = r
+                            .get("written_fields")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+                            .unwrap_or_default();
+                        if let Some(cd) = r.get("case_dir").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                            case_dir_opt = Some(PathBuf::from(cd));
+                        }
+                        if let Some(it) = iters {
+                            state.solve.iteration = it;
+                            if res_u.is_some() || res_p.is_some() || res_t.is_some() {
+                                let last = state.solve.residuals.last();
+                                state.solve.residuals.push(ResidualPoint {
+                                    iter: it,
+                                    ux: res_u.unwrap_or_else(|| last.map_or(1e-4, |pt| pt.ux)),
+                                    p: res_p.unwrap_or_else(|| last.map_or(1e-4, |pt| pt.p)),
+                                    t: res_t.unwrap_or_else(|| last.map_or(1e-4, |pt| pt.t)),
+                                    k: last.map_or(1e-4, |pt| pt.k),
+                                    omega: last.map_or(1e-4, |pt| pt.omega),
+                                });
+                            }
+                        }
+                        let fields_tag = if written.is_empty() { String::new() } else { format!(", wrote [{}]", written.join(", ")) };
+                        state.last_status_msg = format!(
+                            "Solver job {} completed (iter={}, converged={}{fields_tag})",
+                            job.job_id,
+                            iters.unwrap_or(state.solve.iteration),
+                            converged
+                        );
+                    } else {
+                        state.last_status_msg = format!("Solver job {} completed", job.job_id);
+                    }
+                    if let (Some(ipc), Some(d)) = (ipc, case_dir_opt) {
+                        let _ = ipc.request_results_list_times(&d);
+                    }
+                } else {
+                    let pct = job.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
+                    let err = job.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
+                    state.last_status_msg = format!("Solver job {} [{}]{pct}{err}", job.job_id, job.status);
+                }
+            } else {
+                let done = matches!(job.status.as_str(), "completed" | "failed" | "cancelled");
+                let pct = job.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
+                let err = job.error.as_deref().map(|e| format!(": {e}")).unwrap_or_default();
+                state.backend.opt_status_summary = format!("{} [{}]{pct}{err}", job.job_id, job.status);
+                state.backend.active_opt_job_id = if done { None } else { Some(job.job_id) };
+            }
         }
         IpcEvent::RpcError { method, message } => state.last_status_msg = format!("IPC error in {method}: {message}"),
         IpcEvent::Disconnected(reason) => {

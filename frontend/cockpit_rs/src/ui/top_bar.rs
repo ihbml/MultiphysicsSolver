@@ -17,6 +17,8 @@ pub struct TopBarActions {
     pub save_project_clicked: bool,
     pub validate_case_clicked: bool,
     pub generate_case_clicked: bool,
+    pub sync_patches_clicked: bool,
+    pub material_editor_clicked: bool,
     pub reset_all_clicked: bool,
     pub run_solver_clicked: bool,
 }
@@ -68,6 +70,14 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                         actions.generate_case_clicked = true;
                         ui.close_menu();
                     }
+                    if ui.button("Sync Patches to Backend").clicked() {
+                        actions.sync_patches_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Custom Material Editor...").clicked() {
+                        actions.material_editor_clicked = true;
+                        ui.close_menu();
+                    }
                     ui.separator();
                     if ui.button("Reset All Settings to Defaults").clicked() {
                         actions.reset_all_clicked = true;
@@ -112,6 +122,22 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                         BackendStatus::Error(_) => (CRIMSON_RED, "Offline"),
                     };
                     ui.label(RichText::new(label).size(11.0).color(dot_col));
+                    if !state.backend.schema_version.is_empty() {
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(ACTIVE_PILL)
+                            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                            .corner_radius(CornerRadius::same(2))
+                            .inner_margin(egui::Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("v{}", state.backend.schema_version))
+                                        .monospace()
+                                        .size(9.5)
+                                        .color(TEXT_MUTED),
+                                );
+                            });
+                    }
                     let (dot_rect, _) =
                         ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
                     ui.painter()

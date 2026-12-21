@@ -51,6 +51,10 @@ pub struct MeshQualitySummary {
     pub max_non_ortho: f64,
     #[serde(default)]
     pub min_volume: f64,
+    #[serde(default)]
+    pub min_ortho_quality: Option<f64>,
+    #[serde(default)]
+    pub mean_ortho_quality: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,9 +124,13 @@ pub struct SolverStartResult {
     #[serde(default)]
     pub max_continuity_err: Option<f64>,
     #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
     pub shm_ring_name: Option<String>,
     #[serde(default)]
     pub active_modules: Vec<String>,
+    #[serde(default)]
+    pub written_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -184,6 +192,53 @@ pub struct ResultsLoadResult {
     pub internal_field: serde_json::Value,
     #[serde(default)]
     pub boundary_fields: serde_json::Value,
+    #[serde(default)]
+    pub binary_buffer_path: Option<String>,
+    #[serde(default)]
+    pub binary_buffer_bytes: usize,
+    #[serde(default)]
+    pub n_elements: usize,
+    #[serde(default)]
+    pub components: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MaterialUpsertResult {
+    pub status: String,
+    #[serde(default)]
+    pub persisted: bool,
+    #[serde(default)]
+    pub material: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExpressionValidateResult {
+    #[serde(default)]
+    pub is_valid: bool,
+    #[serde(default)]
+    pub expression: String,
+    #[serde(default)]
+    pub target_unit_si: String,
+    #[serde(default)]
+    pub sample_values: Vec<f64>,
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct InsituSliceResult {
+    #[serde(default)]
+    pub mesh_id: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub cell_indices: Vec<usize>,
+    #[serde(default)]
+    pub points: Vec<[f64; 3]>,
+    #[serde(default)]
+    pub n_cells_sliced: Option<usize>,
+    #[serde(default)]
+    pub n_samples: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -305,5 +360,59 @@ mod tests {
                 .expect("parse MaterialSummary");
         assert_eq!(mats[0].name, "Air");
         assert_eq!(mats[0].category, "gas");
+    }
+
+    #[test]
+    fn v031_protocol_ops_structs_and_fields_deserialize() {
+        let mq: MeshQualitySummary = serde_json::from_str(
+            r#"{"n_cells": 8, "min_ortho_quality": 0.72, "mean_ortho_quality": 0.91}"#,
+        )
+        .expect("parse MeshQualitySummary v031");
+        assert_eq!(mq.min_ortho_quality, Some(0.72));
+        assert_eq!(mq.mean_ortho_quality, Some(0.91));
+
+        let sol: SolverStartResult = serde_json::from_str(
+            r#"{"run_id": "run_x", "job_id": "job_1", "status": "completed", "written_fields": ["U", "p"]}"#,
+        )
+        .expect("parse SolverStartResult v031");
+        assert_eq!(sol.job_id.as_deref(), Some("job_1"));
+        assert_eq!(sol.written_fields, vec!["U", "p"]);
+
+        let res: ResultsLoadResult = serde_json::from_str(
+            r#"{"name": "U", "is_vector": true, "binary_buffer_path": "/tmp/u.cfdfld01", "binary_buffer_bytes": 76, "n_elements": 2, "components": 3}"#,
+        )
+        .expect("parse ResultsLoadResult v031");
+        assert_eq!(res.binary_buffer_path.as_deref(), Some("/tmp/u.cfdfld01"));
+        assert_eq!(res.binary_buffer_bytes, 76);
+        assert_eq!(res.n_elements, 2);
+        assert_eq!(res.components, 3);
+
+        let mat: MaterialUpsertResult = serde_json::from_str(
+            r#"{"status": "upserted", "persisted": false, "material": {"name": "AlloyX"}}"#,
+        )
+        .expect("parse MaterialUpsertResult");
+        assert_eq!(mat.status, "upserted");
+        assert!(!mat.persisted);
+        assert_eq!(mat.material["name"], "AlloyX");
+
+        let expr: ExpressionValidateResult = serde_json::from_str(
+            r#"{"is_valid": true, "expression": "10*(1-y*y)", "target_unit_si": "m/s", "sample_values": [10.0, 7.5, 0.0], "errors": []}"#,
+        )
+        .expect("parse ExpressionValidateResult");
+        assert!(expr.is_valid);
+        assert_eq!(expr.target_unit_si, "m/s");
+        assert_eq!(expr.sample_values.len(), 3);
+        assert!(expr.errors.is_empty());
+
+        let sl: InsituSliceResult = serde_json::from_str(
+            r#"{"mesh_id": "mesh_1", "mode": "plane", "cell_indices": [0, 3], "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], "n_cells_sliced": 2}"#,
+        )
+        .expect("parse InsituSliceResult");
+        assert_eq!(sl.mesh_id, "mesh_1");
+        assert_eq!(sl.mode, "plane");
+        assert_eq!(sl.cell_indices, vec![0, 3]);
+        assert_eq!(sl.points.len(), 2);
+        assert_eq!(sl.n_cells_sliced, Some(2));
+        assert!(sl.n_samples.is_none());
     }
 }

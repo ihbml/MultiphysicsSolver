@@ -170,6 +170,7 @@ pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
 
     // 3. Section Plane Card (Vibrant Pink semantic stripe)
     let hy_half = ((state.surface.aabb_max[1] - state.surface.aabb_min[1]).abs() * 0.5_f64).max(1.0e-3_f64) as f32;
+    let has_mesh = state.backend.active_mesh_id.is_some();
     draw_striped_card(ui, VIBRANT_PINK, |ui| {
         let sp = &mut state.post.section_plane;
         ui.horizontal(|ui| {
@@ -214,6 +215,21 @@ pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
                 view_dirty = true;
             }
         });
+        if ui
+            .add_enabled(
+                has_mesh,
+                egui::Button::new(RichText::new("In-Situ Slice (Backend)").size(9.5_f32).color(TEXT_PRIMARY))
+                    .min_size(egui::vec2(ui.available_width(), 19.0_f32))
+                    .fill(ACTIVE_PILL)
+                    .stroke(Stroke::new(1.0_f32, VIBRANT_PINK)),
+            )
+            .clicked()
+        {
+            state.backend.push_action(BackendAction::RunInsituSlice { mode: "plane".into() });
+        }
+        if let Some(msg) = state.backend.last_insitu_slice_summary.as_deref().filter(|m| m.starts_with("Plane")) {
+            ui.label(RichText::new(msg).monospace().size(9.0_f32).color(TEXT_MUTED));
+        }
     });
     ui.add_space(5.0_f32);
 
@@ -235,6 +251,21 @@ pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
             ui.label(RichText::new(format!("x/c {:.3} · Cp {:+.2} · Tw {:.1} K", lp.xc[i], lp.cp[i], lp.tw[i])).monospace().size(10.0_f32).color(VIBRANT_PINK));
         } else {
             ui.label(RichText::new("Hover Cp plot to inspect rake sample").size(9.5_f32).color(TEXT_MUTED));
+        }
+        if ui
+            .add_enabled(
+                has_mesh,
+                egui::Button::new(RichText::new("In-Situ Probe (Backend)").size(9.5_f32).color(TEXT_PRIMARY))
+                    .min_size(egui::vec2(ui.available_width(), 19.0_f32))
+                    .fill(ACTIVE_PILL)
+                    .stroke(Stroke::new(1.0_f32, VIBRANT_PINK)),
+            )
+            .clicked()
+        {
+            state.backend.push_action(BackendAction::RunInsituSlice { mode: "line".into() });
+        }
+        if let Some(msg) = state.backend.last_insitu_slice_summary.as_deref().filter(|m| !m.starts_with("Plane")) {
+            ui.label(RichText::new(msg).monospace().size(9.0_f32).color(TEXT_MUTED));
         }
     });
     ui.add_space(5.0_f32);

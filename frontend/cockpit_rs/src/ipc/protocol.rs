@@ -46,10 +46,14 @@ pub struct JsonRpcResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct SystemHelloResult {
     pub backend_version: String,
+    #[serde(default)]
+    pub schema_version: String,
     pub protocol_version: String,
     pub status: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub feature_support_matrix: BTreeMap<String, String>,
     #[serde(default)]
     pub supported_formats: Vec<String>,
     #[serde(default)]
@@ -137,6 +141,8 @@ pub struct ParameterSchema {
     pub group: Option<String>,
     #[serde(default)]
     pub tab: Option<String>,
+    #[serde(default)]
+    pub support_status: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -154,6 +160,8 @@ pub struct ModuleSchema {
     pub requires_modules: Vec<String>,
     #[serde(default)]
     pub parameters: BTreeMap<String, ParameterSchema>,
+    #[serde(default)]
+    pub support_status: Option<String>,
 }
 
 fn deserialize_count_or_seq<'de, D>(deserializer: D) -> Result<usize, D::Error>

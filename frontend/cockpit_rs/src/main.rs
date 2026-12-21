@@ -57,6 +57,9 @@ fn parse_args() -> LaunchConfig {
             "--howto" => {
                 cfg.open_howto = true;
             }
+            "--materials" => {
+                cfg.open_material_editor = true;
+            }
             "--config" => {
                 if let Some(m) = args.next() {
                     cfg.open_config_module = Some(m);

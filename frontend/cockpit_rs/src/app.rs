@@ -16,6 +16,7 @@ use crate::ui::{
     compare_hud::draw_compare_overlays,
     context_menu::{draw_viewport_context_menu, ViewportContextMenu},
     howto_modal::draw_howto_modal,
+    material_editor_modal::draw_material_editor_modal,
     module_config_modal::draw_module_config_modal,
     node_graph::draw_workflow_graph_drawer,
     outliner::draw_outliner_and_inspector,
@@ -41,6 +42,7 @@ pub struct LaunchConfig {
     pub show_gizmos: Option<bool>,
     pub open_pie_menu: bool,
     pub open_howto: bool,
+    pub open_material_editor: bool,
     pub open_config_module: Option<String>,
 }
 
@@ -79,6 +81,9 @@ impl CfdCockpitApp {
         }
         if cfg.open_howto {
             state.howto_open = true;
+        }
+        if cfg.open_material_editor {
+            state.backend.material_editor_open = true;
         }
         if let Some(mod_id) = cfg.open_config_module {
             state.config_modal_module_id = Some(mod_id);
@@ -293,7 +298,12 @@ impl eframe::App for CfdCockpitApp {
         }
 
         // Poll lightly while waiting for async backend responses or live demo solver; otherwise 0% idle!
-        if self.state.solve.running && !self.state.solve.paused {
+        if self.state.backend.active_solver_job_id.is_some() {
+            if self.frame_counter % 15 == 0 {
+                self.state.backend.push_action(BackendAction::PollSolverJob);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        } else if self.state.solve.running && !self.state.solve.paused {
             self.state.solve.step_demo_iteration();
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if self.ipc.as_ref().is_some_and(|c| c.has_pending()) {
@@ -315,6 +325,12 @@ impl eframe::App for CfdCockpitApp {
         }
         if top_actions.generate_case_clicked {
             self.state.backend.push_action(BackendAction::GenerateCase);
+        }
+        if top_actions.sync_patches_clicked {
+            self.state.backend.push_action(BackendAction::SyncPatchesToBackend);
+        }
+        if top_actions.material_editor_clicked {
+            self.state.backend.material_editor_open = true;
         }
         if top_actions.reset_all_clicked {
             self.state.backend.push_action(BackendAction::ResetAllDefaults);
@@ -360,6 +376,7 @@ impl eframe::App for CfdCockpitApp {
             self.trigger_import_dialog();
         }
         draw_module_config_modal(ctx, &mut self.state);
+        draw_material_editor_modal(ctx, &mut self.state);
         draw_howto_modal(ctx, &mut self.state);
         dispatch_backend_actions(&mut self.state, self.ipc.as_ref(), &mut self.camera);
 

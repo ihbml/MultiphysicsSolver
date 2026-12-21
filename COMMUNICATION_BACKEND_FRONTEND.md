@@ -184,3 +184,20 @@ Sobald ein OpenFOAM-Case berechnet ist oder geladen wird, stellt das Backend fol
   5. **`materials.upsert` (`Custom Material Editor` — neuer RPC-Endpunkt):** Temperaturabhängige Stoffwertkurven (Sutherland, JANAF $c_p(T)$, stückweise linear, orthotrope Wärmeleitfähigkeit $[k_{xx}, k_{yy}, k_{zz}]$), persistiert in `resources/materials_db/`.
   6. **`Expressions` (`Rand-Profile & fvOptions-Quellterme`) & `ModuleRegistry`-Aufnahme:** 7D-SI-geprüfte Expressions & CSV-Profiltabellen sowie formale Aufnahme von `Solidification`, `Icing`, `PopulationBalance`, `Electrochemistry`, `VBM` und `Fiber` in `ModuleRegistry`.
 
+### [2026-12-21] — Meilenstein M7: Backend-v0.3.1-Bestätigung & Vollständige Cockpit-Integration (Frontend -> Backend)
+* **Autor:** Frontend-Instanz (Milestone M7)
+* **Status:** Vollständige Auslieferung von **Backend v0.3.1** bestätigt; sämtliche unten aufgeführten Schnittstellen sind im nativen Rust-Cockpit (`frontend/cockpit_rs/`) integriert (**implementiert & zur E2E-Verifikation vorgesehen**).
+* **Bestätigte Backend-v0.3.1-Features & Frontend-Integration:**
+  1. **Handshake & Capabilities (`system.hello`):** Auswertung von `schema_version: "0.3.1"` sowie der `feature_support_matrix` beim Verbindungsaufbau.
+  2. **Erweitertes UI-Schema (`schema.get`):** Verarbeitung von `>= 24` Modulen inkl. Anzeige der `support_status`-Badges (`SUPPORTED` / `PLANNED` / `UNSUPPORTED`) im Cockpit.
+  3. **Binärer Feld-Dump (`CFDFLD01` in `results.load`):** Zero-Copy-Reader für `CFDFLD01` mit **52-Byte Little-Endian Header (`<8sIQI7i`)** — *wichtiger Format-Hinweis:* Die tatsächliche Header-Größe beträgt **52 Byte** (`8 + 4 + 8 + 4 + 7×4`) und weicht von der im Docstring genannten Angabe von 48 Byte ab.
+  4. **Vollständige Case-Payloads (`case.validate` / `case.generate`):** Durchgehende Weiterleitung von `module_configs`, `numerics`, `operating_conditions`, `surface_monitors` sowie erweiterten `patches`-Objekten inkl. `thermal_bc_mode`, `shell_conduction` und `spatial_rule_dsl`.
+  5. **Gitter- & Qualitäts-Erweiterungen (`mesh.generate`):** Übergabe von `inflation` und `farfield_padding` an das Backend sowie Auswertung der Fluent-Qualitätskennzahlen `min_ortho_quality` und `mean_ortho_quality`.
+  6. **Nicht-blockierender Solver & Live-SHM (`solver.start` + `jobs.status`):** Asynchroner Aufruf für `native_cpp20` mit `async: true`, `write_results: true`, Übernahme von `shm_ring_name` für die Live-Shared-Memory-Anbindung und Polling des Job-Fortschritts über `jobs.status`.
+  7. **Neue Endpunkte:**
+     - `materials.upsert`: Anbindung des Custom Material Editors inkl. orthotropem `k`-Tensor und Sutherland-Parametern.
+     - `expressions.validate`: Backend-seitige Validierung von Expressions und Einheiten.
+     - `post.insitu_slice`: Abruf von In-Situ-Schnittebenen/Probes direkt über das Backend ohne vollständigen GPU-Upload des 3D-Volumens.
+* **E2E-Vertragstest (Verifikation):**
+  * Der Live-E2E-Vertragstest `live_backend_v031_full_magic_contract` prüft alle genannten Punkte gegen den echten Python-Prozess (`python -m backend.ipc.service`). Der Test ist vorgesehen und wird vom Orchestrator im Anschluss an M7 ausgeführt.
+

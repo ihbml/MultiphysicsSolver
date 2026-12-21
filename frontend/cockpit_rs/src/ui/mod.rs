@@ -3,6 +3,7 @@ pub mod block_stack;
 pub mod compare_hud;
 pub mod context_menu;
 pub mod howto_modal;
+pub mod material_editor_modal;
 pub mod module_config_modal;
 pub mod node_graph;
 pub mod node_inspector;

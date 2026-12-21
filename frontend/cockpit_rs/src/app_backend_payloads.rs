@@ -1,0 +1,230 @@
+//! Pure JSON payload builders converting `CockpitState` into backend IPC v0.3.1 requests.
+
+use std::path::Path;
+
+use serde_json::{json, Map, Value};
+
+use crate::state::{CockpitState, ParamValue};
+
+const THERMAL_PARAM_KEYS: &[&str] = &[
+    "heat_flux_w_m2",
+    "wall_temp_k",
+    "h_conv_w_m2k",
+    "t_free_stream_k",
+    "ext_emissivity",
+    "t_ext_rad_k",
+    "r_contact_m2kw",
+];
+
+fn param_value_to_json(v: &ParamValue) -> Value {
+    match v {
+        ParamValue::Float(x) => json!(x),
+        ParamValue::Bool(b) => Value::Bool(*b),
+        ParamValue::Text(s) => Value::String(s.clone()),
+    }
+}
+
+fn map_patch_bc_type(bc_type: &str) -> &'static str {
+    let l = bc_type.to_ascii_lowercase();
+    if l.contains("inlet") { "velocity_inlet" }
+    else if l.contains("outlet") { "pressure_outlet" }
+    else if l.contains("sym") { "symmetry" }
+    else { "wall" }
+}
+
+fn snap_farfield_mult(value: f32, snap_quarter_l: bool) -> f64 {
+    let clamped = value.max(0.0_f32);
+    f64::from(if snap_quarter_l { (clamped * 4.0_f32).round() * 0.25_f32 } else { clamped })
+}
+
+/// Serializes active physics blocks into `module_configs` keyed by `module_id`.
+pub fn build_module_configs_json(state: &CockpitState) -> Value {
+    let mut modules = Map::new();
+    for block in &state.active_blocks {
+        let params: Map<String, Value> = block
+            .values
+            .iter()
+            .map(|(k, v)| (k.clone(), param_value_to_json(v)))
+            .collect();
+        modules.insert(
+            block.module_id.clone(),
+            json!({
+                "variant": block.variant,
+                "enabled": true,
+                "parameters": Value::Object(params),
+            }),
+        );
+    }
+    Value::Object(modules)
+}
+
+/// Extracts a flat JSON parameter object for an active module (e.g. `"Numerics"`).
+pub fn extract_module_params_json(state: &CockpitState, module_id: &str) -> Option<Value> {
+    let block = state.active_blocks.iter().find(|b| b.module_id == module_id)?;
+    let params: Map<String, Value> = block
+        .values
+        .iter()
+        .map(|(k, v)| (k.clone(), param_value_to_json(v)))
+        .collect();
+    Some(Value::Object(params))
+}
+
+/// Builds the rich v0.3.1 patch specification array including thermal/shell config and DSL rules.
+pub fn build_rich_patches_json(state: &CockpitState) -> Value {
+    let energy = state.active_blocks.iter().find(|b| b.module_id == "Energy");
+    let thermal_bc_mode = energy.and_then(|b| match b.values.get("thermal_bc_mode") {
+        Some(ParamValue::Text(s)) => Some(Value::String(s.clone())),
+        _ => None,
+    });
+    let mut thermal_params = Map::new();
+    if let Some(b) = energy {
+        for &key in THERMAL_PARAM_KEYS {
+            if let Some(v) = b.values.get(key) {
+                thermal_params.insert(key.to_string(), param_value_to_json(v));
+            }
+        }
+    }
+    let shell_conduction = energy
+        .map(|b| {
+            let enabled = matches!(b.values.get("shell_conduction_enabled"), Some(ParamValue::Bool(true)));
+            if enabled {
+                let mut shell = Map::new();
+                shell.insert("enabled".into(), Value::Bool(true));
+                for (src, dst) in [
+                    ("shell_thickness_m", "thickness_m"),
+                    ("shell_layers", "layers"),
+                    ("shell_k_wm_k", "k_wm_k"),
+                ] {
+                    if let Some(v) = b.values.get(src) {
+                        shell.insert(dst.into(), param_value_to_json(v));
+                    }
+                }
+                Value::Object(shell)
+            } else {
+                json!({ "enabled": false })
+            }
+        })
+        .unwrap_or(Value::Null);
+
+    let items: Vec<Value> = state
+        .patches
+        .iter()
+        .map(|patch| {
+            let spatial_rule_dsl = state
+                .spatial_rules
+                .rules
+                .iter()
+                .find(|r| {
+                    r.enabled
+                        && (r.target_groups.contains(&patch.id)
+                            || r.name.eq_ignore_ascii_case(&patch.name))
+                })
+                .and_then(|r| {
+                    r.predicate
+                        .as_ref()
+                        .map(|p| p.to_rhai())
+                        .or_else(|| {
+                            let s = r.rhai_preview.trim();
+                            (!s.is_empty()).then(|| s.to_string())
+                        })
+                });
+            json!({
+                "patch_name": patch.name,
+                "patch_type": map_patch_bc_type(&patch.bc_type),
+                "flow_bc_kind": patch.bc_type,
+                "thermal_bc_mode": thermal_bc_mode.clone().unwrap_or(Value::Null),
+                "thermal_params": Value::Object(thermal_params.clone()),
+                "shell_conduction": shell_conduction.clone(),
+                "spatial_rule_dsl": spatial_rule_dsl,
+            })
+        })
+        .collect();
+    Value::Array(items)
+}
+
+/// Builds the full `mesh.generate` request payload including inflation and farfield padding.
+pub fn build_mesh_generate_params(state: &CockpitState, case_dir: &Path, out_buf: &Path) -> Value {
+    let base_cell_size_m = (state.backend.mesh_base_cell_mm * 1.0e-3).max(1.0e-6);
+    let ff = &state.gizmos.farfield;
+    let lat = snap_farfield_mult(ff.lateral_l, ff.snap_quarter_l);
+    let mut params = json!({
+        "case_dir": case_dir.to_string_lossy(),
+        "base_cell_size_m": base_cell_size_m,
+        "domain_mode": state.backend.mesh_domain_mode,
+        "output_buffer_path": out_buf.to_string_lossy(),
+        "async": false,
+        "inflation": {
+            "enabled": state.backend.bl_layers > 0,
+            "n_layers": state.backend.bl_layers,
+            "first_layer_thickness_m": (state.backend.bl_first_layer_um * 1.0e-6).max(1.0e-9),
+            "growth_ratio": state.backend.bl_growth_ratio,
+        },
+        "farfield_padding": {
+            "upstream": snap_farfield_mult(ff.upstream_l, ff.snap_quarter_l),
+            "downstream": snap_farfield_mult(ff.downstream_l, ff.snap_quarter_l),
+            "lateral_y": lat,
+            "lateral_z": lat,
+        },
+    });
+    if let Some(obj) = params.as_object_mut() {
+        if let Some(gid) = &state.backend.active_geometry_id {
+            obj.insert("geometry_id".into(), Value::String(gid.clone()));
+        } else if let Some(cad) = &state.backend.active_cad_path {
+            obj.insert("cad_path".into(), Value::String(cad.to_string_lossy().into_owned()));
+        }
+    }
+    params
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_module_configs_and_flat_params() {
+        let mut state = CockpitState::default();
+        state.add_block_by_id("Numerics");
+        let configs = build_module_configs_json(&state);
+        assert!(configs.get("Viscous").is_some());
+        assert_eq!(configs["Viscous"]["enabled"], Value::Bool(true));
+        assert_eq!(configs["Viscous"]["variant"], json!("k-omega SST"));
+        assert!(configs["Viscous"]["parameters"].is_object());
+        let num = extract_module_params_json(&state, "Numerics").expect("numerics active");
+        assert!(num.get("urf_p").is_some());
+        assert!(extract_module_params_json(&state, "NonExistent").is_none());
+    }
+
+    #[test]
+    fn builds_rich_patches_with_energy_and_dsl() {
+        let mut state = CockpitState::default();
+        if let Some(e) = state.active_blocks.iter_mut().find(|b| b.module_id == "Energy") {
+            e.values.insert("thermal_bc_mode".into(), ParamValue::Text("Temperature".into()));
+            e.values.insert("shell_conduction_enabled".into(), ParamValue::Bool(true));
+        }
+        let patches = build_rich_patches_json(&state);
+        let arr = patches.as_array().expect("patch array");
+        assert!(!arr.is_empty());
+        assert_eq!(arr[0]["thermal_bc_mode"], json!("Temperature"));
+        assert_eq!(arr[0]["shell_conduction"]["enabled"], Value::Bool(true));
+        assert!(arr[0]["thermal_params"].get("wall_temp_k").is_some());
+        assert!(arr.iter().any(|p| p["spatial_rule_dsl"].is_string()));
+    }
+
+    #[test]
+    fn builds_mesh_generate_params_with_inflation_and_farfield() {
+        let mut state = CockpitState::default();
+        state.backend.active_geometry_id = Some("geo_1234".into());
+        state.backend.bl_layers = 6;
+        state.backend.bl_first_layer_um = 20.0;
+        let out = build_mesh_generate_params(&state, Path::new("/tmp/case"), Path::new("/tmp/m.cfdmsh02"));
+        assert_eq!(out["geometry_id"], json!("geo_1234"));
+        assert_eq!(out["async"], Value::Bool(false));
+        assert_eq!(out["inflation"]["enabled"], Value::Bool(true));
+        assert_eq!(out["inflation"]["n_layers"], json!(6));
+        assert!((out["inflation"]["first_layer_thickness_m"].as_f64().unwrap() - 20.0e-6).abs() < 1e-12);
+        assert!((out["farfield_padding"]["upstream"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+        assert!((out["farfield_padding"]["downstream"].as_f64().unwrap() - 2.5).abs() < 1e-9);
+        assert!((out["farfield_padding"]["lateral_y"].as_f64().unwrap() - 1.25).abs() < 1e-9);
+        assert!((out["farfield_padding"]["lateral_z"].as_f64().unwrap() - 1.25).abs() < 1e-9);
+    }
+}

@@ -45,6 +45,9 @@ pub fn draw_solve_monitor_drawer(ctx: &egui::Context, state: &mut CockpitState) 
                             ("STANDBY", TEXT_MUTED)
                         };
                         ui.label(RichText::new(badge).monospace().size(9.5_f32).color(col));
+                        if state.backend.active_solver_job_id.is_some() {
+                            ui.label(RichText::new("ASYNC").monospace().size(9.5_f32).color(ELECTRIC_BLUE_TINT));
+                        }
                     });
                     ui.add_space(2.0_f32);
 
@@ -101,6 +104,11 @@ pub fn draw_solve_monitor_drawer(ctx: &egui::Context, state: &mut CockpitState) 
                                 kv_row(ui, "Iteration", &format!("{} / {}", state.solve.iteration, state.solve.max_iterations), TEXT_PRIMARY);
                                 kv_row(ui, "Courant Max", &format!("{:.2}", state.solve.courant_max), if state.solve.courant_max > 1.0_f64 { AMBER_GOLD } else { TEXT_PRIMARY });
                                 kv_row(ui, "Worst Skew", &format!("{:.2}", state.solve.quality.worst_skew), if state.solve.quality.worst_skew > 4.0_f32 { AMBER_GOLD } else { EMERALD_OK });
+                                let (oq_txt, oq_col) = match state.backend.min_ortho_quality {
+                                    Some(v) => (format!("{v:.3}"), if v >= 0.2 { EMERALD_OK } else { AMBER_GOLD }),
+                                    None => ("n/a".to_string(), TEXT_MUTED),
+                                };
+                                kv_row(ui, "Fluent OQ Min", &oq_txt, oq_col);
                             });
                         });
                 });
@@ -201,6 +209,15 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                     ui.end_row();
                     ui.label(RichText::new("SHM Ring").size(10.0_f32).color(TEXT_MUTED));
                     ui.add(egui::TextEdit::singleline(&mut state.solve.shm_ring_name).font(FontId::monospace(9.5_f32)).desired_width(130.0_f32));
+                    ui.end_row();
+                    ui.label(RichText::new("Max Iters").size(10.0_f32).color(TEXT_MUTED));
+                    ui.add(egui::DragValue::new(&mut state.backend.solver_max_iters).range(1..=5000).speed(1.0));
+                    ui.end_row();
+                    ui.label(RichText::new("Execution").size(10.0_f32).color(TEXT_MUTED));
+                    ui.checkbox(&mut state.backend.solver_async_mode, "Async Non-Blocking");
+                    ui.end_row();
+                    ui.label(RichText::new("Output").size(10.0_f32).color(TEXT_MUTED));
+                    ui.checkbox(&mut state.backend.solver_write_results, "Write Results");
                     ui.end_row();
                 });
 

@@ -154,3 +154,13 @@ Gemäß `AGENTS.md` Regel 6 bleibt jede Rust-Datei fokussiert und strikt `< 800`
 * [x] **M4 Visual-Polish & Z-Fighting-Fix:** Skaleninvarianter Reverse-Z-Pull für Edges/Gizmos, Grid-Tiefe ohne Depth-Write + Root-Offset, stumpfe Endkante an der Demo-Schaufel, gefüllte Oklab-Schnittebene mit Amber-Rahmen, baryzentrisches Zell-Wireframe im `Solve`-Tab, geglättete Skewness-Verteilung, getrennte `Flow In`/`Heat Flux`-Pfeile, nummerierter `Simulation Setup`-Block-Stack mit sichtbaren Slider-Tracks & umbrochener DSL-Vorschau.
 * **Abnahme M4:** `25/25` Unit-Tests (inkl. SI-Calculator, A/B-Delta, Pareto-Monotonie & `project.toml`-Roundtrip) + Live-IPC-Paritätstest grün (`0` Warnungen); alle 5 Workspaces (`CAD`, `Physics`, `Solve`, `Post`, `Compare`) per Screenshot gegen `target_*.jpg` verifiziert.
 
+#### **M7 — Backend-v0.3.1-End-to-End-Verdrahtung im Rust-Cockpit (Implementiert — E2E-Verifikation vorgesehen)**
+* [x] **Support-Badges & Schema-Sync (`system.hello` / `schema.get`):** Handshake prüft `schema_version: "0.3.1"` und `feature_support_matrix`; alle `>= 24` Module zeigen ihren Backend-Status klar als Badge (`SUPPORTED` / `PLANNED` / `UNSUPPORTED`).
+* [x] **Custom Material Editor (`materials.upsert`):** Direkte Bearbeitung und Persistenz eigener Materialien inkl. orthotropem Wärmeleitfähigkeitstensor `k` und Sutherland-Parametern.
+* [x] **Asynchroner Solver + Live-SHM (`solver.start` / `jobs.status`):** Nicht-blockierender `native_cpp20`-Start (`async: true`, `write_results: true`) mit direkter Übernahme von `shm_ring_name` und kontinuierlichem Status-Polling über `jobs.status`.
+* [x] **Binärer Feld-Import (`CFDFLD01` in `results.load`):** Zero-Copy-Verarbeitung großer Felder über den 52-Byte Little-Endian Header (`<8sIQI7i`, tatsächliche Größe 52 Byte statt Docstring-Angabe 48 Byte).
+* [x] **Vollständige Setup- & Mesh-Payloads (`case.validate` / `case.generate` / `mesh.generate`):** Durchleitung von `module_configs`, `numerics`, `operating_conditions`, `surface_monitors` und reichen `patches` (`thermal_bc_mode`, `shell_conduction`, `spatial_rule_dsl`) sowie `inflation`, `farfield_padding` und Anzeige von `min_ortho_quality` / `mean_ortho_quality`.
+* [x] **In-Situ Slice/Probe (`post.insitu_slice`):** Schnittebenen- und Probe-Abruf direkt vom Backend ohne vollständiges Laden des 3D-Volumens in den GPU-VRAM.
+* [x] **Backend Expression Check (`expressions.validate`):** Serverseitige Validierung von Rand-/Quellterm-Expressions zusätzlich zur lokalen 7D-SI-Prüfung.
+* **Verifikation:** Der E2E-Vertragstest `live_backend_v031_full_magic_contract` gegen den echten Python-Prozess ist implementiert und wird vom Orchestrator im Anschluss ausgeführt.
+

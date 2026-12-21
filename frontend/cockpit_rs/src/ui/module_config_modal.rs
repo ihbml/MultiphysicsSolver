@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 
 use crate::ipc::{ModuleSchema, ParameterSchema};
+use crate::state::backend_session::BackendAction;
 use crate::state::physics_catalog::{
     build_fallback_schemas, hydrate_block_defaults, reset_block_defaults, reset_block_tab_defaults,
 };
 use crate::state::{ActivePhysicsBlock, CockpitState, ParamValue};
 use crate::ui::theme::{
-    category_stripe_color, ACTIVE_BORDER, ACTIVE_PILL, CARBON, ELECTRIC_BLUE, HAIRLINE, OBSIDIAN,
-    TEXT_MUTED, TEXT_PRIMARY,
+    category_stripe_color, ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, CRIMSON_RED,
+    ELECTRIC_BLUE, EMERALD_OK, HAIRLINE, OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY,
 };
 
 #[derive(Default)]
@@ -49,6 +50,9 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
     let mut is_open = true;
     let mut act = ModalActions::default();
     let mut active_tab_name: Option<String> = None;
+    let mut pending_expr_validate: Option<(String, String)> = None;
+    let support_matrix = &state.backend.feature_support_matrix;
+    let expr_check = state.backend.last_expression_check.as_ref();
     let frame = egui::Frame::new().fill(CARBON).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::same(12));
 
     egui::Window::new(format!("{} · Configuration", schema.display_name))
@@ -63,7 +67,14 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
         .default_pos(ctx.screen_rect().center())
         .frame(frame)
         .show(ctx, |ui| {
-            draw_header_card(ui, &schema, stripe, block_idx.map(|i| &mut state.active_blocks[i]), &mut act);
+            draw_header_card(
+                ui,
+                &schema,
+                stripe,
+                support_matrix,
+                block_idx.map(|i| &mut state.active_blocks[i]),
+                &mut act,
+            );
             ui.add_space(8.0);
 
             if let Some(idx) = block_idx {
@@ -79,6 +90,12 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
 
                 let block = &mut state.active_blocks[idx];
                 draw_tab_body(ui, &module_id, &schema, &active_tab, block, &mut act);
+                if module_id == "Expressions" {
+                    ui.add_space(4.0);
+                    if let Some(req) = draw_expressions_validate_bar(ui, block, expr_check) {
+                        pending_expr_validate = Some(req);
+                    }
+                }
             } else {
                 draw_inactive_card(ui, &schema, &mut act);
             }
@@ -89,6 +106,12 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
             draw_footer_bar(ui, block_idx.is_some(), &mut act);
         });
 
+    if let Some((expression, target_unit_si)) = pending_expr_validate {
+        state.backend.push_action(BackendAction::ValidateExpression {
+            expression,
+            target_unit_si,
+        });
+    }
     apply_modal_actions(ctx, state, &module_id, &schema, from_fallback, active_tab_name.as_deref(), is_open, act);
 }
 
@@ -96,9 +119,14 @@ fn draw_header_card(
     ui: &mut egui::Ui,
     schema: &ModuleSchema,
     stripe: Color32,
+    support_matrix: &BTreeMap<String, String>,
     block: Option<&mut ActivePhysicsBlock>,
     act: &mut ModalActions,
 ) {
+    let support_status = schema
+        .support_status
+        .as_deref()
+        .or_else(|| support_matrix.get(&schema.module_id).map(String::as_str));
     let hdr = egui::Frame::new()
         .fill(OBSIDIAN)
         .stroke(Stroke::new(1.0_f32, HAIRLINE))
@@ -112,6 +140,9 @@ fn draw_header_card(
                     egui::Frame::new().fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, ACTIVE_BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::symmetric(5, 1)).show(ui, |ui| {
                         ui.label(RichText::new(&schema.module_id).monospace().size(9.5).color(TEXT_MUTED));
                     });
+                    if let Some(status) = support_status {
+                        draw_support_badge(ui, status);
+                    }
                     if let Some(blk) = block {
                         if !schema.variants.is_empty() {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -464,11 +495,90 @@ fn draw_modal_param_cell(ui: &mut egui::Ui, col_w: f32, module_id: &str, key: &s
                 }
             }
         }
+        if let Some(status) = p.support_status.as_deref() {
+            if status.eq_ignore_ascii_case("planned") {
+                ui.label(RichText::new("[PLANNED]").monospace().size(8.5).color(AMBER_GOLD))
+                    .on_hover_text("Planned parameter (not yet active in solver backend)");
+            } else if status.eq_ignore_ascii_case("unsupported") {
+                ui.label(RichText::new("[N/A]").monospace().size(8.5).color(TEXT_MUTED))
+                    .on_hover_text("Unsupported parameter in current backend");
+            }
+        }
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.add(egui::Label::new(RichText::new(&p.label).size(10.5).color(TEXT_PRIMARY)).truncate()).on_hover_text(&p.description);
         });
     });
     changed
+}
+
+fn draw_support_badge(ui: &mut egui::Ui, status: &str) {
+    let (label, color) = match status.to_ascii_lowercase().as_str() {
+        "supported" => ("SUPPORTED", EMERALD_OK),
+        "planned" => ("PLANNED", AMBER_GOLD),
+        "unsupported" => ("UNSUPPORTED", TEXT_MUTED),
+        _ => return,
+    };
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28))
+        .stroke(Stroke::new(1.0_f32, color))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).monospace().strong().size(8.5).color(color));
+        });
+}
+
+fn draw_expressions_validate_bar(
+    ui: &mut egui::Ui,
+    block: &ActivePhysicsBlock,
+    expr_check: Option<&(bool, String)>,
+) -> Option<(String, String)> {
+    let expression = ["expression_text", "expression"]
+        .into_iter()
+        .find_map(|k| match block.values.get(k) {
+            Some(ParamValue::Text(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let target_unit_si = match block.values.get("target_unit_si") {
+        Some(ParamValue::Text(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        _ => "-".to_string(),
+    };
+    let can_validate = !expression.is_empty();
+    let mut trigger = None;
+
+    egui::Frame::new()
+        .fill(OBSIDIAN)
+        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let fg = if can_validate { TEXT_PRIMARY } else { TEXT_MUTED };
+                let btn = egui::Button::new(RichText::new("Validate via Backend").size(10.5).color(fg))
+                    .fill(ACTIVE_PILL)
+                    .stroke(Stroke::new(1.0_f32, if can_validate { ACTIVE_BORDER } else { HAIRLINE }))
+                    .corner_radius(CornerRadius::same(2));
+                if ui.add_enabled(can_validate, btn).clicked() {
+                    trigger = Some((expression, target_unit_si));
+                }
+                if let Some((ok, msg)) = expr_check {
+                    let (prefix, col) = if *ok { ("OK", EMERALD_OK) } else { ("ERR", CRIMSON_RED) };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{prefix}: {msg}"))
+                                .monospace()
+                                .size(9.5)
+                                .color(col),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                }
+            });
+        });
+
+    trigger
 }
 
 fn format_sci_or_fixed(v: f64) -> String {

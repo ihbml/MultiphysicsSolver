@@ -1,5 +1,6 @@
 //! Backend IPC session state, mesh/solver configuration, and queued UI actions.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::ipc::protocol_ops::{
@@ -57,6 +58,11 @@ pub enum BackendAction {
     StartOptimization,
     PollOptimizationJob,
     CancelOptimizationJob,
+    UpsertMaterial { spec: serde_json::Value, persist: bool },
+    ValidateExpression { expression: String, target_unit_si: String },
+    SyncPatchesToBackend,
+    RunInsituSlice { mode: String },
+    PollSolverJob,
     ResetAllDefaults,
 }
 
@@ -68,8 +74,11 @@ pub struct BackendSessionState {
     pub active_mesh_id: Option<String>,
     pub active_case_dir: Option<PathBuf>,
     pub active_run_id: Option<String>,
+    pub active_solver_job_id: Option<String>,
     pub active_opt_job_id: Option<String>,
 
+    pub schema_version: String,
+    pub feature_support_matrix: BTreeMap<String, String>,
     pub capabilities: Vec<String>,
     pub physics_capabilities_loaded: bool,
 
@@ -78,6 +87,8 @@ pub struct BackendSessionState {
     pub bl_layers: u32,
     pub bl_growth_ratio: f64,
     pub bl_first_layer_um: f64,
+    pub min_ortho_quality: Option<f64>,
+    pub mean_ortho_quality: Option<f64>,
 
     pub case_name: String,
     pub recommended_solver: String,
@@ -85,6 +96,9 @@ pub struct BackendSessionState {
     pub end_time: f64,
     pub write_interval: f64,
     pub selected_solver_mode: SolverExecMode,
+    pub solver_async_mode: bool,
+    pub solver_write_results: bool,
+    pub solver_max_iters: u32,
 
     pub result_times: Vec<TimeDirEntry>,
     pub selected_time_dir: String,
@@ -94,6 +108,11 @@ pub struct BackendSessionState {
     pub opt_modes: Vec<String>,
     pub opt_selected_mode: String,
     pub opt_status_summary: String,
+
+    pub material_editor_open: bool,
+    pub last_material_upsert_msg: Option<String>,
+    pub last_expression_check: Option<(bool, String)>,
+    pub last_insitu_slice_summary: Option<String>,
 
     pub last_validation: Option<CaseValidateResult>,
     pub last_globe_preview: Option<GlobePreviewResult>,
@@ -110,8 +129,11 @@ impl Default for BackendSessionState {
             active_mesh_id: None,
             active_case_dir: None,
             active_run_id: None,
+            active_solver_job_id: None,
             active_opt_job_id: None,
 
+            schema_version: String::new(),
+            feature_support_matrix: BTreeMap::new(),
             capabilities: Vec::new(),
             physics_capabilities_loaded: false,
 
@@ -120,6 +142,8 @@ impl Default for BackendSessionState {
             bl_layers: 5,
             bl_growth_ratio: 1.2,
             bl_first_layer_um: 25.0,
+            min_ortho_quality: None,
+            mean_ortho_quality: None,
 
             case_name: "cfd_cockpit_case".into(),
             recommended_solver: "chtMultiRegionFoam".into(),
@@ -127,6 +151,9 @@ impl Default for BackendSessionState {
             end_time: 1.0,
             write_interval: 0.05,
             selected_solver_mode: SolverExecMode::NativeCpp20,
+            solver_async_mode: true,
+            solver_write_results: true,
+            solver_max_iters: 50,
 
             result_times: Vec::new(),
             selected_time_dir: String::new(),
@@ -136,6 +163,11 @@ impl Default for BackendSessionState {
             opt_modes: Vec::new(),
             opt_selected_mode: String::new(),
             opt_status_summary: "Idle".into(),
+
+            material_editor_open: false,
+            last_material_upsert_msg: None,
+            last_expression_check: None,
+            last_insitu_slice_summary: None,
 
             last_validation: None,
             last_globe_preview: None,
@@ -161,6 +193,9 @@ impl BackendSessionState {
         self.end_time = 1.0;
         self.write_interval = 0.05;
         self.selected_solver_mode = SolverExecMode::NativeCpp20;
+        self.solver_async_mode = true;
+        self.solver_write_results = true;
+        self.solver_max_iters = 50;
     }
 
     pub fn push_action(&mut self, action: BackendAction) {
@@ -186,6 +221,18 @@ mod tests {
         assert!((s.end_time - 1.0).abs() < 1e-12);
         assert!((s.write_interval - 0.05).abs() < 1e-12);
         assert_eq!(s.selected_solver_mode, SolverExecMode::NativeCpp20);
+        assert!(s.solver_async_mode);
+        assert!(s.solver_write_results);
+        assert_eq!(s.solver_max_iters, 50);
+        assert!(s.schema_version.is_empty());
+        assert!(s.feature_support_matrix.is_empty());
+        assert!(s.active_solver_job_id.is_none());
+        assert!(s.min_ortho_quality.is_none());
+        assert!(s.mean_ortho_quality.is_none());
+        assert!(!s.material_editor_open);
+        assert!(s.last_material_upsert_msg.is_none());
+        assert!(s.last_expression_check.is_none());
+        assert!(s.last_insitu_slice_summary.is_none());
         assert_eq!(s.selected_solver_mode.ipc_str(), "native_cpp20");
         assert_eq!(SolverExecMode::MultiphysicsCpp20.ipc_str(), "multiphysics_cpp20");
         assert_eq!(SolverExecMode::OpenFoamSubprocess.ipc_str(), "subprocess");
@@ -209,6 +256,9 @@ mod tests {
         s.end_time = 10.0;
         s.write_interval = 0.5;
         s.selected_solver_mode = SolverExecMode::OpenFoamSubprocess;
+        s.solver_async_mode = false;
+        s.solver_write_results = false;
+        s.solver_max_iters = 250;
         s.reset_solver_defaults();
         assert_eq!(s.case_name, "cfd_cockpit_case");
         assert_eq!(s.recommended_solver, "chtMultiRegionFoam");
@@ -216,6 +266,9 @@ mod tests {
         assert!((s.end_time - 1.0).abs() < 1e-12);
         assert!((s.write_interval - 0.05).abs() < 1e-12);
         assert_eq!(s.selected_solver_mode, SolverExecMode::NativeCpp20);
+        assert!(s.solver_async_mode);
+        assert!(s.solver_write_results);
+        assert_eq!(s.solver_max_iters, 50);
 
         s.push_action(BackendAction::ValidateCase);
         assert_eq!(s.pending_actions.len(), 1);

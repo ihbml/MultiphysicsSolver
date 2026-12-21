@@ -16,9 +16,10 @@ use crate::ipc::protocol::{
     GeometryImportResult, JsonRpcRequest, JsonRpcResponse, ModuleSchema, SystemHelloResult,
 };
 use crate::ipc::protocol_ops::{
-    CaseGenerateResult, CaseValidateResult, GlobePreviewResult, JobStatusResult, MaterialSummary,
-    MeshGenerateResult, OptCapabilitiesResult, PatchesUpdateResult, ResultsFieldsResult,
-    ResultsLoadResult, ResultsTimesResult, SolverActionResult, SolverStartResult,
+    CaseGenerateResult, CaseValidateResult, ExpressionValidateResult, GlobePreviewResult,
+    InsituSliceResult, JobStatusResult, MaterialSummary, MaterialUpsertResult, MeshGenerateResult,
+    OptCapabilitiesResult, PatchesUpdateResult, ResultsFieldsResult, ResultsLoadResult,
+    ResultsTimesResult, SolverActionResult, SolverStartResult,
 };
 
 #[derive(Debug, Clone)]
@@ -27,6 +28,9 @@ pub enum IpcEvent {
     SchemaLoaded(Vec<ModuleSchema>),
     GeometryImported(GeometryImportResult),
     MaterialsLoaded(Vec<MaterialSummary>),
+    MaterialUpserted(MaterialUpsertResult),
+    ExpressionValidated(ExpressionValidateResult),
+    InsituSliced(InsituSliceResult),
     PhysicsCapabilities(serde_json::Value),
     OptimizationCapabilities(OptCapabilitiesResult),
     PatchesUpdated(PatchesUpdateResult),
@@ -214,6 +218,32 @@ impl IpcClient {
         self.send_request("materials.list", serde_json::json!({}))
     }
 
+    pub fn request_materials_upsert(
+        &self,
+        material_spec: serde_json::Value,
+        persist: bool,
+    ) -> Result<u64, String> {
+        self.send_request(
+            "materials.upsert",
+            serde_json::json!({ "material": material_spec, "persist": persist }),
+        )
+    }
+
+    pub fn request_expressions_validate(
+        &self,
+        expression: &str,
+        target_unit_si: &str,
+    ) -> Result<u64, String> {
+        self.send_request(
+            "expressions.validate",
+            serde_json::json!({ "expression": expression, "target_unit_si": target_unit_si }),
+        )
+    }
+
+    pub fn request_post_insitu_slice(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("post.insitu_slice", params)
+    }
+
     pub fn request_physics_capabilities(&self) -> Result<u64, String> {
         self.send_request("physics.capabilities", serde_json::json!({}))
     }
@@ -277,11 +307,19 @@ impl IpcClient {
         self.send_request("mesh.generate", p)
     }
 
+    pub fn request_mesh_generate_full(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("mesh.generate", params)
+    }
+
     pub fn request_case_validate(&self, active_modules: &[String], materials: &[String]) -> Result<u64, String> {
         self.send_request(
             "case.validate",
             serde_json::json!({ "active_modules": active_modules, "materials": materials }),
         )
+    }
+
+    pub fn request_case_validate_full(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("case.validate", params)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -311,6 +349,10 @@ impl IpcClient {
         )
     }
 
+    pub fn request_case_generate_full(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("case.generate", params)
+    }
+
     pub fn request_solver_start(
         &self,
         case_dir: &Path,
@@ -329,6 +371,10 @@ impl IpcClient {
                 "execute_binary": execute_binary,
             }),
         )
+    }
+
+    pub fn request_solver_start_full(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("solver.start", params)
     }
 
     pub fn request_solver_run_multiphysics(&self, params: serde_json::Value) -> Result<u64, String> {
@@ -369,6 +415,27 @@ impl IpcClient {
             "case_dir": case_dir.to_string_lossy(),
             "time_dir": time_dir,
             "field_name": field_name,
+        });
+        if let (Some(patch), Some(obj)) = (patch_name, p.as_object_mut()) {
+            obj.insert("patch_name".into(), serde_json::json!(patch));
+        }
+        self.send_request("results.load", p)
+    }
+
+    pub fn request_results_load_binary(
+        &self,
+        case_dir: &Path,
+        time_dir: &str,
+        field_name: &str,
+        patch_name: Option<&str>,
+        output_buffer_path: &Path,
+    ) -> Result<u64, String> {
+        let mut p = serde_json::json!({
+            "case_dir": case_dir.to_string_lossy(),
+            "time_dir": time_dir,
+            "field_name": field_name,
+            "output_buffer_path": output_buffer_path.to_string_lossy(),
+            "omit_json_array": true,
         });
         if let (Some(patch), Some(obj)) = (patch_name, p.as_object_mut()) {
             obj.insert("patch_name".into(), serde_json::json!(patch));
@@ -502,6 +569,9 @@ fn decode_response(method: &str, resp: JsonRpcResponse) -> IpcEvent {
         "schema.get" => decode_typed::<Vec<ModuleSchema>>(method, val, IpcEvent::SchemaLoaded),
         "geometry.import" => decode_typed::<GeometryImportResult>(method, val, IpcEvent::GeometryImported),
         "materials.list" => decode_typed::<Vec<MaterialSummary>>(method, val, IpcEvent::MaterialsLoaded),
+        "materials.upsert" => decode_typed::<MaterialUpsertResult>(method, val, IpcEvent::MaterialUpserted),
+        "expressions.validate" => decode_typed::<ExpressionValidateResult>(method, val, IpcEvent::ExpressionValidated),
+        "post.insitu_slice" => decode_typed::<InsituSliceResult>(method, val, IpcEvent::InsituSliced),
         "physics.capabilities" => IpcEvent::PhysicsCapabilities(val),
         "optimization.capabilities" => decode_typed::<OptCapabilitiesResult>(method, val, IpcEvent::OptimizationCapabilities),
         "geometry.patches.update" => decode_typed::<PatchesUpdateResult>(method, val, IpcEvent::PatchesUpdated),

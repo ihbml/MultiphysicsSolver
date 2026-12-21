@@ -6,7 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cfd_cockpit::io::{extract_crease_and_boundary_edges, parse_cfdgeo01, parse_cfdmsh02};
+use cfd_cockpit::io::{
+    extract_crease_and_boundary_edges, parse_cfdfld01, parse_cfdgeo01, parse_cfdmsh02,
+};
 use cfd_cockpit::ipc::{IpcClient, IpcEvent};
 
 #[test]
@@ -332,4 +334,364 @@ fn live_backend_ipc_full_pipeline_mesh_case_and_results() {
         7,
         "expected strict 7-element SI dimensions vector"
     );
+}
+
+#[test]
+fn live_backend_v031_full_magic_contract() {
+    let client = IpcClient::spawn_default().expect("spawn backend.ipc.service");
+    let repo_root = client.repo_root().to_path_buf();
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "cfdsolver_v031_contract_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).expect("create temp root");
+    let _cleanup = TempDirGuard(tmp_root.clone());
+
+    // 1. system.hello -> schema_version 0.3.1 & feature_support_matrix
+    client.request_hello().expect("send system.hello");
+    let hello = match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive system.hello")
+    {
+        IpcEvent::Hello(h) => h,
+        other => panic!("expected Hello, got {other:?}"),
+    };
+    assert_eq!(hello.schema_version, "0.3.1");
+    assert!(!hello.feature_support_matrix.is_empty());
+    assert_eq!(
+        hello
+            .feature_support_matrix
+            .get("kOmegaSSTCoeffs")
+            .map(String::as_str),
+        Some("supported")
+    );
+    assert_eq!(
+        hello
+            .feature_support_matrix
+            .get("externalWallHeatFluxTemperature")
+            .map(String::as_str),
+        Some("supported")
+    );
+
+    // 2. schema.get -> >= 24 modules, Pro modules present, support_status populated
+    client.request_schema().expect("send schema.get");
+    let schemas = match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive schema.get")
+    {
+        IpcEvent::SchemaLoaded(s) => s,
+        other => panic!("expected SchemaLoaded, got {other:?}"),
+    };
+    assert!(
+        schemas.len() >= 24,
+        "expected >= 24 schemas from v0.3.1 backend, got {}",
+        schemas.len()
+    );
+    for required in ["Solidification", "SurfaceMonitors", "Numerics"] {
+        assert!(
+            schemas.iter().any(|m| m.module_id == required),
+            "missing module {required}"
+        );
+    }
+    assert!(schemas.iter().any(|m| {
+        m.support_status.is_some()
+            || m.parameters.values().any(|p| p.support_status.is_some())
+    }));
+
+    // 3. materials.upsert (persist: false keeps repo materials_db clean)
+    let alloy_spec = serde_json::json!({
+        "name": "M7_Test_Alloy",
+        "category": "solid",
+        "density": 8200.0,
+        "specific_heat": 435.0,
+        "thermal_conductivity_tensor": [15.0, 20.0, 45.0],
+    });
+    client
+        .request_materials_upsert(alloy_spec, false)
+        .expect("send materials.upsert");
+    let upserted = match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive materials.upsert")
+    {
+        IpcEvent::MaterialUpserted(m) => m,
+        other => panic!("expected MaterialUpserted, got {other:?}"),
+    };
+    assert_eq!(upserted.status, "upserted");
+    assert!(!upserted.persisted);
+    assert_eq!(upserted.material["name"], "M7_Test_Alloy");
+
+    // 4. expressions.validate -> valid & invalid cases
+    client
+        .request_expressions_validate("10.0 * (1.0 - y * y)", "m/s")
+        .expect("send valid expressions.validate");
+    let expr_ok = match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive valid expressions.validate")
+    {
+        IpcEvent::ExpressionValidated(e) => e,
+        other => panic!("expected ExpressionValidated, got {other:?}"),
+    };
+    assert!(expr_ok.is_valid, "expected valid expression, got {:?}", expr_ok.errors);
+    assert!(!expr_ok.sample_values.is_empty());
+
+    client
+        .request_expressions_validate("10.0 * (invalid_syntax +", "m/s")
+        .expect("send invalid expressions.validate");
+    let expr_bad = match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive invalid expressions.validate")
+    {
+        IpcEvent::ExpressionValidated(e) => e,
+        other => panic!("expected ExpressionValidated, got {other:?}"),
+    };
+    assert!(!expr_bad.is_valid);
+    assert!(!expr_bad.errors.is_empty());
+
+    // 5. geometry.import + geometry.patches.update with spatial_rule_dsl
+    let stl_path = repo_root
+        .join("resources")
+        .join("CADTestSamples")
+        .join("TestCAD.stl");
+    assert!(stl_path.exists(), "missing fixture {:?}", stl_path);
+    let geo_buf = tmp_root.join("v031_geo.cfdgeo01");
+    client
+        .request_geometry_import(&stl_path, "mm", &geo_buf)
+        .expect("send geometry.import");
+    let geo = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive geometry.import")
+    {
+        IpcEvent::GeometryImported(g) => g,
+        other => panic!("expected GeometryImported, got {other:?}"),
+    };
+
+    let patch_rules = serde_json::json!([
+        {
+            "patch_name": "top_rule",
+            "patch_type": "wall",
+            "spatial_rule_dsl": "normal.z > 0.2"
+        }
+    ]);
+    client
+        .request_geometry_patches_update(&geo.geometry_id, geo.geometry_revision, patch_rules, None)
+        .expect("send geometry.patches.update");
+    let upd = match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive geometry.patches.update")
+    {
+        IpcEvent::PatchesUpdated(u) => u,
+        other => panic!("expected PatchesUpdated, got {other:?}"),
+    };
+    assert!(upd.errors.is_empty(), "patch DSL errors: {:?}", upd.errors);
+    assert!(
+        upd.geometry_revision >= 2,
+        "expected geometry_revision >= 2, got {}",
+        upd.geometry_revision
+    );
+
+    // 6. mesh.generate (full v0.3.1 params) + post.insitu_slice
+    let mesh_case_dir = tmp_root.join("mesh_case");
+    client
+        .request_mesh_generate_full(serde_json::json!({
+            "geometry_id": geo.geometry_id,
+            "case_dir": mesh_case_dir.to_string_lossy(),
+            "base_cell_size_m": 0.05,
+            "domain_mode": "internal_fluid",
+            "inflation": {
+                "enabled": true,
+                "n_layers": 3,
+                "first_layer_thickness_m": 1e-4,
+                "growth_ratio": 1.2
+            },
+            "farfield_padding": {
+                "upstream": 2.0,
+                "downstream": 4.0,
+                "lateral_y": 2.0,
+                "lateral_z": 2.0
+            },
+            "async": false
+        }))
+        .expect("send mesh.generate full");
+    let mesh = match client
+        .recv_event_timeout(Duration::from_secs(90))
+        .expect("receive mesh.generate full")
+    {
+        IpcEvent::MeshGenerated(m) => m,
+        other => panic!("expected MeshGenerated, got {other:?}"),
+    };
+    assert!(mesh.cell_count > 0);
+    assert!(
+        mesh.quality_report
+            .as_ref()
+            .and_then(|q| q.min_ortho_quality)
+            .is_some(),
+        "expected quality_report.min_ortho_quality"
+    );
+
+    client
+        .request_post_insitu_slice(serde_json::json!({
+            "mesh_id": mesh.mesh_id,
+            "mode": "plane",
+            "normal": [0.0, 0.0, 1.0]
+        }))
+        .expect("send post.insitu_slice");
+    let slice = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive post.insitu_slice")
+    {
+        IpcEvent::InsituSliced(s) => s,
+        other => panic!("expected InsituSliced, got {other:?}"),
+    };
+    assert_eq!(slice.mode, "plane");
+    assert!(slice.n_cells_sliced.unwrap_or(0) > 0);
+    assert!(!slice.cell_indices.is_empty());
+
+    // 7. case.generate (full v0.3.1 payloads) & inspect emitted OpenFOAM dicts
+    client
+        .request_case_generate_full(serde_json::json!({
+            "case_name": "v031_case",
+            "target_dir": tmp_root.to_string_lossy(),
+            "solver_name": "chtMultiRegionFoam",
+            "active_modules": ["Energy", "Viscous", "Numerics", "OperatingConditions", "SurfaceMonitors"],
+            "module_configs": {
+                "Viscous": {
+                    "variant": "k-omega SST",
+                    "parameters": {
+                        "tke_inner_prandtl": 1.0 / 0.88,
+                        "beta_i_inner": 0.077,
+                        "a1": 0.32
+                    }
+                },
+                "Energy": {
+                    "variant": "sensibleEnthalpy"
+                }
+            },
+            "numerics": { "urf_p": 0.25 },
+            "operating_conditions": { "gravity_y_ms2": -9.81 },
+            "surface_monitors": { "monitor_patches": ["hot_wall"], "report_cl_cd_cm": true },
+            "patches": [
+                { "patch_name": "inlet", "patch_type": "patch", "flow_bc_kind": "velocity_inlet" },
+                { "patch_name": "outlet", "patch_type": "patch", "flow_bc_kind": "pressure_outlet" },
+                {
+                    "patch_name": "hot_wall",
+                    "patch_type": "wall",
+                    "flow_bc_kind": "no_slip_wall",
+                    "thermal_bc_mode": "Mixed",
+                    "thermal_params": {
+                        "h_conv_w_m2k": 150.0,
+                        "t_free_stream_k": 320.0,
+                        "ext_emissivity": 0.85,
+                        "t_ext_rad_k": 300.0
+                    },
+                    "shell_conduction": {
+                        "enabled": true,
+                        "thickness_m": 0.002,
+                        "layers": 2,
+                        "k_wm_k": 16.2
+                    }
+                }
+            ]
+        }))
+        .expect("send case.generate full");
+    let generated = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive case.generate full")
+    {
+        IpcEvent::CaseGenerated(g) => g,
+        other => panic!("expected CaseGenerated, got {other:?}"),
+    };
+    let case_dir = Path::new(&generated.case_dir);
+    let turb = std::fs::read_to_string(case_dir.join("constant").join("turbulenceProperties"))
+        .expect("read turbulenceProperties");
+    assert!(turb.contains("kOmegaSSTCoeffs") && turb.contains("0.88"), "turb: {turb}");
+    let t_field = std::fs::read_to_string(case_dir.join("0").join("T")).expect("read 0/T");
+    assert!(
+        t_field.contains("externalWallHeatFluxTemperature")
+            && t_field.contains("thicknessLayers (0.001 0.001);"),
+        "0/T: {t_field}"
+    );
+    let gravity = std::fs::read_to_string(case_dir.join("constant").join("g"))
+        .expect("read constant/g");
+    assert!(gravity.contains("-9.81"), "constant/g: {gravity}");
+    let fv_sol = std::fs::read_to_string(case_dir.join("system").join("fvSolution"))
+        .expect("read system/fvSolution");
+    assert!(fv_sol.contains("p               0.25;"), "fvSolution: {fv_sol}");
+    assert!(
+        case_dir.join("system").join("surfaceMonitors").is_file(),
+        "missing system/surfaceMonitors"
+    );
+
+    // 8. solver.start (native_cpp20, async) -> poll jobs.status -> binary results.load CFDFLD01
+    client
+        .request_solver_start_full(serde_json::json!({
+            "case_dir": mesh_case_dir.to_string_lossy(),
+            "solver_name": "simpleFoam",
+            "solver_mode": "native_cpp20",
+            "async": true,
+            "write_results": true,
+            "solver_config": { "max_iters": 10 }
+        }))
+        .expect("send solver.start full");
+    let sol = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive solver.start full")
+    {
+        IpcEvent::SolverStarted(s) => s,
+        other => panic!("expected SolverStarted, got {other:?}"),
+    };
+    let job_id = sol.job_id.clone().expect("expected job_id for async solver.start");
+    assert!(sol.shm_ring_name.is_some(), "expected shm_ring_name");
+
+    let mut completed = false;
+    for _ in 0..600 {
+        client.request_jobs_status(&job_id).expect("send jobs.status");
+        let st = match client
+            .recv_event_timeout(Duration::from_secs(15))
+            .expect("receive jobs.status")
+        {
+            IpcEvent::JobStatus(j) => j,
+            other => panic!("expected JobStatus, got {other:?}"),
+        };
+        if st.status == "completed" {
+            completed = true;
+            break;
+        }
+        if st.status == "failed" || st.status == "cancelled" {
+            panic!("async solver job {} ended with status {}: {:?}", job_id, st.status, st.error);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(completed, "async solver job {job_id} did not complete in time");
+
+    let field_u_path = tmp_root.join("field_u.cfdfld01");
+    client
+        .request_results_load_binary(&mesh_case_dir, "1", "U", None, &field_u_path)
+        .expect("send results.load binary");
+    let loaded = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive results.load binary")
+    {
+        IpcEvent::ResultsLoaded(r) => r,
+        other => panic!("expected ResultsLoaded, got {other:?}"),
+    };
+    assert_eq!(loaded.name, "U");
+    assert_eq!(loaded.components, 3);
+    assert!(loaded.n_elements > 0);
+    assert_eq!(loaded.internal_field.as_array().map(Vec::len), Some(0));
+    let bin_path = loaded
+        .binary_buffer_path
+        .as_deref()
+        .expect("binary_buffer_path must be returned");
+    let raw_bytes = std::fs::read(bin_path).expect("read CFDFLD01 bytes");
+    assert_eq!(raw_bytes.len(), loaded.binary_buffer_bytes);
+
+    let parsed = parse_cfdfld01(&raw_bytes).expect("parse CFDFLD01 buffer");
+    assert_eq!(parsed.version, 1);
+    assert_eq!(parsed.n_elements, loaded.n_elements);
+    assert_eq!(parsed.n_components, 3);
+    let mags = parsed.to_scalar_magnitudes();
+    assert_eq!(mags.len(), parsed.n_elements);
+    assert!(mags.iter().all(|v| v.is_finite()));
 }

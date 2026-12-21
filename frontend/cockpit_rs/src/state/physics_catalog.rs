@@ -70,6 +70,7 @@ fn ins(
         visible_if: c.vis.clone(),
         group: Some(c.group.into()),
         tab: Some(c.tab.into()),
+        support_status: None,
     });
 }
 
@@ -106,6 +107,7 @@ pub(super) fn mk(id: &str, name: &str, cat: &str, desc: &str, vars: &[&str], def
         default_variant: def.into(),
         requires_modules: req.iter().map(|s| (*s).into()).collect(),
         parameters,
+        support_status: None,
     }
 }
 

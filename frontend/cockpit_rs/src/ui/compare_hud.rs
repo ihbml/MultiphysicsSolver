@@ -15,6 +15,7 @@ use egui_plot::{Corner, Legend, Line, Plot, PlotPoints, Points};
 
 use crate::calc::{check_expression, evaluate_derived_field, UnitRegistry};
 use crate::render::colormaps::{build_lut_rgba, ColormapId};
+use crate::state::backend_session::BackendAction;
 use crate::state::compare_state::{CompareMode, CompareState};
 use crate::state::post_state::ScalarFieldId;
 use crate::state::{CockpitState, ShadingMode, WorkspaceTab};
@@ -510,14 +511,18 @@ pub fn draw_si_calculator_card(ui: &mut egui::Ui, state: &mut CockpitState) {
 
         let check = check_expression(&expr, &reg);
         let is_valid = check.is_ok();
+        let target_unit_si = match &check {
+            Ok(typed) => typed.dim.to_string(),
+            Err(_) => "-".to_string(),
+        };
         match check {
             Ok(typed) => {
-                ui.label(RichText::new(format!("✓ {} {}", typed.quantity(), typed.dim)).monospace().size(9.5_f32).color(EMERALD_OK));
+                ui.label(RichText::new(format!("OK {} {}", typed.quantity(), typed.dim)).monospace().size(9.5_f32).color(EMERALD_OK));
             }
             Err(err) => {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("✗ {err}")).monospace().size(9.0_f32).color(CRIMSON_RED),
+                        RichText::new(format!("ERR {err}")).monospace().size(9.0_f32).color(CRIMSON_RED),
                     )
                     .wrap_mode(egui::TextWrapMode::Wrap),
                 );
@@ -555,6 +560,35 @@ pub fn draw_si_calculator_card(ui: &mut egui::Ui, state: &mut CockpitState) {
                     state.last_status_msg = format!("SI eval error: {err}");
                 }
             }
+        }
+
+        let can_verify = !expr.trim().is_empty();
+        let verify_btn = egui::Button::new(
+            RichText::new("Verify Backend")
+                .size(10.0_f32)
+                .color(if can_verify { TEXT_PRIMARY } else { TEXT_MUTED }),
+        )
+        .fill(ACTIVE_PILL)
+        .stroke(Stroke::new(1.0_f32, if can_verify { ACTIVE_BORDER } else { HAIRLINE }))
+        .corner_radius(CornerRadius::same(2))
+        .min_size(egui::vec2(ui.available_width(), 20.0_f32));
+        if ui.add_enabled(can_verify, verify_btn).clicked() {
+            state.backend.push_action(BackendAction::ValidateExpression {
+                expression: expr.clone(),
+                target_unit_si,
+            });
+        }
+
+        if let Some((ok, summary)) = &state.backend.last_expression_check {
+            let (label, col) = if *ok {
+                (format!("Backend OK: {summary}"), EMERALD_OK)
+            } else {
+                (format!("Backend ERR: {summary}"), CRIMSON_RED)
+            };
+            ui.add(
+                egui::Label::new(RichText::new(label).monospace().size(9.0_f32).color(col))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
         }
     });
 
