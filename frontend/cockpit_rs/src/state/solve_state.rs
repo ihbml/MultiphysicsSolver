@@ -52,6 +52,8 @@ pub struct SolveState {
     pub shm_ring_name: String,
     pub shm_connected: bool,
     pub shm_last_seq: u64,
+    pub shm_fields: Vec<String>,
+    pub shm_sim_time: f64,
     pub residuals: Vec<ResidualPoint>,
     pub quality: MeshQualityMetrics,
 }
@@ -106,6 +108,8 @@ impl SolveState {
             shm_ring_name: "cfd_cockpit_residuals".into(),
             shm_connected: false,
             shm_last_seq: 0,
+            shm_fields: Vec::new(),
+            shm_sim_time: 0.0_f64,
             residuals,
             quality,
         }
@@ -168,6 +172,48 @@ impl SolveState {
         self.residuals.push(pt);
         if self.iteration >= self.max_iterations {
             self.running = false;
+        }
+    }
+
+    /// Ingests one live residual sample from backend IPC/SHM, retaining previous `k`/`omega`.
+    pub fn ingest_live_residual(
+        &mut self,
+        iter: u32,
+        res_u: f64,
+        res_p: f64,
+        res_t: f64,
+        courant_max: f64,
+        max_cont_err: f64,
+    ) {
+        self.iteration = iter;
+        self.courant_max = courant_max;
+        self.mass_imbalance = max_cont_err;
+        let (prev_k, prev_omega) = self
+            .residuals
+            .last()
+            .map(|r| (r.k, r.omega))
+            .unwrap_or((1.0e-5_f64, 1.0e-5_f64));
+        let pt = ResidualPoint {
+            iter,
+            ux: res_u,
+            p: res_p,
+            t: res_t,
+            k: prev_k,
+            omega: prev_omega,
+        };
+        if let Some(last) = self.residuals.last_mut() {
+            if last.iter == iter {
+                *last = pt;
+                return;
+            }
+        }
+        self.residuals.push(pt);
+    }
+
+    /// Updates `quality.worst_cell_pos` when all three coordinates are finite.
+    pub fn set_worst_cell_center(&mut self, pos: [f64; 3]) {
+        if pos.iter().all(|v| v.is_finite()) {
+            self.quality.worst_cell_pos = pos;
         }
     }
 }
@@ -301,5 +347,32 @@ mod tests {
         assert!((state.quality.max_ar - 22.0_f32).abs() < 1.0e-4_f32);
         assert!((state.quality.mean_ar - 7.6_f32).abs() < 1.0e-4_f32);
         assert_eq!(state.quality.worst_cell_pos, anchored_pos);
+    }
+
+    #[test]
+    fn ingest_live_residual_and_worst_cell_center() {
+        let surf = build_demo_turbine_blade();
+        let mut state = SolveState::from_surface(&surf);
+        let orig_len = state.residuals.len();
+        let orig_k = state.residuals.last().unwrap().k;
+        let orig_omega = state.residuals.last().unwrap().omega;
+
+        state.ingest_live_residual(143, 1.0e-4, 2.0e-4, 3.0e-4, 0.72, 1.5e-6);
+        assert_eq!(state.residuals.len(), orig_len + 1);
+        assert_eq!(state.iteration, 143);
+        assert!((state.courant_max - 0.72).abs() < 1.0e-12);
+        assert!((state.mass_imbalance - 1.5e-6).abs() < 1.0e-12);
+        let last = state.residuals.last().unwrap();
+        assert_eq!((last.iter, last.k, last.omega), (143, orig_k, orig_omega));
+
+        state.ingest_live_residual(143, 5.0e-5, 6.0e-5, 7.0e-5, 0.65, 9.0e-7);
+        assert_eq!(state.residuals.len(), orig_len + 1);
+        assert!((state.residuals.last().unwrap().ux - 5.0e-5).abs() < 1.0e-12);
+
+        let before = state.quality.worst_cell_pos;
+        state.set_worst_cell_center([f64::NAN, 0.0, 0.0]);
+        assert_eq!(state.quality.worst_cell_pos, before);
+        state.set_worst_cell_center([0.1, 0.2, 0.3]);
+        assert_eq!(state.quality.worst_cell_pos, [0.1, 0.2, 0.3]);
     }
 }

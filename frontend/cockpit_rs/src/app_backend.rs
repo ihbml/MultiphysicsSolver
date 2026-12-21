@@ -7,7 +7,7 @@ use crate::app_backend_payloads::{
     extract_module_params_json,
 };
 use crate::io::{
-    foam_mesh_to_surface, load_materials_db, open_shm_ring, parse_cfdgeo01, parse_cfdfld01,
+    foam_mesh_to_surface, load_materials_db, parse_cfdgeo01, parse_cfdfld01,
     parse_cfdmsh02, SurfaceRenderData,
 };
 use crate::ipc::{IpcClient, IpcEvent};
@@ -15,7 +15,7 @@ use crate::render::colormaps::ColormapId;
 use crate::render::CameraState;
 use crate::state::backend_session::{BackendAction, SolverExecMode};
 use crate::state::solve_state::ResidualPoint;
-use crate::state::{BackendStatus, CockpitState, ShadingMode};
+use crate::state::{BackendStatus, CockpitState, ShadingMode, WorkspaceTab};
 
 fn map_module_name(module_id: &str) -> String {
     match module_id {
@@ -216,16 +216,49 @@ pub fn dispatch_backend_actions(
             BackendAction::StartOptimization => {
                 let Some(ipc) = ipc else { state.backend.opt_status_summary = "Offline (IPC disconnected)".into(); continue; };
                 let mode = if state.backend.opt_selected_mode.is_empty() { "topopt_gcmma".into() } else { state.backend.opt_selected_mode.clone() };
-                let mut params = serde_json::json!({ "mode": mode });
+                let mut params = serde_json::json!({
+                    "mode": mode,
+                    "design_mapping": state.backend.opt_design_mapping,
+                    "max_iters": state.backend.opt_max_iters,
+                });
                 if let Some(dir) = &state.backend.active_case_dir { params["case_dir"] = serde_json::json!(dir.to_string_lossy()); }
+                state.backend.opt_telemetry_cursor = 0;
+                state.backend.opt_live_summary.clear();
                 state.backend.opt_status_summary = match ipc.request_optimization_start(params) { Ok(_) => format!("Starting {mode}..."), Err(e) => format!("Start failed: {e}") };
             }
             BackendAction::PollOptimizationJob => if let (Some(ipc), Some(id)) = (ipc, state.backend.active_opt_job_id.clone()) {
                 if let Err(e) = ipc.request_jobs_status(&id) { state.backend.opt_status_summary = format!("Poll failed: {e}"); }
             },
+            BackendAction::PollOptTelemetry => if let (Some(ipc), Some(id)) = (ipc, state.backend.active_opt_job_id.clone()) {
+                if let Err(e) = ipc.request_telemetry_history(&id, state.backend.opt_telemetry_cursor) { state.backend.opt_status_summary = format!("Telemetry poll failed: {e}"); }
+            },
             BackendAction::CancelOptimizationJob => if let (Some(ipc), Some(id)) = (ipc, state.backend.active_opt_job_id.clone()) {
                 state.backend.opt_status_summary = match ipc.request_jobs_cancel(&id) { Ok(_) => format!("Cancelling {id}..."), Err(e) => format!("Cancel failed: {e}") };
             } else { state.backend.opt_status_summary = "No active optimization job".into(); },
+            BackendAction::ConnectShm => state.backend.shm_connect_requested = true,
+            BackendAction::SetCompareRun { slot_b, case_dir } => {
+                let label = case_dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| if slot_b { "Run B".into() } else { "Run A".into() });
+                let idx = if slot_b { state.compare.run_b_case = Some(case_dir.clone()); state.compare.run_b_idx } else { state.compare.run_a_case = Some(case_dir.clone()); state.compare.run_a_idx };
+                if let Some(r) = state.compare.runs.get_mut(idx) { r.name = label.clone(); }
+                if let Some(ipc) = ipc {
+                    let td = if slot_b { &state.compare.run_b_time } else { &state.compare.run_a_time };
+                    let kp = serde_json::json!({ "case_dir": case_dir.to_string_lossy(), "time_dir": td });
+                    report_rpc(state, "results.compute_kpis", ipc.request_results_compute_kpis(kp), format!("Computing KPIs for {label}..."));
+                    if state.compare.run_a_case.is_some() && state.compare.run_b_case.is_some() {
+                        dispatch_compare_diff(state, ipc);
+                    }
+                } else {
+                    state.last_status_msg = format!("Set compare {} (offline): {}", if slot_b { "Run B" } else { "Run A" }, case_dir.display());
+                }
+            }
+            BackendAction::RunCompareDiff => {
+                let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot diff fields".into(); continue; };
+                if state.compare.run_a_case.is_none() || state.compare.run_b_case.is_none() {
+                    state.last_status_msg = "Select both Run A and Run B case directories first".into();
+                    continue;
+                }
+                dispatch_compare_diff(state, ipc);
+            }
             BackendAction::UpsertMaterial { spec, persist } => {
                 let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot upsert material".into(); continue; };
                 report_rpc(state, "materials.upsert", ipc.request_materials_upsert(spec, persist), "Saving material to backend...".into());
@@ -246,35 +279,34 @@ pub fn dispatch_backend_actions(
             }
             BackendAction::RunInsituSlice { mode } => {
                 let Some(ipc) = ipc else { state.last_status_msg = "Offline mode - cannot run in-situ slice".into(); continue; };
-                let Some(mesh_id) = state.backend.active_mesh_id.clone() else {
-                    state.last_status_msg = "Generate a mesh first to run in-situ slice".into();
+                let (mesh_id, case_dir) = (state.backend.active_mesh_id.clone(), state.backend.active_case_dir.clone());
+                if mesh_id.is_none() && case_dir.is_none() {
+                    state.last_status_msg = "Generate a mesh or open a case first to run in-situ slice".into();
                     continue;
-                };
-                let origin_off = [
+                }
+                let off = [
                     0.5 * (state.surface.aabb_min[0] + state.surface.aabb_max[0]),
                     0.5 * (state.surface.aabb_min[1] + state.surface.aabb_max[1]),
                     0.5 * (state.surface.aabb_min[2] + state.surface.aabb_max[2]),
                 ];
-                let to_world = |p: [f32; 3]| -> [f64; 3] {
-                    [f64::from(p[0]) + origin_off[0], f64::from(p[1]) + origin_off[1], f64::from(p[2]) + origin_off[2]]
-                };
-                let params = if mode == "line" {
-                    serde_json::json!({
-                        "mesh_id": mesh_id,
-                        "mode": "line",
-                        "p0": to_world(state.post.line_probe.point_a),
-                        "p1": to_world(state.post.line_probe.point_b),
-                        "n_samples": state.post.line_probe.n_samples,
-                    })
+                let to_world = |p: [f32; 3]| [f64::from(p[0]) + off[0], f64::from(p[1]) + off[1], f64::from(p[2]) + off[2]];
+                let mut params = if mode == "line" {
+                    serde_json::json!({ "mode": "line", "p0": to_world(state.post.line_probe.point_a), "p1": to_world(state.post.line_probe.point_b), "n_samples": state.post.line_probe.n_samples })
                 } else {
-                    serde_json::json!({
-                        "mesh_id": mesh_id,
-                        "mode": "plane",
-                        "origin": to_world(state.post.section_plane.origin),
-                        "normal": state.post.section_plane.normal,
-                    })
+                    serde_json::json!({ "mode": "plane", "origin": to_world(state.post.section_plane.origin), "normal": state.post.section_plane.normal })
                 };
-                report_rpc(state, "post.insitu_slice", ipc.request_post_insitu_slice(params), format!("Running in-situ {mode} slice on {mesh_id}..."));
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(mid) = &mesh_id { obj.insert("mesh_id".into(), serde_json::json!(mid)); }
+                    if let Some(cd) = &case_dir {
+                        obj.insert("case_dir".into(), serde_json::json!(cd.to_string_lossy()));
+                        obj.insert("fields".into(), serde_json::json!(["p", "T", "U"]));
+                    }
+                    if !state.backend.selected_time_dir.is_empty() {
+                        obj.insert("time_dir".into(), serde_json::json!(state.backend.selected_time_dir));
+                    }
+                }
+                let target = mesh_id.as_deref().unwrap_or("active case");
+                report_rpc(state, "post.insitu_slice", ipc.request_post_insitu_slice(params), format!("Running in-situ {mode} slice on {target}..."));
             }
             BackendAction::PollSolverJob => if let (Some(ipc), Some(id)) = (ipc, state.backend.active_solver_job_id.clone()) {
                 if let Err(e) = ipc.request_jobs_status(&id) {
@@ -283,6 +315,21 @@ pub fn dispatch_backend_actions(
             },
         }
     }
+}
+
+fn dispatch_compare_diff(state: &mut CockpitState, ipc: &IpcClient) {
+    let (Some(case_a), Some(case_b)) = (state.compare.run_a_case.clone(), state.compare.run_b_case.clone()) else { return };
+    let fname = state.compare.compare_field_name.clone();
+    let out_buf = temp_cases_root().join(format!("delta_{fname}.cfdfld01"));
+    let params = serde_json::json!({
+        "case_dir_a": case_a.to_string_lossy(),
+        "case_dir_b": case_b.to_string_lossy(),
+        "time_dir_a": state.compare.run_a_time,
+        "time_dir_b": state.compare.run_b_time,
+        "field_name": fname,
+        "output_buffer_path": out_buf.to_string_lossy(),
+    });
+    report_rpc(state, "results.diff_fields", ipc.request_results_diff_fields(params), format!("Computing field diff for '{fname}'..."));
 }
 
 fn dispatch_start_solver(state: &mut CockpitState, ipc: Option<&IpcClient>) {
@@ -299,15 +346,18 @@ fn dispatch_start_solver(state: &mut CockpitState, ipc: Option<&IpcClient>) {
     };
     let mode = state.backend.selected_solver_mode;
     let res = if mode == SolverExecMode::MultiphysicsCpp20 {
-        ipc.request_solver_run_multiphysics(serde_json::json!({
+        ipc.request_solver_start_full(serde_json::json!({
             "case_dir": case_dir.to_string_lossy(),
-            "active_modules": active_backend_modules(state),
-            "end_time": state.backend.end_time,
-            "write_interval": state.backend.write_interval,
+            "solver_name": state.backend.recommended_solver,
+            "solver_mode": "multiphysics_cpp20",
             "mpi_ranks": state.backend.mpi_ranks,
-            "dt_s": state.solve.dt_s,
-            "target_residual": state.solve.target_residual,
+            "execute_binary": false,
+            "async": state.backend.solver_async_mode,
+            "enable_shm": true,
+            "write_results": state.backend.solver_write_results,
             "shm_ring_name": state.solve.shm_ring_name,
+            "n_steps": 2,
+            "flow_config": { "max_iters": state.backend.solver_max_iters, "dt": state.solve.dt_s },
         }))
     } else if mode == SolverExecMode::NativeCpp20 {
         ipc.request_solver_start_full(serde_json::json!({
@@ -317,21 +367,14 @@ fn dispatch_start_solver(state: &mut CockpitState, ipc: Option<&IpcClient>) {
             "mpi_ranks": state.backend.mpi_ranks,
             "execute_binary": false,
             "async": state.backend.solver_async_mode,
+            "enable_shm": true,
+            "shm_publish_every": 5,
             "write_results": state.backend.solver_write_results,
             "shm_ring_name": state.solve.shm_ring_name,
-            "solver_config": {
-                "max_iters": state.backend.solver_max_iters,
-                "target_residual": state.solve.target_residual,
-            },
+            "solver_config": { "max_iters": state.backend.solver_max_iters, "target_residual": state.solve.target_residual },
         }))
     } else {
-        ipc.request_solver_start(
-            &case_dir,
-            &state.backend.recommended_solver,
-            mode.ipc_str(),
-            state.backend.mpi_ranks,
-            mode == SolverExecMode::OpenFoamSubprocess,
-        )
+        ipc.request_solver_start(&case_dir, &state.backend.recommended_solver, mode.ipc_str(), state.backend.mpi_ranks, mode == SolverExecMode::OpenFoamSubprocess)
     };
     match res {
         Ok(_) => {
@@ -419,6 +462,9 @@ pub fn handle_ipc_event(
             if let Some(q) = &res.quality_report {
                 state.backend.min_ortho_quality = q.min_ortho_quality;
                 state.backend.mean_ortho_quality = q.mean_ortho_quality;
+                if let Some(pos) = q.worst_cell_center {
+                    state.solve.set_worst_cell_center(pos);
+                }
             }
             if let Some(case_dir) = res.poly_mesh_path.as_deref().and_then(|p| Path::new(p).parent()).and_then(|p| p.parent()) {
                 state.backend.active_case_dir = Some(case_dir.to_path_buf());
@@ -454,10 +500,8 @@ pub fn handle_ipc_event(
                 state.backend.active_solver_job_id = None;
             }
             if let Some(ring) = res.shm_ring_name.clone() {
-                if open_shm_ring(&ring).is_ok() {
-                    state.solve.shm_connected = true;
-                }
                 state.solve.shm_ring_name = ring;
+                state.backend.shm_connect_requested = true;
             }
             if let Some(iters) = res.iterations {
                 state.solve.iteration = iters;
@@ -514,7 +558,13 @@ pub fn handle_ipc_event(
                 }) {
                     Ok(fld) => {
                         used_cfdfld01 = true;
-                        fld.to_scalar_magnitudes()
+                        let mags = fld.to_scalar_magnitudes();
+                        state.post.loaded_field_raw = mags.clone();
+                        state.post.loaded_field_name = res.name.clone();
+                        if fld.n_components == 3 {
+                            state.post.cell_vectors = fld.values.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+                        }
+                        mags
                     }
                     Err(_) => extract_field_scalars(&res.internal_field),
                 }
@@ -576,18 +626,81 @@ pub fn handle_ipc_event(
             state.last_status_msg = format!("Expression {}: {summary}", if res.is_valid { "OK" } else { "ERR" });
         }
         IpcEvent::InsituSliced(res) => {
+            state.post.insitu_slice_points = res.points.clone();
+            let (fname, scalars) = ["T", "p", "U"]
+                .into_iter()
+                .find_map(|k| res.field_values.get(k).map(|v| (k.to_string(), extract_field_scalars(v))).filter(|(_, s)| !s.is_empty()))
+                .unwrap_or_else(|| {
+                    let fb: Vec<f32> = res.cell_indices.iter().filter_map(|&idx| state.post.loaded_field_raw.get(idx).copied()).collect();
+                    let nm = if state.post.loaded_field_name.is_empty() { "T".to_string() } else { state.post.loaded_field_name.clone() };
+                    (nm, fb)
+                });
+            state.post.insitu_slice_scalars = scalars.clone();
+            if res.mode == "line" && !scalars.is_empty() {
+                state.post.line_probe.ingest_backend_probe(&res.s_norm, &scalars, &fname);
+                state.post.probe_from_backend = true;
+            }
+            state.previz_dirty = true;
+            state.viewport_dirty = true;
             let summary = if res.mode == "line" {
-                format!("Line: {} samples", res.n_samples.unwrap_or(res.cell_indices.len()))
+                format!("Line: {} samples ({fname})", res.n_samples.unwrap_or(res.cell_indices.len()))
             } else if res.mode == "plane" {
-                format!("Plane: {} cells", res.n_cells_sliced.unwrap_or(res.cell_indices.len()))
+                format!("Plane: {} cells ({fname})", res.n_cells_sliced.unwrap_or(res.cell_indices.len()))
             } else {
                 format!("{}: {} cells", res.mode, res.cell_indices.len())
             };
             state.last_status_msg = format!("In-situ slice complete -> {summary}");
             state.backend.last_insitu_slice_summary = Some(summary);
         }
+        IpcEvent::CaseKpis(k) => {
+            let kp = Path::new(&k.case_dir);
+            let slot_b = state.compare.run_b_case.as_deref().is_some_and(|p| p == kp || matches!((p.canonicalize(), kp.canonicalize()), (Ok(a), Ok(b)) if a == b));
+            let label = kp.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| if slot_b { "Run B".into() } else { "Run A".into() });
+            state.compare.update_run_kpi_from_backend(slot_b, label.clone(), k.cd_counts, k.dp0_loss_pct, k.tmax_k);
+            state.last_status_msg = format!("KPIs [{label}]: Cd={:.1} cts, dp0={:.2}%, Tmax={:.1} K", k.cd_counts, k.dp0_loss_pct, k.tmax_k);
+        }
+        IpcEvent::DiffFields(d) => {
+            let Some(bin_path) = d.binary_buffer_path.as_deref() else {
+                state.last_status_msg = "DiffFields response missing binary_buffer_path".into();
+                return;
+            };
+            match std::fs::read(bin_path).and_then(|b| parse_cfdfld01(&b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))) {
+                Ok(fld) => {
+                    let mags = fld.to_scalar_magnitudes();
+                    state.compare.apply_real_delta_scalars(&state.surface, &mags, &d.mapping_mode);
+                    if state.tab == WorkspaceTab::Compare {
+                        state.post.min_val = -state.compare.delta_max_k;
+                        state.post.max_val = state.compare.delta_max_k;
+                        state.post.vertex_scalars = state.compare.delta_vert_scalars.clone();
+                        state.post.cell_scalars = state.compare.delta_cell_scalars.clone();
+                        state.custom_field_upload_pending = true;
+                        state.sci_lut_dirty = true;
+                        state.viewport_dirty = true;
+                    }
+                    state.last_status_msg = format!("Field diff complete ({}, {} elems)", d.mapping_mode, mags.len());
+                }
+                Err(e) => state.last_status_msg = format!("Failed to read diff CFDFLD01: {e}"),
+            }
+        }
+        IpcEvent::TelemetryHistory(h) => {
+            state.backend.opt_telemetry_cursor = h.total_events;
+            for ev in &h.events {
+                if let (Some(o1), Some(o2)) = (
+                    ev.monitors.get("objective_1").and_then(|v| v.as_f64()),
+                    ev.monitors.get("objective_2").and_then(|v| v.as_f64()),
+                ) {
+                    if o1.is_finite() && o2.is_finite() {
+                        state.compare.push_opt_pareto_point(format!("Opt-{:02}", ev.step), o1, o2);
+                        state.backend.opt_live_summary = format!("Step {}: obj1={o1:.3e}, obj2={o2:.3e}", ev.step);
+                    }
+                }
+            }
+        }
         IpcEvent::JobStatus(job) => {
             if state.backend.active_solver_job_id.as_deref() == Some(job.job_id.as_str()) {
+                if let Some(lr) = &job.latest_residuals {
+                    state.solve.ingest_live_residual(lr.iter, lr.residual_u, lr.residual_p, lr.residual_t, lr.courant_max, 0.0);
+                }
                 let done = matches!(job.status.as_str(), "completed" | "failed" | "cancelled");
                 if done {
                     state.backend.active_solver_job_id = None;

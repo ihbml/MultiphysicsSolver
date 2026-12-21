@@ -63,44 +63,84 @@ fn draw_kpi_delta_pill(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitStat
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0_f32;
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 235))
-                    .stroke(Stroke::new(1.0_f32, HAIRLINE))
-                    .corner_radius(CornerRadius::same(2))
-                    .inner_margin(egui::Margin::symmetric(9, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0_f32;
-                            kpi_segment(ui, "ΔCd:", &format!("{d_cd:+.1} cts"), cd_col);
-                            kpi_sep(ui);
-                            kpi_segment(ui, "Δp0 loss:", &format!("{d_dp0:+.2}%"), dp0_col);
-                            kpi_sep(ui);
-                            kpi_segment(ui, "ΔTmax:", &format!("{d_tmax:+.0} K"), tmax_col);
-                            kpi_sep(ui);
-                            kpi_segment(ui, "η:", &format!("{d_eta:+.2}%"), eta_col);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0_f32;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0_f32;
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 235))
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(egui::Margin::symmetric(9, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                                kpi_segment(ui, "ΔCd:", &format!("{d_cd:+.1} cts"), cd_col);
+                                kpi_sep(ui);
+                                kpi_segment(ui, "Δp0 loss:", &format!("{d_dp0:+.2}%"), dp0_col);
+                                kpi_sep(ui);
+                                kpi_segment(ui, "ΔTmax:", &format!("{d_tmax:+.0} K"), tmax_col);
+                                kpi_sep(ui);
+                                kpi_segment(ui, "η:", &format!("{d_eta:+.2}%"), eta_col);
+                            });
                         });
-                    });
+
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 220))
+                        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                        .corner_radius(CornerRadius::same(2))
+                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0_f32;
+                                if matte_toggle(ui, state.compare.pie_menu_open, "Pie Menu (Tab)").clicked() {
+                                    state.compare.pie_menu_open = !state.compare.pie_menu_open;
+                                }
+                                if matte_toggle(ui, state.compare.show_surface_lic, "LIC").clicked() {
+                                    state.compare.show_surface_lic = !state.compare.show_surface_lic;
+                                    state.viewport_dirty = true;
+                                }
+                                if state.zen_mode && matte_toggle(ui, false, "Panels").clicked() {
+                                    state.zen_mode = false;
+                                    state.viewport_dirty = true;
+                                }
+                            });
+                        });
+                });
 
                 egui::Frame::new()
                     .fill(Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 220))
                     .stroke(Stroke::new(1.0_f32, HAIRLINE))
                     .corner_radius(CornerRadius::same(2))
-                    .inner_margin(egui::Margin::symmetric(4, 2))
+                    .inner_margin(egui::Margin::symmetric(5, 2))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0_f32;
-                            if matte_toggle(ui, state.compare.pie_menu_open, "Pie Menu (Tab)").clicked() {
-                                state.compare.pie_menu_open = !state.compare.pie_menu_open;
+                            ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            if ui.add(egui::Button::new(RichText::new("Run A...").size(9.5_f32).color(TEXT_PRIMARY)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2))).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    state.backend.push_action(BackendAction::SetCompareRun { slot_b: false, case_dir: dir });
+                                }
                             }
-                            if matte_toggle(ui, state.compare.show_surface_lic, "LIC").clicked() {
-                                state.compare.show_surface_lic = !state.compare.show_surface_lic;
-                                state.viewport_dirty = true;
+                            if ui.add(egui::Button::new(RichText::new("Run B...").size(9.5_f32).color(TEXT_PRIMARY)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2))).clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    state.backend.push_action(BackendAction::SetCompareRun { slot_b: true, case_dir: dir });
+                                }
                             }
-                            if state.zen_mode && matte_toggle(ui, false, "Panels").clicked() {
-                                state.zen_mode = false;
-                                state.viewport_dirty = true;
+                            egui::ComboBox::from_id_salt("compare_diff_field")
+                                .selected_text(state.compare.compare_field_name.as_str())
+                                .width(44.0_f32)
+                                .show_ui(ui, |ui| {
+                                    for fname in ["T", "p", "U"] {
+                                        ui.selectable_value(&mut state.compare.compare_field_name, fname.to_string(), fname);
+                                    }
+                                });
+                            let can_diff = state.compare.run_a_case.is_some() && state.compare.run_b_case.is_some();
+                            if ui.add_enabled(can_diff, egui::Button::new(RichText::new("Diff").size(9.5_f32).color(if can_diff { TEXT_PRIMARY } else { TEXT_MUTED })).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, if can_diff { ELECTRIC_BLUE_TINT } else { HAIRLINE })).corner_radius(CornerRadius::same(2))).clicked() {
+                                state.backend.push_action(BackendAction::RunCompareDiff);
+                            }
+                            if state.compare.real_diff_active {
+                                let mode_lbl = state.compare.diff_mapping_mode.as_deref().unwrap_or("real");
+                                ui.label(RichText::new(format!("[{mode_lbl}]")).monospace().size(9.0_f32).color(EMERALD_OK));
                             }
                         });
                     });

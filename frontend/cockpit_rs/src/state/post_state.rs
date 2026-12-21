@@ -124,6 +124,33 @@ impl LineProbeState {
             self.uplus.push(solve_spalding_uplus(yp, 0.41_f64, 5.2_f64));
         }
     }
+
+    /// Populates the line-probe curves from a backend sample response.
+    pub fn ingest_backend_probe(&mut self, s_norm: &[f64], values: &[f32], field_name: &str) {
+        if values.is_empty() {
+            return;
+        }
+        let n = values.len();
+        self.n_samples = n;
+        self.xc = if s_norm.len() == n {
+            s_norm.to_vec()
+        } else {
+            let denom = (n - 1).max(1) as f64;
+            (0..n).map(|i| (i as f64) / denom).collect()
+        };
+        if field_name.eq_ignore_ascii_case("T") {
+            self.tw = values.iter().map(|&v| f64::from(v)).collect();
+            self.cp.clear();
+            self.cp.resize(n, 0.0_f64);
+        } else {
+            self.cp = values.iter().map(|&v| f64::from(v)).collect();
+            self.tw.clear();
+            self.tw.resize(n, 0.0_f64);
+        }
+        self.yplus.resize(n, 1.0_f64);
+        self.uplus.resize(n, 1.0_f64);
+        self.hovered_sample = None;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +170,13 @@ pub struct PostState {
     pub line_probe: LineProbeState,
     pub vertex_scalars: Vec<f32>,
     pub cell_scalars: Vec<f32>,
+    pub cell_vectors: Vec<[f32; 3]>,
+    pub show_velocity_vectors: bool,
+    pub insitu_slice_points: Vec<[f64; 3]>,
+    pub insitu_slice_scalars: Vec<f32>,
+    pub loaded_field_raw: Vec<f32>,
+    pub loaded_field_name: String,
+    pub probe_from_backend: bool,
 }
 
 impl PostState {
@@ -174,6 +208,10 @@ impl PostState {
                 normal: [0.0_f32, 1.0_f32, 0.0_f32], cap_hatched: true, amber_rim: true,
             },
             line_probe, vertex_scalars: Vec::new(), cell_scalars: Vec::new(),
+            cell_vectors: Vec::new(), show_velocity_vectors: false,
+            insitu_slice_points: Vec::new(), insitu_slice_scalars: Vec::new(),
+            loaded_field_raw: Vec::new(), loaded_field_name: String::new(),
+            probe_from_backend: false,
         };
         state.rebuild_field_buffers(surf);
         state
@@ -395,5 +433,38 @@ mod tests {
         assert!(p.tw.iter().all(|&t| (1073.0_f64..=1413.0_f64).contains(&t)));
         assert!((p.yplus[0] - 1.0_f64).abs() < 1.0e-9_f64 && (*p.yplus.last().unwrap() - 1000.0_f64).abs() < 1.0e-6_f64);
         assert!((p.uplus[0] - 1.0_f64).abs() < 0.05_f64 && (21.0_f64..23.0_f64).contains(p.uplus.last().unwrap()));
+    }
+
+    #[test]
+    fn line_probe_ingests_backend_values() {
+        let surf = build_demo_turbine_blade();
+        let mut post = PostState::from_surface(&surf);
+        let p = &mut post.line_probe;
+        p.hovered_sample = Some(3);
+
+        p.ingest_backend_probe(&[0.0, 0.25, 1.0], &[900.0_f32, 1050.0_f32, 1200.0_f32], "T");
+        assert_eq!(p.n_samples, 3);
+        assert_eq!(p.xc, vec![0.0, 0.25, 1.0]);
+        assert_eq!(p.tw, vec![900.0, 1050.0, 1200.0]);
+        assert_eq!(p.cp.len(), 3);
+        assert_eq!(p.yplus.len(), 3);
+        assert_eq!(p.uplus.len(), 3);
+        assert_eq!(p.hovered_sample, None);
+
+        p.ingest_backend_probe(&[], &[1.0_f32, 2.0_f32, 3.0_f32, 4.0_f32], "|U|");
+        assert_eq!(p.n_samples, 4);
+        assert!((p.xc[1] - 1.0_f64 / 3.0_f64).abs() < 1.0e-12_f64);
+        assert_eq!(p.cp, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(p.tw, vec![0.0; 4]);
+        assert_eq!(p.yplus.len(), 4);
+        assert_eq!(p.uplus.len(), 4);
+
+        p.ingest_backend_probe(&[0.5], &[], "p");
+        assert_eq!(p.n_samples, 4);
+
+        p.ingest_backend_probe(&[], &[5.0_f32], "p");
+        assert_eq!(p.n_samples, 1);
+        assert_eq!(p.xc, vec![0.0]);
+        assert_eq!(p.cp, vec![5.0]);
     }
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use cfd_cockpit::io::{
     extract_crease_and_boundary_edges, parse_cfdfld01, parse_cfdgeo01, parse_cfdmsh02,
+    ShmConsumer,
 };
 use cfd_cockpit::ipc::{IpcClient, IpcEvent};
 
@@ -358,7 +359,7 @@ fn live_backend_v031_full_magic_contract() {
         IpcEvent::Hello(h) => h,
         other => panic!("expected Hello, got {other:?}"),
     };
-    assert_eq!(hello.schema_version, "0.3.1");
+    assert!(hello.schema_version.starts_with("0.3."));
     assert!(!hello.feature_support_matrix.is_empty());
     assert_eq!(
         hello
@@ -694,4 +695,293 @@ fn live_backend_v031_full_magic_contract() {
     let mags = parsed.to_scalar_magnitudes();
     assert_eq!(mags.len(), parsed.n_elements);
     assert!(mags.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn live_backend_v032_paket3d_full_m8_contract() {
+    let client = IpcClient::spawn_default().expect("spawn backend.ipc.service");
+    let repo_root = client.repo_root().to_path_buf();
+
+    let tmp_root = std::env::temp_dir().join(format!(
+        "cfdsolver_v032_contract_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(&tmp_root).expect("create temp root");
+    let _cleanup = TempDirGuard(tmp_root.clone());
+
+    // 1. system.hello -> schema_version 0.3.2 & v0.3.2 capabilities
+    client.request_hello().expect("send system.hello");
+    let hello = match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive system.hello")
+    {
+        IpcEvent::Hello(h) => h,
+        other => panic!("expected Hello, got {other:?}"),
+    };
+    assert_eq!(hello.schema_version, "0.3.2");
+    for cap in [
+        "insitu_slice_fields",
+        "cfdfld03_live_shm",
+        "results_compute_kpis",
+        "results_diff_fields",
+        "multiphysics_case_mesh",
+    ] {
+        assert!(
+            hello.capabilities.iter().any(|c| c == cap),
+            "missing v0.3.2 capability '{cap}' in {:?}",
+            hello.capabilities
+        );
+    }
+
+    // 2. geometry.import + mesh.generate with refinement_zones -> worst_cell_center
+    let stl_path = repo_root
+        .join("resources")
+        .join("CADTestSamples")
+        .join("TestCAD.stl");
+    assert!(stl_path.exists(), "missing fixture {:?}", stl_path);
+    let geo_buf = tmp_root.join("v032_geo.cfdgeo01");
+    client
+        .request_geometry_import(&stl_path, "mm", &geo_buf)
+        .expect("send geometry.import");
+    let geo = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive geometry.import")
+    {
+        IpcEvent::GeometryImported(g) => g,
+        other => panic!("expected GeometryImported, got {other:?}"),
+    };
+
+    let mesh_case_dir = tmp_root.join("mesh_case");
+    client
+        .request_mesh_generate_full(serde_json::json!({
+            "geometry_id": geo.geometry_id,
+            "case_dir": mesh_case_dir.to_string_lossy(),
+            "base_cell_size_m": 0.05,
+            "domain_mode": "internal_fluid",
+            "refinement_zones": [
+                { "target_patch": "wall", "level": 1, "radius_m": 0.02 }
+            ],
+            "async": false
+        }))
+        .expect("send mesh.generate full");
+    let mesh = match client
+        .recv_event_timeout(Duration::from_secs(90))
+        .expect("receive mesh.generate full")
+    {
+        IpcEvent::MeshGenerated(m) => m,
+        other => panic!("expected MeshGenerated, got {other:?}"),
+    };
+    assert!(mesh.cell_count > 0);
+    assert!(
+        mesh.quality_report
+            .as_ref()
+            .and_then(|q| q.worst_cell_center)
+            .is_some(),
+        "expected quality_report.worst_cell_center"
+    );
+
+    // 3. solver.start (native_cpp20, async, live SHM) -> poll jobs.status -> ShmConsumer -> stop_graceful
+    client
+        .request_solver_start_full(serde_json::json!({
+            "case_dir": mesh_case_dir.to_string_lossy(),
+            "solver_name": "simpleFoam",
+            "solver_mode": "native_cpp20",
+            "async": true,
+            "enable_shm": true,
+            "shm_publish_every": 2,
+            "write_results": true,
+            "solver_config": { "max_iters": 4, "enable_energy": true, "dt": 1e-3 }
+        }))
+        .expect("send solver.start");
+    let sol = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive solver.start")
+    {
+        IpcEvent::SolverStarted(s) => s,
+        other => panic!("expected SolverStarted, got {other:?}"),
+    };
+    let solver_job_id = sol.job_id.clone().expect("expected job_id");
+    let ring_name = sol.shm_ring_name.clone().expect("expected shm_ring_name");
+
+    let mut saw_residuals = false;
+    let mut completed = false;
+    for _ in 0..600 {
+        client
+            .request_jobs_status(&solver_job_id)
+            .expect("send solver jobs.status");
+        let st = match client
+            .recv_event_timeout(Duration::from_secs(15))
+            .expect("receive solver jobs.status")
+        {
+            IpcEvent::JobStatus(j) => j,
+            other => panic!("expected JobStatus, got {other:?}"),
+        };
+        if st.latest_residuals.is_some() {
+            saw_residuals = true;
+        }
+        if st.status == "completed" {
+            completed = true;
+            break;
+        }
+        if st.status == "failed" || st.status == "cancelled" {
+            panic!("solver job {solver_job_id} ended with {}: {:?}", st.status, st.error);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(completed, "solver job {solver_job_id} did not complete in time");
+    assert!(saw_residuals, "expected latest_residuals on solver jobs.status");
+
+    {
+        let mut consumer = ShmConsumer::open(&ring_name).expect("open live CFDFLD03 SHM ring");
+        let snap = consumer.poll_latest("U").expect("expected live SHM snapshot");
+        assert!(snap.residuals.is_some(), "expected residuals in SHM snapshot");
+        assert!(!snap.vectors.is_empty(), "expected non-empty U vectors in SHM snapshot");
+    }
+
+    client
+        .request_solver_stop_graceful(Some(&sol.run_id), Some(&mesh_case_dir))
+        .expect("send solver.stop_graceful");
+    match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive solver.stop_graceful")
+    {
+        IpcEvent::SolverAction { method, .. } => assert_eq!(method, "solver.stop_graceful"),
+        other => panic!("expected SolverAction, got {other:?}"),
+    }
+
+    // 4. post.insitu_slice using case_dir (no mesh_id)
+    client
+        .request_post_insitu_slice(serde_json::json!({
+            "case_dir": mesh_case_dir.to_string_lossy(),
+            "time_dir": "1",
+            "mode": "line",
+            "n_samples": 6,
+            "fields": ["p", "T", "U"]
+        }))
+        .expect("send post.insitu_slice");
+    let slice = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive post.insitu_slice")
+    {
+        IpcEvent::InsituSliced(s) => s,
+        other => panic!("expected InsituSliced, got {other:?}"),
+    };
+    assert_eq!(slice.s_norm.len(), 6);
+    for fname in ["p", "T", "U"] {
+        assert!(
+            slice.field_values.contains_key(fname),
+            "missing field '{fname}' in insitu slice field_values"
+        );
+    }
+
+    // 5. results.compute_kpis
+    client
+        .request_results_compute_kpis(serde_json::json!({
+            "case_dir": mesh_case_dir.to_string_lossy(),
+            "time_dir": "1"
+        }))
+        .expect("send results.compute_kpis");
+    let kpis = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive results.compute_kpis")
+    {
+        IpcEvent::CaseKpis(k) => k,
+        other => panic!("expected CaseKpis, got {other:?}"),
+    };
+    assert!(kpis.cd_counts.is_finite());
+    assert!(kpis.tmax_k.is_finite());
+    assert!(kpis.u_max_ms.is_finite());
+
+    // 6. results.diff_fields (time "1" vs "1" on field "T") -> exact zeros
+    let diff_buf = tmp_root.join("delta_t.cfdfld01");
+    client
+        .request_results_diff_fields(serde_json::json!({
+            "case_dir_a": mesh_case_dir.to_string_lossy(),
+            "case_dir_b": mesh_case_dir.to_string_lossy(),
+            "time_dir_a": "1",
+            "time_dir_b": "1",
+            "field_name": "T",
+            "output_buffer_path": diff_buf.to_string_lossy()
+        }))
+        .expect("send results.diff_fields");
+    let diff = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive results.diff_fields")
+    {
+        IpcEvent::DiffFields(d) => d,
+        other => panic!("expected DiffFields, got {other:?}"),
+    };
+    assert_eq!(diff.mapping_mode, "exact");
+    let diff_path = diff
+        .binary_buffer_path
+        .as_deref()
+        .expect("expected binary_buffer_path on DiffFieldsResult");
+    let diff_bytes = std::fs::read(diff_path).expect("read diff CFDFLD01 bytes");
+    let parsed_diff = parse_cfdfld01(&diff_bytes).expect("parse diff CFDFLD01");
+    assert_eq!(parsed_diff.n_elements, diff.n_elements);
+    assert!(
+        parsed_diff.values.iter().all(|v| v.abs() < 1e-6),
+        "expected ~0 self-diff deltas for field T"
+    );
+
+    // 7. optimization.start (shape_slsqp on mesh_case_dir) -> telemetry.history
+    client
+        .request_optimization_start(serde_json::json!({
+            "mode": "shape_slsqp",
+            "case_dir": mesh_case_dir.to_string_lossy(),
+            "max_iters": 2
+        }))
+        .expect("send optimization.start");
+    let opt_job = match client
+        .recv_event_timeout(Duration::from_secs(30))
+        .expect("receive optimization.start")
+    {
+        IpcEvent::JobStatus(j) => j,
+        other => panic!("expected JobStatus for optimization.start, got {other:?}"),
+    };
+    let opt_job_id = opt_job.job_id;
+    let mut opt_done = false;
+    for _ in 0..600 {
+        client
+            .request_jobs_status(&opt_job_id)
+            .expect("send opt jobs.status");
+        let st = match client
+            .recv_event_timeout(Duration::from_secs(15))
+            .expect("receive opt jobs.status")
+        {
+            IpcEvent::JobStatus(j) => j,
+            other => panic!("expected JobStatus, got {other:?}"),
+        };
+        if st.status == "completed" {
+            opt_done = true;
+            break;
+        }
+        if st.status == "failed" || st.status == "cancelled" {
+            panic!("opt job {opt_job_id} ended with {}: {:?}", st.status, st.error);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(opt_done, "opt job {opt_job_id} did not complete in time");
+
+    client
+        .request_telemetry_history(&opt_job_id, 0)
+        .expect("send telemetry.history");
+    let hist = match client
+        .recv_event_timeout(Duration::from_secs(15))
+        .expect("receive telemetry.history")
+    {
+        IpcEvent::TelemetryHistory(h) => h,
+        other => panic!("expected TelemetryHistory, got {other:?}"),
+    };
+    assert!(hist.total_events >= 1, "expected >= 1 telemetry event");
+    assert!(!hist.events.is_empty(), "expected non-empty telemetry events");
+    let monitors = &hist.events[0].monitors;
+    let obj1 = monitors["objective_1"]
+        .as_f64()
+        .expect("expected finite f64 monitors.objective_1");
+    let obj2 = monitors["objective_2"]
+        .as_f64()
+        .expect("expected finite f64 monitors.objective_2");
+    assert!(obj1.is_finite() && obj2.is_finite());
 }

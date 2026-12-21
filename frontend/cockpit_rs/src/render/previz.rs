@@ -13,6 +13,7 @@ use glam::{DVec3, Vec3};
 use crate::io::SurfaceRenderData;
 use crate::render::camera::camera_relative_f32;
 use crate::render::previz_gizmos::{build_gizmo_lines, push_line, GizmoLineVertexGpu};
+use crate::render::previz_vectors::{append_insitu_slice_markers, append_velocity_vector_arrows};
 use crate::state::gizmos::ActorGizmoState;
 use crate::state::post_state::PostState;
 use crate::state::spatial_rules::{BcKind, SpatialRuleStore};
@@ -34,12 +35,12 @@ struct ArrowVertGpu {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct ArrowInstanceGpu {
-    origin: [f32; 3],
-    scale: f32,
-    dir: [f32; 3],
-    _pad: f32,
-    color: [f32; 4],
+pub(super) struct ArrowInstanceGpu {
+    pub(super) origin: [f32; 3],
+    pub(super) scale: f32,
+    pub(super) dir: [f32; 3],
+    pub(super) _pad: f32,
+    pub(super) color: [f32; 4],
 }
 
 pub struct PrevizPass {
@@ -55,6 +56,8 @@ pub struct PrevizPass {
     vol_vert_count: u32,
     arrow_inst_buf: Option<wgpu::Buffer>,
     arrow_inst_count: u32,
+    post_arrow_inst_buf: Option<wgpu::Buffer>,
+    post_arrow_inst_count: u32,
     gizmo_vb: Option<wgpu::Buffer>,
     gizmo_vert_count: u32,
     post_ov_vb: Option<wgpu::Buffer>,
@@ -262,6 +265,8 @@ impl PrevizPass {
             vol_vert_count: 0,
             arrow_inst_buf: None,
             arrow_inst_count: 0,
+            post_arrow_inst_buf: None,
+            post_arrow_inst_count: 0,
             gizmo_vb: None,
             gizmo_vert_count: 0,
             post_ov_vb: None,
@@ -401,6 +406,7 @@ impl PrevizPass {
                 push_line(&mut lines, hp - Vec3::X * m * 1.4, hp + Vec3::X * m * 1.4, lime);
             }
         }
+        append_insitu_slice_markers(&mut lines, surf, post, origin);
         if lines.is_empty() {
             self.post_ov_vb = None;
             self.post_ov_vert_count = 0;
@@ -411,6 +417,19 @@ impl PrevizPass {
                 usage: wgpu::BufferUsages::VERTEX,
             }));
             self.post_ov_vert_count = lines.len() as u32;
+        }
+        let mut vec_arrows = Vec::new();
+        append_velocity_vector_arrows(&mut vec_arrows, surf, post, origin);
+        if vec_arrows.is_empty() {
+            self.post_arrow_inst_buf = None;
+            self.post_arrow_inst_count = 0;
+        } else {
+            self.post_arrow_inst_buf = Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cfd_post_arrow_inst"),
+                contents: bytemuck::cast_slice(&vec_arrows),
+                usage: wgpu::BufferUsages::VERTEX,
+            }));
+            self.post_arrow_inst_count = vec_arrows.len() as u32;
         }
     }
 
@@ -447,6 +466,14 @@ impl PrevizPass {
                     pass.draw_indexed(0..self.arrow_index_count, 0, 0..self.arrow_inst_count);
                 }
             }
+        }
+        if let (Some(inst), true) = (&self.post_arrow_inst_buf, self.post_arrow_inst_count > 0 && self.arrow_index_count > 0) {
+            pass.set_pipeline(&self.arrow_pipeline);
+            pass.set_bind_group(0, frame_bg, &[]);
+            pass.set_vertex_buffer(0, self.arrow_vb.slice(..));
+            pass.set_vertex_buffer(1, inst.slice(..));
+            pass.set_index_buffer(self.arrow_ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.arrow_index_count, 0, 0..self.post_arrow_inst_count);
         }
         if show_gizmos {
             if let Some(vb) = &self.gizmo_vb {
@@ -496,13 +523,7 @@ fn build_demo_internal_volumes(origin: DVec3) -> Vec<VolVertexGpu> {
             spine.push((Vec3::from(camera_relative_f32(p, origin)), r));
         }
     };
-    let add_turn = |spine: &mut Vec<(Vec3, f32)>,
-                    xc_mid: f64,
-                    s_mid: f64,
-                    rx: f64,
-                    rs: f64,
-                    a0: f64,
-                    a1: f64| {
+    let add_turn = |spine: &mut Vec<(Vec3, f32)>, xc_mid: f64, s_mid: f64, rx: f64, rs: f64, a0: f64, a1: f64| {
         for i in 1..=8 {
             let t = i as f64 / 8.0;
             let a = a0 + (a1 - a0) * t;
@@ -513,20 +534,10 @@ fn build_demo_internal_volumes(origin: DVec3) -> Vec<VolVertexGpu> {
             spine.push((Vec3::from(camera_relative_f32(p, origin)), r));
         }
     };
-
-    // Pass 1 up (mid-aft), turn at top, Pass 2 down (mid), turn at bottom, Pass 3 up (fore-mid)
     add_seg(&mut spine, 0.58, 0.05, 0.58, 0.84, 14);
     add_turn(&mut spine, 0.48, 0.84, 0.10, 0.08, 0.0, std::f64::consts::PI);
     add_seg(&mut spine, 0.38, 0.84, 0.38, 0.15, 14);
-    add_turn(
-        &mut spine,
-        0.30,
-        0.15,
-        0.08,
-        0.07,
-        0.0,
-        -std::f64::consts::PI,
-    );
+    add_turn(&mut spine, 0.30, 0.15, 0.08, 0.07, 0.0, -std::f64::consts::PI);
     add_seg(&mut spine, 0.22, 0.15, 0.22, 0.86, 14);
     // Linear sRGB Electric Blue -> bright cooling cyan
     append_tube(&mut verts, &spine, 10, [0.05, 0.32, 0.98, 0.62]);

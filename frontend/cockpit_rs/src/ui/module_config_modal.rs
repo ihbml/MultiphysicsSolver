@@ -10,6 +10,7 @@ use crate::state::physics_catalog::{
     build_fallback_schemas, hydrate_block_defaults, reset_block_defaults, reset_block_tab_defaults,
 };
 use crate::state::{ActivePhysicsBlock, CockpitState, ParamValue};
+use crate::ui::display_units::DisplayUnitPrefs;
 use crate::ui::theme::{
     category_stripe_color, ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, CRIMSON_RED,
     ELECTRIC_BLUE, EMERALD_OK, HAIRLINE, OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY,
@@ -53,6 +54,7 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
     let mut pending_expr_validate: Option<(String, String)> = None;
     let support_matrix = &state.backend.feature_support_matrix;
     let expr_check = state.backend.last_expression_check.as_ref();
+    let display_units = state.backend.display_units;
     let frame = egui::Frame::new().fill(CARBON).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::same(12));
 
     egui::Window::new(format!("{} · Configuration", schema.display_name))
@@ -89,7 +91,7 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
                 ui.separator();
 
                 let block = &mut state.active_blocks[idx];
-                draw_tab_body(ui, &module_id, &schema, &active_tab, block, &mut act);
+                draw_tab_body(ui, &module_id, &schema, &active_tab, block, display_units, &mut act);
                 if module_id == "Expressions" {
                     ui.add_space(4.0);
                     if let Some(req) = draw_expressions_validate_bar(ui, block, expr_check) {
@@ -191,6 +193,7 @@ fn draw_tab_body(
     schema: &ModuleSchema,
     active_tab: &str,
     block: &mut ActivePhysicsBlock,
+    display_units: DisplayUnitPrefs,
     act: &mut ModalActions,
 ) {
     let groups = collect_visible_groups(schema, active_tab, &block.variant, &block.values);
@@ -215,7 +218,7 @@ fn draw_tab_body(
                         for chunk in entries.chunks(2) {
                             for (key, p) in chunk {
                                 if let Some(val) = block.values.get_mut(*key) {
-                                    if draw_modal_param_cell(ui, col_w, module_id, key.as_str(), p, val) {
+                                    if draw_modal_param_cell(ui, col_w, module_id, key.as_str(), p, val, display_units) {
                                         act.dirty = true;
                                         if matches!(p.param_type.as_str(), "bool" | "select") { act.vis_trigger = true; }
                                     }
@@ -446,9 +449,25 @@ fn collect_visible_groups<'a>(
     out
 }
 
-fn draw_modal_param_cell(ui: &mut egui::Ui, col_w: f32, module_id: &str, key: &str, p: &ParameterSchema, val: &mut ParamValue) -> bool {
+fn draw_modal_param_cell(
+    ui: &mut egui::Ui,
+    col_w: f32,
+    module_id: &str,
+    key: &str,
+    p: &ParameterSchema,
+    val: &mut ParamValue,
+    display_units: DisplayUnitPrefs,
+) -> bool {
     let mut changed = false;
-    let unit = p.display_unit_default.as_deref().or(p.unit_si.as_deref()).unwrap_or("");
+    let unit_si_tag = p.unit_si.as_deref().unwrap_or("");
+    let is_convertible = matches!(val, ParamValue::Float(_))
+        && p.param_type != "int"
+        && matches!(unit_si_tag, "K" | "Pa" | "m");
+    let unit = if is_convertible {
+        display_units.si_to_display(unit_si_tag, 0.0).1
+    } else {
+        p.display_unit_default.as_deref().or(p.unit_si.as_deref()).unwrap_or("")
+    };
     let show_unit = !unit.is_empty() && unit != "-";
 
     ui.allocate_ui_with_layout(egui::vec2(col_w, 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -458,17 +477,31 @@ fn draw_modal_param_cell(ui: &mut egui::Ui, col_w: f32, module_id: &str, key: &s
         }
         match val {
             ParamValue::Float(f) => {
-                let (lo, hi) = (p.min.unwrap_or(-1.0e12), p.max.unwrap_or(1.0e12));
+                let (lo_si, hi_si) = (p.min.unwrap_or(-1.0e12), p.max.unwrap_or(1.0e12));
                 let resp = if p.param_type == "int" {
                     let mut iv = f.round() as i64;
-                    let r = ui.add(egui::DragValue::new(&mut iv).range((lo.round() as i64)..=(hi.round() as i64)).speed(1.0));
+                    let r = ui.add(egui::DragValue::new(&mut iv).range((lo_si.round() as i64)..=(hi_si.round() as i64)).speed(1.0));
                     if r.changed() { *f = iv as f64; changed = true; }
+                    r
+                } else if is_convertible {
+                    let (mut disp_val, _) = display_units.si_to_display(unit_si_tag, *f);
+                    let (dlo, _) = display_units.si_to_display(unit_si_tag, lo_si);
+                    let (dhi, _) = display_units.si_to_display(unit_si_tag, hi_si);
+                    let (lo, hi) = if dlo <= dhi { (dlo, dhi) } else { (dhi, dlo) };
+                    let spd = if disp_val.abs() > 0.0 && disp_val.abs() < 1e-2 { (disp_val.abs() * 0.02).max(1e-15) }
+                        else if p.min.is_some() && p.max.is_some() && disp_val.abs() < 1e3 { ((hi - lo) * 0.002).clamp(1e-6, 1.0) }
+                        else { (disp_val.abs() * 0.02).max(1e-6) };
+                    let r = ui.add(egui::DragValue::new(&mut disp_val).range(lo..=hi).speed(spd).custom_formatter(|n, _| format_sci_or_fixed(n)));
+                    if r.changed() {
+                        *f = display_units.display_to_si(unit_si_tag, disp_val);
+                        changed = true;
+                    }
                     r
                 } else {
                     let spd = if f.abs() > 0.0 && f.abs() < 1e-2 { (f.abs() * 0.02).max(1e-15) }
-                        else if p.min.is_some() && p.max.is_some() && f.abs() < 1e3 { ((hi - lo) * 0.002).clamp(1e-6, 1.0) }
+                        else if p.min.is_some() && p.max.is_some() && f.abs() < 1e3 { ((hi_si - lo_si) * 0.002).clamp(1e-6, 1.0) }
                         else { (f.abs() * 0.02).max(1e-6) };
-                    let r = ui.add(egui::DragValue::new(f).range(lo..=hi).speed(spd).custom_formatter(|n, _| format_sci_or_fixed(n)));
+                    let r = ui.add(egui::DragValue::new(f).range(lo_si..=hi_si).speed(spd).custom_formatter(|n, _| format_sci_or_fixed(n)));
                     if r.changed() { changed = true; }
                     r
                 };

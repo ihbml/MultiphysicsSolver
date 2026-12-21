@@ -5,6 +5,7 @@
 use egui::{Color32, CornerRadius, RichText, Stroke};
 
 use crate::state::{BackendStatus, CockpitState, WorkspaceTab};
+use crate::ui::display_units::{LengthUnit, PressureUnit, TempUnit};
 use crate::ui::theme::{
     ACTIVE_PILL, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE, EMERALD_OK, HAIRLINE, OBSIDIAN,
     TEXT_MUTED, TEXT_PRIMARY,
@@ -14,6 +15,7 @@ use crate::ui::theme::{
 pub struct TopBarActions {
     pub import_cad_clicked: bool,
     pub open_case_clicked: bool,
+    pub open_project_clicked: bool,
     pub save_project_clicked: bool,
     pub validate_case_clicked: bool,
     pub generate_case_clicked: bool,
@@ -55,6 +57,10 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                     }
                     if ui.button("Open OpenFOAM Case Folder...").clicked() {
                         actions.open_case_clicked = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Open project.toml...").clicked() {
+                        actions.open_project_clicked = true;
                         ui.close_menu();
                     }
                     if ui.button("Save project.toml...").clicked() {
@@ -103,6 +109,38 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                     if ui.checkbox(&mut state.zen_mode, "Zen Inspect (Shift+Space)").changed() {
                         state.viewport_dirty = true;
                     }
+                    ui.separator();
+                    ui.menu_button("Display Units", |ui| {
+                        ui.label(RichText::new("Temperature").size(10.0).color(TEXT_MUTED));
+                        for u in TempUnit::ALL {
+                            if ui
+                                .selectable_label(state.backend.display_units.temp == u, u.label())
+                                .clicked()
+                            {
+                                state.backend.display_units.temp = u;
+                            }
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Pressure").size(10.0).color(TEXT_MUTED));
+                        for u in PressureUnit::ALL {
+                            if ui
+                                .selectable_label(state.backend.display_units.pressure == u, u.label())
+                                .clicked()
+                            {
+                                state.backend.display_units.pressure = u;
+                            }
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Length").size(10.0).color(TEXT_MUTED));
+                        for u in LengthUnit::ALL {
+                            if ui
+                                .selectable_label(state.backend.display_units.length == u, u.label())
+                                .clicked()
+                            {
+                                state.backend.display_units.length = u;
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui.button("How-To & Shortcuts (F1)").clicked() {
                         state.howto_open = !state.howto_open;

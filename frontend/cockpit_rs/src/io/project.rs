@@ -4,6 +4,23 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ProjectRefinementZone {
+    pub target_patch: String,
+    pub level: u32,
+    pub radius_m: f64,
+    pub size_m: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectMeshConfig {
+    pub base_cell_mm: f64,
+    pub domain_mode: String,
+    pub bl_layers: u32,
+    pub bl_growth_ratio: f64,
+    pub bl_first_layer_um: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProjectIntent {
     pub schema_version: u32,
     pub geometry_name: String,
@@ -16,6 +33,8 @@ pub struct ProjectIntent {
     pub spatial_rules_count: usize,
     pub farfield_multipliers: [f32; 3],
     pub mrf_rpm: f64,
+    pub mesh: Option<ProjectMeshConfig>,
+    pub refinement_zones: Vec<ProjectRefinementZone>,
 }
 
 impl ProjectIntent {
@@ -45,6 +64,25 @@ impl ProjectIntent {
         out.push_str(&format!("mrf_rpm = {}\n", fmt_f64(self.mrf_rpm)));
         out.push_str(&format!("spatial_rules_count = {}\n", self.spatial_rules_count));
 
+        if let Some(ref mesh) = self.mesh {
+            out.push_str("\n[mesh]\n");
+            out.push_str(&format!("base_cell_mm = {}\n", fmt_f64(mesh.base_cell_mm)));
+            out.push_str(&format!("bl_first_layer_um = {}\n", fmt_f64(mesh.bl_first_layer_um)));
+            out.push_str(&format!("bl_growth_ratio = {}\n", fmt_f64(mesh.bl_growth_ratio)));
+            out.push_str(&format!("bl_layers = {}\n", mesh.bl_layers));
+            out.push_str(&format!("domain_mode = \"{}\"\n", escape_toml_str(&mesh.domain_mode)));
+        }
+
+        for zone in &self.refinement_zones {
+            out.push_str("\n[[refinement_zones]]\n");
+            out.push_str(&format!("level = {}\n", zone.level));
+            out.push_str(&format!("radius_m = {}\n", fmt_f64(zone.radius_m)));
+            if let Some(sz) = zone.size_m {
+                out.push_str(&format!("size_m = {}\n", fmt_f64(sz)));
+            }
+            out.push_str(&format!("target_patch = \"{}\"\n", escape_toml_str(&zone.target_patch)));
+        }
+
         for (id, variant) in &self.active_modules {
             out.push_str("\n[[modules]]\n");
             out.push_str(&format!("id = \"{}\"\n", escape_toml_str(id)));
@@ -58,6 +96,7 @@ impl ProjectIntent {
         let mut p = PendingProject::default();
         let mut section = Section::None;
         let mut cur_mod: Option<(Option<String>, Option<String>)> = None;
+        let mut cur_zone: Option<PendingRefinementZone> = None;
 
         for (idx, raw_line) in s.strip_prefix('\u{feff}').unwrap_or(s).lines().enumerate() {
             let line_no = idx + 1;
@@ -68,10 +107,14 @@ impl ProjectIntent {
             if line.starts_with('[') {
                 if section == Section::Modules {
                     flush_module(&mut cur_mod, &mut p.active_modules, line_no)?;
+                } else if section == Section::RefinementZones {
+                    flush_zone(&mut cur_zone, &mut p.refinement_zones, line_no)?;
                 }
                 section = parse_section_header(line, &mut p, line_no)?;
                 if section == Section::Modules {
                     cur_mod = Some((None, None));
+                } else if section == Section::RefinementZones {
+                    cur_zone = Some(PendingRefinementZone::default());
                 }
                 continue;
             }
@@ -100,6 +143,26 @@ impl ProjectIntent {
                     "spatial_rules_count" => set_once(&mut p.spatial_rules_count, parse_usize(val, line_no)?, section, key, line_no)?,
                     _ => return Err(format!("line {line_no}: unknown key '{key}' in [domain]")),
                 },
+                Section::Mesh => match key {
+                    "base_cell_mm" => set_once(&mut p.mesh.base_cell_mm, parse_f64(val, line_no)?, section, key, line_no)?,
+                    "bl_first_layer_um" => set_once(&mut p.mesh.bl_first_layer_um, parse_f64(val, line_no)?, section, key, line_no)?,
+                    "bl_growth_ratio" => set_once(&mut p.mesh.bl_growth_ratio, parse_f64(val, line_no)?, section, key, line_no)?,
+                    "bl_layers" => set_once(&mut p.mesh.bl_layers, parse_u32(val, line_no)?, section, key, line_no)?,
+                    "domain_mode" => set_once(&mut p.mesh.domain_mode, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                    _ => return Err(format!("line {line_no}: unknown key '{key}' in [mesh]")),
+                },
+                Section::RefinementZones => {
+                    let Some(zone) = cur_zone.as_mut() else {
+                        return Err(format!("line {line_no}: internal refinement_zones parser state error"));
+                    };
+                    match key {
+                        "level" => set_once(&mut zone.level, parse_u32(val, line_no)?, section, key, line_no)?,
+                        "radius_m" => set_once(&mut zone.radius_m, parse_f64(val, line_no)?, section, key, line_no)?,
+                        "size_m" => set_once(&mut zone.size_m, parse_f64(val, line_no)?, section, key, line_no)?,
+                        "target_patch" => set_once(&mut zone.target_patch, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                        _ => return Err(format!("line {line_no}: unknown key '{key}' in [[refinement_zones]]")),
+                    }
+                }
                 Section::Modules => {
                     let Some((id_slot, var_slot)) = cur_mod.as_mut() else {
                         return Err(format!("line {line_no}: internal module parser state error"));
@@ -114,6 +177,8 @@ impl ProjectIntent {
         }
         if section == Section::Modules {
             flush_module(&mut cur_mod, &mut p.active_modules, s.lines().count().max(1))?;
+        } else if section == Section::RefinementZones {
+            flush_zone(&mut cur_zone, &mut p.refinement_zones, s.lines().count().max(1))?;
         }
         p.finish()
     }
@@ -140,6 +205,8 @@ enum Section {
     Materials,
     Coupling,
     Domain,
+    Mesh,
+    RefinementZones,
     Modules,
 }
 
@@ -151,9 +218,40 @@ impl Section {
             Self::Materials => "[materials]",
             Self::Coupling => "[coupling]",
             Self::Domain => "[domain]",
+            Self::Mesh => "[mesh]",
+            Self::RefinementZones => "[[refinement_zones]]",
             Self::Modules => "[[modules]]",
         }
     }
+}
+
+#[derive(Default)]
+struct PendingMeshConfig {
+    base_cell_mm: Option<f64>,
+    domain_mode: Option<String>,
+    bl_layers: Option<u32>,
+    bl_growth_ratio: Option<f64>,
+    bl_first_layer_um: Option<f64>,
+}
+
+impl PendingMeshConfig {
+    fn finish(self) -> Result<ProjectMeshConfig, String> {
+        Ok(ProjectMeshConfig {
+            base_cell_mm: self.base_cell_mm.ok_or("missing required key [mesh].base_cell_mm")?,
+            domain_mode: self.domain_mode.ok_or("missing required key [mesh].domain_mode")?,
+            bl_layers: self.bl_layers.ok_or("missing required key [mesh].bl_layers")?,
+            bl_growth_ratio: self.bl_growth_ratio.ok_or("missing required key [mesh].bl_growth_ratio")?,
+            bl_first_layer_um: self.bl_first_layer_um.ok_or("missing required key [mesh].bl_first_layer_um")?,
+        })
+    }
+}
+
+#[derive(Default)]
+struct PendingRefinementZone {
+    target_patch: Option<String>,
+    level: Option<u32>,
+    radius_m: Option<f64>,
+    size_m: Option<f64>,
 }
 
 #[derive(Default)]
@@ -162,6 +260,7 @@ struct PendingProject {
     seen_materials: bool,
     seen_coupling: bool,
     seen_domain: bool,
+    seen_mesh: bool,
     schema_version: Option<u32>,
     geometry_name: Option<String>,
     import_unit: Option<String>,
@@ -173,10 +272,13 @@ struct PendingProject {
     spatial_rules_count: Option<usize>,
     farfield_multipliers: Option<[f32; 3]>,
     mrf_rpm: Option<f64>,
+    mesh: PendingMeshConfig,
+    refinement_zones: Vec<ProjectRefinementZone>,
 }
 
 impl PendingProject {
     fn finish(self) -> Result<ProjectIntent, String> {
+        let mesh = if self.seen_mesh { Some(self.mesh.finish()?) } else { None };
         Ok(ProjectIntent {
             schema_version: self.schema_version.ok_or("missing required key [project].schema_version")?,
             geometry_name: self.geometry_name.ok_or("missing required key [project].geometry_name")?,
@@ -189,6 +291,8 @@ impl PendingProject {
             spatial_rules_count: self.spatial_rules_count.ok_or("missing required key [domain].spatial_rules_count")?,
             farfield_multipliers: self.farfield_multipliers.ok_or("missing required key [domain].farfield_multipliers")?,
             mrf_rpm: self.mrf_rpm.ok_or("missing required key [domain].mrf_rpm")?,
+            mesh,
+            refinement_zones: self.refinement_zones,
         })
     }
 }
@@ -199,6 +303,8 @@ fn parse_section_header(line: &str, p: &mut PendingProject, line_no: usize) -> R
         "[materials]" => { mark_unique(&mut p.seen_materials, line, line_no)?; Section::Materials }
         "[coupling]" => { mark_unique(&mut p.seen_coupling, line, line_no)?; Section::Coupling }
         "[domain]" => { mark_unique(&mut p.seen_domain, line, line_no)?; Section::Domain }
+        "[mesh]" => { mark_unique(&mut p.seen_mesh, line, line_no)?; Section::Mesh }
+        "[[refinement_zones]]" => Section::RefinementZones,
         "[[modules]]" => Section::Modules,
         _ => return Err(format!("line {line_no}: unknown or malformed section '{line}'")),
     };
@@ -222,6 +328,16 @@ fn flush_module(cur: &mut Option<(Option<String>, Option<String>)>, out: &mut Ve
         let id = id.ok_or_else(|| format!("line {line_no}: [[modules]] entry missing 'id'"))?;
         let var = var.ok_or_else(|| format!("line {line_no}: [[modules]] entry missing 'variant'"))?;
         out.push((id, var));
+    }
+    Ok(())
+}
+
+fn flush_zone(cur: &mut Option<PendingRefinementZone>, out: &mut Vec<ProjectRefinementZone>, line_no: usize) -> Result<(), String> {
+    if let Some(z) = cur.take() {
+        let target_patch = z.target_patch.ok_or_else(|| format!("line {line_no}: [[refinement_zones]] entry missing 'target_patch'"))?;
+        let level = z.level.ok_or_else(|| format!("line {line_no}: [[refinement_zones]] entry missing 'level'"))?;
+        let radius_m = z.radius_m.ok_or_else(|| format!("line {line_no}: [[refinement_zones]] entry missing 'radius_m'"))?;
+        out.push(ProjectRefinementZone { target_patch, level, radius_m, size_m: z.size_m });
     }
     Ok(())
 }
@@ -366,6 +482,8 @@ mod tests {
             spatial_rules_count: 3,
             farfield_multipliers: [5.0_f32, 6.5_f32, 10.0_f32],
             mrf_rpm: 12000.0_f64,
+            mesh: None,
+            refinement_zones: Vec::new(),
         };
         let t1 = intent.to_toml_string();
         let parsed = ProjectIntent::from_toml_string(&t1).expect("valid TOML");
@@ -379,5 +497,73 @@ mod tests {
         assert!(t1.contains("farfield_multipliers = [5.0, 6.5, 10.0]"));
         let err = ProjectIntent::from_toml_string("[project]\nimport_unit = \"mm\"\n");
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn project_toml_v2_roundtrip_and_v1_backcompat() {
+        let v2 = ProjectIntent {
+            schema_version: 2,
+            geometry_name: "duct_v2.stl".to_string(),
+            import_unit: "mm".to_string(),
+            fluid_material: "Air".to_string(),
+            solid_material: "Aluminum".to_string(),
+            active_modules: vec![("Viscous".to_string(), "k-omega SST".to_string())],
+            cht_scheme: "Monolithic".to_string(),
+            cht_r_contact: 0.0,
+            spatial_rules_count: 1,
+            farfield_multipliers: [3.0, 6.0, 2.5],
+            mrf_rpm: 0.0,
+            mesh: Some(ProjectMeshConfig {
+                base_cell_mm: 5.0,
+                domain_mode: "internal_fluid".to_string(),
+                bl_layers: 5,
+                bl_growth_ratio: 1.2,
+                bl_first_layer_um: 50.0,
+            }),
+            refinement_zones: vec![
+                ProjectRefinementZone {
+                    target_patch: "leading_edge".to_string(),
+                    level: 2,
+                    radius_m: 0.015,
+                    size_m: Some(0.00125),
+                },
+                ProjectRefinementZone {
+                    target_patch: "wake".to_string(),
+                    level: 1,
+                    radius_m: 0.05,
+                    size_m: None,
+                },
+            ],
+        };
+        let toml_v2 = v2.to_toml_string();
+        assert!(toml_v2.find("[domain]").unwrap() < toml_v2.find("[mesh]").unwrap());
+        assert!(toml_v2.find("[mesh]").unwrap() < toml_v2.find("[[refinement_zones]]").unwrap());
+        assert!(toml_v2.find("[[refinement_zones]]").unwrap() < toml_v2.find("[[modules]]").unwrap());
+        let parsed_v2 = ProjectIntent::from_toml_string(&toml_v2).expect("parse v2 TOML");
+        assert_eq!(parsed_v2, v2);
+        assert_eq!(parsed_v2.to_toml_string(), toml_v2);
+
+        let v1_toml = "\
+[project]\n\
+geometry_name = \"legacy.stl\"\n\
+import_unit = \"m\"\n\
+schema_version = 1\n\
+\n\
+[materials]\n\
+fluid_material = \"Air\"\n\
+solid_material = \"Steel\"\n\
+\n\
+[coupling]\n\
+cht_r_contact = 0.0\n\
+cht_scheme = \"Segregated\"\n\
+\n\
+[domain]\n\
+farfield_multipliers = [2.0, 4.0, 2.0]\n\
+mrf_rpm = 0.0\n\
+spatial_rules_count = 0\n";
+        let parsed_v1 = ProjectIntent::from_toml_string(v1_toml).expect("parse v1 TOML");
+        assert_eq!(parsed_v1.schema_version, 1);
+        assert!(parsed_v1.mesh.is_none());
+        assert!(parsed_v1.refinement_zones.is_empty());
     }
 }

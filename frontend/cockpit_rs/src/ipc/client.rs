@@ -16,10 +16,11 @@ use crate::ipc::protocol::{
     GeometryImportResult, JsonRpcRequest, JsonRpcResponse, ModuleSchema, SystemHelloResult,
 };
 use crate::ipc::protocol_ops::{
-    CaseGenerateResult, CaseValidateResult, ExpressionValidateResult, GlobePreviewResult,
-    InsituSliceResult, JobStatusResult, MaterialSummary, MaterialUpsertResult, MeshGenerateResult,
-    OptCapabilitiesResult, PatchesUpdateResult, ResultsFieldsResult, ResultsLoadResult,
-    ResultsTimesResult, SolverActionResult, SolverStartResult,
+    CaseGenerateResult, CaseKpisResult, CaseValidateResult, DiffFieldsResult,
+    ExpressionValidateResult, GlobePreviewResult, InsituSliceResult, JobStatusResult,
+    MaterialSummary, MaterialUpsertResult, MeshGenerateResult, OptCapabilitiesResult,
+    PatchesUpdateResult, ResultsFieldsResult, ResultsLoadResult, ResultsTimesResult,
+    SolverActionResult, SolverStartResult, TelemetryHistoryResult,
 };
 
 #[derive(Debug, Clone)]
@@ -43,6 +44,9 @@ pub enum IpcEvent {
     ResultsTimes(ResultsTimesResult),
     ResultsFields(ResultsFieldsResult),
     ResultsLoaded(ResultsLoadResult),
+    CaseKpis(CaseKpisResult),
+    DiffFields(DiffFieldsResult),
+    TelemetryHistory(TelemetryHistoryResult),
     JobStatus(JobStatusResult),
     RpcError { method: String, message: String },
     Disconnected(String),
@@ -443,6 +447,21 @@ impl IpcClient {
         self.send_request("results.load", p)
     }
 
+    pub fn request_results_compute_kpis(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("results.compute_kpis", params)
+    }
+
+    pub fn request_results_diff_fields(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("results.diff_fields", params)
+    }
+
+    pub fn request_telemetry_history(&self, job_id: &str, since_index: usize) -> Result<u64, String> {
+        self.send_request(
+            "telemetry.history",
+            serde_json::json!({ "job_id": job_id, "since_index": since_index }),
+        )
+    }
+
     pub fn request_optimization_start(&self, params: serde_json::Value) -> Result<u64, String> {
         self.send_request("optimization.start", params)
     }
@@ -529,6 +548,7 @@ fn decode_job_fallback(method: &str, val: serde_json::Value) -> IpcEvent {
         progress: None,
         error: None,
         result: None,
+        latest_residuals: None,
     });
     if job.job_id.is_empty() {
         job.job_id = val
@@ -587,6 +607,9 @@ fn decode_response(method: &str, resp: JsonRpcResponse) -> IpcEvent {
         "results.list_times" => decode_typed::<ResultsTimesResult>(method, val, IpcEvent::ResultsTimes),
         "results.list_fields" => decode_typed::<ResultsFieldsResult>(method, val, IpcEvent::ResultsFields),
         "results.load" => decode_typed::<ResultsLoadResult>(method, val, IpcEvent::ResultsLoaded),
+        "results.compute_kpis" => decode_typed::<CaseKpisResult>(method, val, IpcEvent::CaseKpis),
+        "results.diff_fields" => decode_typed::<DiffFieldsResult>(method, val, IpcEvent::DiffFields),
+        "telemetry.history" => decode_typed::<TelemetryHistoryResult>(method, val, IpcEvent::TelemetryHistory),
         "optimization.start" | "jobs.status" | "jobs.cancel" | "job.cancel" => decode_typed::<JobStatusResult>(method, val, IpcEvent::JobStatus),
         "jobs.list" => IpcEvent::JobStatus(JobStatusResult {
             job_id: "jobs.list".into(),
@@ -594,8 +617,9 @@ fn decode_response(method: &str, resp: JsonRpcResponse) -> IpcEvent {
             progress: None,
             error: None,
             result: Some(val),
+            latest_residuals: None,
         }),
-        "optimization.run" | "telemetry.history" => decode_job_fallback(method, val),
+        "optimization.run" => decode_job_fallback(method, val),
         _ => IpcEvent::RpcError { method: method.into(), message: format!("Unhandled RPC response for {method}") },
     }
 }

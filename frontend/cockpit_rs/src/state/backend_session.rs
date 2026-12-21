@@ -6,6 +6,15 @@ use std::path::PathBuf;
 use crate::ipc::protocol_ops::{
     CaseValidateResult, FieldMetaEntry, GlobePreviewResult, TimeDirEntry,
 };
+use crate::ui::display_units::DisplayUnitPrefs;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefinementZoneSpec {
+    pub target_patch: String,
+    pub level: u32,
+    pub radius_m: f64,
+    pub size_m: Option<f64>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SolverExecMode {
@@ -63,6 +72,10 @@ pub enum BackendAction {
     SyncPatchesToBackend,
     RunInsituSlice { mode: String },
     PollSolverJob,
+    SetCompareRun { slot_b: bool, case_dir: PathBuf },
+    RunCompareDiff,
+    PollOptTelemetry,
+    ConnectShm,
     ResetAllDefaults,
 }
 
@@ -89,6 +102,8 @@ pub struct BackendSessionState {
     pub bl_first_layer_um: f64,
     pub min_ortho_quality: Option<f64>,
     pub mean_ortho_quality: Option<f64>,
+    pub refinement_zones: Vec<RefinementZoneSpec>,
+    pub display_units: DisplayUnitPrefs,
 
     pub case_name: String,
     pub recommended_solver: String,
@@ -107,7 +122,12 @@ pub struct BackendSessionState {
 
     pub opt_modes: Vec<String>,
     pub opt_selected_mode: String,
+    pub opt_design_mapping: String,
+    pub opt_max_iters: u32,
+    pub opt_telemetry_cursor: usize,
+    pub opt_live_summary: String,
     pub opt_status_summary: String,
+    pub shm_connect_requested: bool,
 
     pub material_editor_open: bool,
     pub last_material_upsert_msg: Option<String>,
@@ -144,6 +164,8 @@ impl Default for BackendSessionState {
             bl_first_layer_um: 25.0,
             min_ortho_quality: None,
             mean_ortho_quality: None,
+            refinement_zones: Vec::new(),
+            display_units: DisplayUnitPrefs::default(),
 
             case_name: "cfd_cockpit_case".into(),
             recommended_solver: "chtMultiRegionFoam".into(),
@@ -162,7 +184,12 @@ impl Default for BackendSessionState {
 
             opt_modes: Vec::new(),
             opt_selected_mode: String::new(),
+            opt_design_mapping: "ffd_lattice".into(),
+            opt_max_iters: 8,
+            opt_telemetry_cursor: 0,
+            opt_live_summary: String::new(),
             opt_status_summary: "Idle".into(),
+            shm_connect_requested: false,
 
             material_editor_open: false,
             last_material_upsert_msg: None,
@@ -184,6 +211,7 @@ impl BackendSessionState {
         self.bl_layers = 5;
         self.bl_growth_ratio = 1.2;
         self.bl_first_layer_um = 25.0;
+        self.refinement_zones.clear();
     }
 
     pub fn reset_solver_defaults(&mut self) {
@@ -233,6 +261,13 @@ mod tests {
         assert!(s.last_material_upsert_msg.is_none());
         assert!(s.last_expression_check.is_none());
         assert!(s.last_insitu_slice_summary.is_none());
+        assert!(s.refinement_zones.is_empty());
+        assert_eq!(s.display_units, DisplayUnitPrefs::default());
+        assert_eq!(s.opt_design_mapping, "ffd_lattice");
+        assert_eq!(s.opt_max_iters, 8);
+        assert_eq!(s.opt_telemetry_cursor, 0);
+        assert!(s.opt_live_summary.is_empty());
+        assert!(!s.shm_connect_requested);
         assert_eq!(s.selected_solver_mode.ipc_str(), "native_cpp20");
         assert_eq!(SolverExecMode::MultiphysicsCpp20.ipc_str(), "multiphysics_cpp20");
         assert_eq!(SolverExecMode::OpenFoamSubprocess.ipc_str(), "subprocess");
@@ -243,7 +278,14 @@ mod tests {
         s.bl_layers = 14;
         s.bl_growth_ratio = 1.15;
         s.bl_first_layer_um = 10.0;
+        s.refinement_zones.push(RefinementZoneSpec {
+            target_patch: "blade_wall".into(),
+            level: 3,
+            radius_m: 0.02,
+            size_m: Some(0.001),
+        });
         s.reset_mesh_defaults();
+        assert!(s.refinement_zones.is_empty());
         assert!((s.mesh_base_cell_mm - 15.0).abs() < 1e-12);
         assert_eq!(s.mesh_domain_mode, "internal_fluid");
         assert_eq!(s.bl_layers, 5);

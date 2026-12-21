@@ -9,8 +9,8 @@ use glam::{DVec3, Vec4};
 
 use crate::render::camera::camera_relative_f32;
 use crate::render::CameraState;
-use crate::state::backend_session::{BackendAction, SolverExecMode};
-use crate::state::CockpitState;
+use crate::state::backend_session::{BackendAction, RefinementZoneSpec, SolverExecMode};
+use crate::state::{CockpitState, WorkspaceTab};
 use crate::ui::theme::{
     ACID_LIME, AMBER_GOLD, CARBON, CRIMSON_RED, ELECTRIC_BLUE_TINT, ELECTRIC_VIOLET, ELEVATED,
     EMERALD_OK, HAIRLINE, OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY, VIBRANT_PINK,
@@ -208,8 +208,25 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                     ui.add(egui::DragValue::new(&mut state.solve.dt_s).range(1.0e-9_f64..=1.0_f64).speed(1.0e-6_f64).custom_formatter(|v, _| format!("{v:.2e}")));
                     ui.end_row();
                     ui.label(RichText::new("SHM Ring").size(10.0_f32).color(TEXT_MUTED));
-                    ui.add(egui::TextEdit::singleline(&mut state.solve.shm_ring_name).font(FontId::monospace(9.5_f32)).desired_width(130.0_f32));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0_f32;
+                        ui.add(egui::TextEdit::singleline(&mut state.solve.shm_ring_name).font(FontId::monospace(9.5_f32)).desired_width(76.0_f32));
+                        let border = if state.solve.shm_connected { EMERALD_OK } else { HAIRLINE };
+                        if ui.add(egui::Button::new(RichText::new("Connect SHM").size(9.0_f32).color(TEXT_PRIMARY)).fill(ELEVATED).stroke(Stroke::new(1.0_f32, border)).corner_radius(CornerRadius::same(2))).clicked() {
+                            state.backend.push_action(BackendAction::ConnectShm);
+                        }
+                    });
                     ui.end_row();
+                    if state.solve.shm_connected {
+                        ui.label(RichText::new("SHM Fields").size(10.0_f32).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(format!("{} live (t={:.2e} s)", state.solve.shm_fields.len(), state.solve.shm_sim_time))
+                                .monospace()
+                                .size(9.5_f32)
+                                .color(EMERALD_OK),
+                        );
+                        ui.end_row();
+                    }
                     ui.label(RichText::new("Max Iters").size(10.0_f32).color(TEXT_MUTED));
                     ui.add(egui::DragValue::new(&mut state.backend.solver_max_iters).range(1..=5000).speed(1.0));
                     ui.end_row();
@@ -227,6 +244,57 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                     state.sci_field_dirty = true;
                     state.viewport_dirty = true;
                 }
+
+                ui.add_space(8.0_f32);
+                egui::CollapsingHeader::new(RichText::new("Refinement Zones").strong().size(11.0_f32))
+                    .id_salt("solve_refinement_zones_hdr")
+                    .default_open(state.tab == WorkspaceTab::Meshing)
+                    .show(ui, |ui| {
+                        let patch_names: Vec<String> = state.patches.iter().map(|p| p.name.clone()).collect();
+                        if action_button(ui, "+ Add Zone", TEXT_PRIMARY, ELECTRIC_BLUE_TINT).clicked() {
+                            let target_patch = patch_names.first().cloned().unwrap_or_default();
+                            state.backend.refinement_zones.push(RefinementZoneSpec {
+                                target_patch,
+                                level: 2,
+                                radius_m: 0.05_f64,
+                                size_m: None,
+                            });
+                        }
+                        let mut remove_idx: Option<usize> = None;
+                        for (i, zone) in state.backend.refinement_zones.iter_mut().enumerate() {
+                            ui.add_space(3.0_f32);
+                            egui::Frame::new()
+                                .fill(ELEVATED)
+                                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                                .corner_radius(CornerRadius::same(2))
+                                .inner_margin(egui::Margin::symmetric(6, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let sel = if zone.target_patch.is_empty() { "(patch)" } else { zone.target_patch.as_str() };
+                                        egui::ComboBox::from_id_salt(("ref_zone_patch", i))
+                                            .selected_text(sel)
+                                            .width(156.0_f32)
+                                            .show_ui(ui, |ui| {
+                                                for name in &patch_names {
+                                                    ui.selectable_value(&mut zone.target_patch, name.clone(), name);
+                                                }
+                                            });
+                                        if ui.add(egui::Button::new(RichText::new("x").monospace().size(9.5_f32).color(CRIMSON_RED)).fill(CARBON).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2))).clicked() {
+                                            remove_idx = Some(i);
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Level").size(9.5_f32).color(TEXT_MUTED));
+                                        ui.add(egui::DragValue::new(&mut zone.level).range(1..=6).speed(0.1_f64));
+                                        ui.label(RichText::new("Radius [m]").size(9.5_f32).color(TEXT_MUTED));
+                                        ui.add(egui::DragValue::new(&mut zone.radius_m).range(1.0e-5_f64..=100.0_f64).speed(0.005_f64).max_decimals(4));
+                                    });
+                                });
+                        }
+                        if let Some(idx) = remove_idx {
+                            state.backend.refinement_zones.remove(idx);
+                        }
+                    });
 
                 ui.add_space(8.0_f32);
                 egui::CollapsingHeader::new(RichText::new("Phase-4 Optimization").strong().size(11.0_f32))
@@ -249,6 +317,21 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                                     }
                                 });
                         });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Mapping").size(10.0_f32).color(TEXT_MUTED));
+                            egui::ComboBox::from_id_salt("opt_mapping_combo")
+                                .selected_text(state.backend.opt_design_mapping.as_str())
+                                .width(136.0_f32)
+                                .show_ui(ui, |ui| {
+                                    for m in ["ffd_lattice", "simp_helmholtz", "nurbs_rbf", "differentiable_cad"] {
+                                        ui.selectable_value(&mut state.backend.opt_design_mapping, m.to_string(), m);
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Max Iters").size(10.0_f32).color(TEXT_MUTED));
+                            ui.add(egui::DragValue::new(&mut state.backend.opt_max_iters).range(2..=100).speed(0.2_f64));
+                        });
                         ui.add_space(4.0_f32);
                         ui.horizontal(|ui| {
                             if action_button(ui, "Start Opt", TEXT_PRIMARY, ELECTRIC_BLUE_TINT).clicked() {
@@ -270,6 +353,14 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                                 .size(9.5_f32)
                                 .color(TEXT_MUTED),
                         );
+                        if !state.backend.opt_live_summary.is_empty() {
+                            ui.label(
+                                RichText::new(&state.backend.opt_live_summary)
+                                    .monospace()
+                                    .size(9.0_f32)
+                                    .color(EMERALD_OK),
+                            );
+                        }
                     });
             });
         });

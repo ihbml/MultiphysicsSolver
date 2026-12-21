@@ -55,6 +55,8 @@ pub struct MeshQualitySummary {
     pub min_ortho_quality: Option<f64>,
     #[serde(default)]
     pub mean_ortho_quality: Option<f64>,
+    #[serde(default)]
+    pub worst_cell_center: Option<[f64; 3]>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -239,6 +241,12 @@ pub struct InsituSliceResult {
     pub n_cells_sliced: Option<usize>,
     #[serde(default)]
     pub n_samples: Option<usize>,
+    #[serde(default)]
+    pub s_norm: Vec<f64>,
+    #[serde(default)]
+    pub field_values: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub dimensions: std::collections::BTreeMap<String, Vec<i32>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -249,6 +257,20 @@ pub struct OptCapabilitiesResult {
     pub modes: Vec<String>,
     #[serde(default)]
     pub design_mappings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LatestResiduals {
+    #[serde(default)]
+    pub iter: u32,
+    #[serde(default)]
+    pub residual_u: f64,
+    #[serde(default)]
+    pub residual_p: f64,
+    #[serde(default)]
+    pub residual_t: f64,
+    #[serde(default)]
+    pub courant_max: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -263,6 +285,78 @@ pub struct JobStatusResult {
     pub error: Option<String>,
     #[serde(default)]
     pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub latest_residuals: Option<LatestResiduals>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CaseKpisResult {
+    #[serde(default)]
+    pub case_dir: String,
+    #[serde(default)]
+    pub time_dir: String,
+    #[serde(default)]
+    pub cd_counts: f64,
+    #[serde(default)]
+    pub cl: f64,
+    #[serde(default)]
+    pub dp0_loss_pct: f64,
+    #[serde(default)]
+    pub tmax_k: f64,
+    #[serde(default)]
+    pub tmin_k: f64,
+    #[serde(default)]
+    pub p_mean_pa: f64,
+    #[serde(default)]
+    pub u_max_ms: f64,
+    #[serde(default)]
+    pub mass_imbalance_kg_s: f64,
+    #[serde(default)]
+    pub yplus_min: f64,
+    #[serde(default)]
+    pub yplus_mean: f64,
+    #[serde(default)]
+    pub yplus_max: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiffFieldsResult {
+    #[serde(default)]
+    pub field_name: String,
+    #[serde(default)]
+    pub mapping_mode: String,
+    #[serde(default)]
+    pub n_elements: usize,
+    #[serde(default)]
+    pub dimensions: Vec<i32>,
+    #[serde(default)]
+    pub min_delta: f64,
+    #[serde(default)]
+    pub max_delta: f64,
+    #[serde(default)]
+    pub binary_buffer_path: Option<String>,
+    #[serde(default)]
+    pub binary_buffer_bytes: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelemetryEventEntry {
+    #[serde(default)]
+    pub step: u32,
+    #[serde(default)]
+    pub time: f64,
+    #[serde(default)]
+    pub monitors: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelemetryHistoryResult {
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub total_events: usize,
+    #[serde(default)]
+    pub events: Vec<TelemetryEventEntry>,
 }
 
 #[cfg(test)]
@@ -414,5 +508,102 @@ mod tests {
         assert_eq!(sl.points.len(), 2);
         assert_eq!(sl.n_cells_sliced, Some(2));
         assert!(sl.n_samples.is_none());
+    }
+
+    #[test]
+    fn v032_protocol_ops_structs_and_fields_deserialize() {
+        let mq: MeshQualitySummary = serde_json::from_str(
+            r#"{"n_cells": 12, "min_ortho_quality": 0.6, "mean_ortho_quality": 0.85, "worst_cell_center": [0.1, 0.2, 0.3]}"#,
+        )
+        .expect("parse MeshQualitySummary v032");
+        assert_eq!(mq.worst_cell_center, Some([0.1, 0.2, 0.3]));
+
+        let job: JobStatusResult = serde_json::from_str(
+            r#"{
+                "job_id": "job_42",
+                "status": "running",
+                "progress": 0.5,
+                "latest_residuals": {
+                    "iter": 4, "residual_u": 1e-3, "residual_p": 2e-3, "residual_t": 5e-4, "courant_max": 0.31
+                }
+            }"#,
+        )
+        .expect("parse JobStatusResult v032");
+        let lr = job.latest_residuals.expect("latest_residuals");
+        assert_eq!(lr.iter, 4);
+        assert!((lr.courant_max - 0.31).abs() < 1e-12);
+
+        let sl: InsituSliceResult = serde_json::from_str(
+            r#"{
+                "mesh_id": "case::/tmp/c",
+                "mode": "line",
+                "cell_indices": [0, 1],
+                "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                "n_samples": 2,
+                "s_norm": [0.0, 1.0],
+                "field_values": {"T": [300.0, 310.0]},
+                "dimensions": {"T": [0, 0, 0, 1, 0, 0, 0]}
+            }"#,
+        )
+        .expect("parse InsituSliceResult v032");
+        assert_eq!(sl.s_norm, vec![0.0, 1.0]);
+        assert!(sl.field_values.contains_key("T"));
+        assert_eq!(sl.dimensions["T"], vec![0, 0, 0, 1, 0, 0, 0]);
+
+        let kpis: CaseKpisResult = serde_json::from_str(
+            r#"{
+                "case_dir": "/tmp/c",
+                "time_dir": "1",
+                "cd_counts": 245.5,
+                "cl": 0.41,
+                "dp0_loss_pct": 1.8,
+                "tmax_k": 340.0,
+                "tmin_k": 298.0,
+                "p_mean_pa": 101325.0,
+                "u_max_ms": 14.2,
+                "mass_imbalance_kg_s": 1e-7,
+                "yplus_min": 0.4,
+                "yplus_mean": 1.2,
+                "yplus_max": 4.8
+            }"#,
+        )
+        .expect("parse CaseKpisResult");
+        assert!((kpis.cd_counts - 245.5).abs() < 1e-12);
+        assert!((kpis.tmax_k - 340.0).abs() < 1e-12);
+        assert!((kpis.yplus_max - 4.8).abs() < 1e-12);
+
+        let diff: DiffFieldsResult = serde_json::from_str(
+            r#"{
+                "field_name": "T",
+                "mapping_mode": "exact",
+                "n_elements": 64,
+                "dimensions": [0, 0, 0, 1, 0, 0, 0],
+                "min_delta": -0.5,
+                "max_delta": 1.5,
+                "binary_buffer_path": "/tmp/delta_T.cfdfld01",
+                "binary_buffer_bytes": 308
+            }"#,
+        )
+        .expect("parse DiffFieldsResult");
+        assert_eq!(diff.mapping_mode, "exact");
+        assert_eq!(diff.n_elements, 64);
+        assert_eq!(diff.binary_buffer_path.as_deref(), Some("/tmp/delta_T.cfdfld01"));
+        assert_eq!(diff.binary_buffer_bytes, 308);
+
+        let hist: TelemetryHistoryResult = serde_json::from_str(
+            r#"{
+                "job_id": "job_opt",
+                "total_events": 1,
+                "events": [
+                    {"step": 1, "time": 1.0, "monitors": {"objective_1": 12.3, "objective_2": -0.1}}
+                ]
+            }"#,
+        )
+        .expect("parse TelemetryHistoryResult");
+        assert_eq!(hist.job_id, "job_opt");
+        assert_eq!(hist.total_events, 1);
+        assert_eq!(hist.events[0].step, 1);
+        assert_eq!(hist.events[0].monitors["objective_1"].as_f64(), Some(12.3));
+        assert_eq!(hist.events[0].monitors["objective_2"].as_f64(), Some(-0.1));
     }
 }

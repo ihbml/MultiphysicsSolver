@@ -3,6 +3,7 @@ pub mod field_buffer;
 pub mod foam_adapter;
 pub mod materials;
 pub mod project;
+pub mod shm_consumer;
 
 pub use binary_buffers::{
     build_demo_turbine_blade, extract_crease_and_boundary_edges, pack_cfdgeo01, pack_cfdmsh02,
@@ -12,4 +13,5 @@ pub use binary_buffers::{
 pub use field_buffer::{parse_cfdfld01, CfdFld01Owned, CFDFLD01_HEADER_SIZE, MAGIC_CFDFLD01};
 pub use foam_adapter::{foam_mesh_to_surface, open_shm_ring};
 pub use materials::{load_materials_db, MaterialEntry};
-pub use project::ProjectIntent;
+pub use project::{ProjectIntent, ProjectMeshConfig, ProjectRefinementZone};
+pub use shm_consumer::{ShmConsumer, ShmResiduals, ShmSnapshot};

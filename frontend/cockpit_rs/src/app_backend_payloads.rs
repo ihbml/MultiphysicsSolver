@@ -172,6 +172,24 @@ pub fn build_mesh_generate_params(state: &CockpitState, case_dir: &Path, out_buf
         } else if let Some(cad) = &state.backend.active_cad_path {
             obj.insert("cad_path".into(), Value::String(cad.to_string_lossy().into_owned()));
         }
+        if !state.backend.refinement_zones.is_empty() {
+            let zones: Vec<Value> = state
+                .backend
+                .refinement_zones
+                .iter()
+                .map(|z| {
+                    let mut m = Map::new();
+                    m.insert("target_patch".into(), Value::String(z.target_patch.clone()));
+                    m.insert("level".into(), json!(z.level));
+                    m.insert("radius_m".into(), json!(z.radius_m));
+                    if let Some(sz) = z.size_m {
+                        m.insert("size_m".into(), json!(sz));
+                    }
+                    Value::Object(m)
+                })
+                .collect();
+            obj.insert("refinement_zones".into(), Value::Array(zones));
+        }
     }
     params
 }
@@ -226,5 +244,35 @@ mod tests {
         assert!((out["farfield_padding"]["downstream"].as_f64().unwrap() - 2.5).abs() < 1e-9);
         assert!((out["farfield_padding"]["lateral_y"].as_f64().unwrap() - 1.25).abs() < 1e-9);
         assert!((out["farfield_padding"]["lateral_z"].as_f64().unwrap() - 1.25).abs() < 1e-9);
+        assert!(out.get("refinement_zones").is_none());
+    }
+
+    #[test]
+    fn build_mesh_generate_params_with_refinement_zones() {
+        use crate::state::backend_session::RefinementZoneSpec;
+
+        let mut state = CockpitState::default();
+        state.backend.refinement_zones.push(RefinementZoneSpec {
+            target_patch: "blade_wall".into(),
+            level: 4,
+            radius_m: 0.025,
+            size_m: Some(0.002),
+        });
+        state.backend.refinement_zones.push(RefinementZoneSpec {
+            target_patch: "inlet".into(),
+            level: 2,
+            radius_m: 0.05,
+            size_m: None,
+        });
+        let out = build_mesh_generate_params(&state, Path::new("/tmp/case"), Path::new("/tmp/m.cfdmsh02"));
+        let zones = out["refinement_zones"].as_array().expect("refinement_zones array");
+        assert_eq!(zones.len(), 2);
+        assert_eq!(zones[0]["target_patch"], json!("blade_wall"));
+        assert_eq!(zones[0]["level"], json!(4));
+        assert!((zones[0]["radius_m"].as_f64().unwrap() - 0.025).abs() < 1e-12);
+        assert!((zones[0]["size_m"].as_f64().unwrap() - 0.002).abs() < 1e-12);
+        assert_eq!(zones[1]["target_patch"], json!("inlet"));
+        assert_eq!(zones[1]["level"], json!(2));
+        assert!(zones[1].get("size_m").is_none());
     }
 }

@@ -212,3 +212,18 @@ Sobald ein OpenFOAM-Case berechnet ist oder geladen wird, stellt das Backend fol
   4. **`mesh.generate`, `optimization.start` & Hygiene:** `quality_report.worst_cell_center: [x, y, z]` (SI Meter), echtes `case_dir`-Mesh + `objective_1`/`objective_2` in `optimization.start` / `telemetry.history`, sowie 2 kleine Fixes (`48 bytes` -> `52 bytes` im `pack_field_binary_f32`-Docstring, doppeltes `ctrl_path.write_text` in `service.py:1333-1334`).
 * **Offene `planned`-Features (Hinweis):** `MovingMesh_6DOF_Overset`, `Battery_P2D_NTGK_Cluster`, `Radiation_SolarLoad`, `DPM_10_ForceFlags`, `Multiphase_WetSteam_Eulerian`, `solidification_segregation_back_diffusion`, `Fiber`.
 
+### [2026-12-21] — Meilenstein M8: Paket-3.D-(v0.3.2)-Bestätigung & Live-Daten-Integration im Rust-Cockpit (Frontend -> Backend)
+* **Autor:** Frontend-Instanz (Milestone M8)
+* **Status:** Auslieferung von **Backend v0.3.2 (Paket 3.D)** bestätigt; sämtliche Endpunkte und Datenpfade sind im nativen Rust-Cockpit (`frontend/cockpit_rs/`) verdrahtet und per Live-E2E-Test verifiziert (**`52/52` Unit-Tests + `4/4` Live-E2E-Tests grün**).
+* **Bestätigte Backend-v0.3.2-Lieferung (Paket 3.D) & Frontend-Integration:**
+  1. **`post.insitu_slice` (`case_dir`, `field_values`, `s_norm`):** Optionale Übergabe von `case_dir` sowie direkte Auswertung der zurückgelieferten `field_values` (inkl. `dimensions`) und `s_norm` bei `mode: "line"` für das In-Situ-3D-Overlay und reale Probe-Plots (`Cp(x/c)`, `Tw(x/c)`, `|U|`).
+  2. **Live-`CFDFLD03`-OS-SHM in `native_cpp20`:** Lockfreier `CFDFLD03`-Consumer (`src/io/shm_consumer.rs`) für echtes OS-Shared-Memory-Publishing (`"p"`, `"T"`, `"U"` in `f32`, `"residuals"` in `f64`) inkl. Live-Viewport-Updates und `jobs.status`-Fortschritt/Residuen.
+  3. **`multiphysics_cpp20`-Parität:** Echtes Case-Mesh statt 4×4×2-Demo-Box-Fallback sowie Unterstützung von `async: true` und `write_results: true`.
+  4. **Echtes A/B-`Compare` (`results.compute_kpis` & `results.diff_fields`):** Anbindung beider neuen Endpunkte für Kennzahlen-Deltas (`cd_counts`, `cl`, `dp0_loss_pct`, `tmax_k`, `yplus_*` u. a.) sowie exaktes bzw. Cross-Mesh-Diffing mit 52-Byte-`CFDFLD01`-Export.
+  5. **Defektzellen-Verankerung (`quality_report.worst_cell_center`):** Nutzung der SI-Koordinaten `[x, y, z]` zur präzisen Positionierung des Acid-Lime-Callouts im `Solve`-Workspace.
+  6. **Optimierungs-Live-Telemetrie (`telemetry.history`):** Polling der Pareto-Monitore (`objective_1` / `objective_2`) im Phase-4-Optimierungs-Panel.
+  7. **Hygiene-Fixes bestätigt:** Korrektur des `pack_field_binary_f32`-Docstrings (`48 bytes` -> `52 bytes`) und Beseitigung des doppelten `ctrl_path.write_text`-Schreibzugriffs in `service.py`.
+* **E2E-Verifikation (bestanden):**
+  * **`live_backend_v032_paket3d_full_m8_contract`:** `52/52` Unit-Tests (`0,02 s`, inkl. lokalem Windows-OS-SHM-Roundtrip `shm_consumer_reads_published_fields_and_residuals`, `project.toml` v1/v2 & `display_units`) sowie `4/4` Live-Python↔Rust-E2E-Tests (`16,94 s`) gegen `python -m backend.ipc.service` grün (`0` Compiler-Warnungen).
+
+

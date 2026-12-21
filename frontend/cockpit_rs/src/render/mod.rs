@@ -2,6 +2,7 @@ pub mod camera;
 pub mod colormaps;
 pub mod previz;
 pub mod previz_gizmos;
+pub mod previz_vectors;
 pub mod scientific;
 pub mod targets;
 pub mod viewport;

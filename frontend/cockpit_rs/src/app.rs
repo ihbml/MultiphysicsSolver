@@ -52,6 +52,7 @@ pub struct CfdCockpitApp {
     viewport: Option<ViewportRenderer>,
     render_state: Option<egui_wgpu::RenderState>,
     ipc: Option<IpcClient>,
+    shm_consumer: Option<crate::io::ShmConsumer>,
     pending_import_file: Option<PathBuf>,
     screenshot_path: Option<PathBuf>,
     screenshot_requested: bool,
@@ -64,30 +65,14 @@ impl CfdCockpitApp {
         apply_cockpit_theme(&cc.egui_ctx);
 
         let mut state = CockpitState::default();
-        if let Some(t) = cfg.initial_tab {
-            state.set_tab(t);
-        }
-        if let Some(s) = cfg.initial_shading {
-            state.shading = s;
-        }
-        if let Some(o) = cfg.initial_overlays {
-            state.overlay_mode = o;
-        }
-        if let Some(g) = cfg.show_gizmos {
-            state.gizmos.show_any = g;
-        }
-        if cfg.open_pie_menu {
-            state.compare.pie_menu_open = true;
-        }
-        if cfg.open_howto {
-            state.howto_open = true;
-        }
-        if cfg.open_material_editor {
-            state.backend.material_editor_open = true;
-        }
-        if let Some(mod_id) = cfg.open_config_module {
-            state.config_modal_module_id = Some(mod_id);
-        }
+        if let Some(t) = cfg.initial_tab { state.set_tab(t); }
+        if let Some(s) = cfg.initial_shading { state.shading = s; }
+        if let Some(o) = cfg.initial_overlays { state.overlay_mode = o; }
+        if let Some(g) = cfg.show_gizmos { state.gizmos.show_any = g; }
+        if cfg.open_pie_menu { state.compare.pie_menu_open = true; }
+        if cfg.open_howto { state.howto_open = true; }
+        if cfg.open_material_editor { state.backend.material_editor_open = true; }
+        if let Some(mod_id) = cfg.open_config_module { state.config_modal_module_id = Some(mod_id); }
         let mut camera = CameraState::default();
         camera.fit_aabb(state.surface.aabb_min, state.surface.aabb_max);
         if cfg.initial_tab == Some(WorkspaceTab::Post) {
@@ -146,6 +131,7 @@ impl CfdCockpitApp {
             viewport,
             render_state,
             ipc,
+            shm_consumer: None,
             pending_import_file: None,
             screenshot_path: cfg.screenshot_path,
             screenshot_requested: false,
@@ -163,6 +149,112 @@ impl CfdCockpitApp {
         }
     }
 
+    fn poll_shm(&mut self) {
+        if self.state.backend.shm_connect_requested {
+            self.state.backend.shm_connect_requested = false;
+            let ring = self.state.solve.shm_ring_name.clone();
+            match crate::io::ShmConsumer::open(&ring) {
+                Ok(c) => {
+                    self.shm_consumer = Some(c);
+                    self.state.solve.shm_connected = true;
+                    self.state.last_status_msg = format!("Connected SHM ring '{ring}'");
+                }
+                Err(e) => {
+                    self.shm_consumer = None;
+                    self.state.solve.shm_connected = false;
+                    self.state.last_status_msg = format!("SHM ring '{ring}' not ready: {e}");
+                }
+            }
+        }
+        if self.frame_counter % 4 != 0 { return; }
+        let Some(consumer) = self.shm_consumer.as_mut() else { return };
+        let preferred = match self.state.post.active_field {
+            crate::state::post_state::ScalarFieldId::Pressure | crate::state::post_state::ScalarFieldId::Cp => "p",
+            crate::state::post_state::ScalarFieldId::VelocityMag => "U",
+            _ => "T",
+        };
+        let Some(snap) = consumer.poll_latest(preferred) else { return };
+        self.state.solve.shm_last_seq = snap.step_id;
+        self.state.solve.shm_sim_time = snap.sim_time;
+        self.state.solve.shm_fields = snap.field_names;
+        if let Some(r) = snap.residuals {
+            self.state.solve.ingest_live_residual(r.iter, r.res_u, r.res_p, r.res_t, r.courant_max, r.max_cont_err);
+        }
+        if !snap.vectors.is_empty() { self.state.post.cell_vectors = snap.vectors; }
+        if !snap.scalars.is_empty() {
+            let n_tris = self.state.surface.triangle_count();
+            let mapped = if self.state.surface.tri_cell_id.len() == n_tris && n_tris > 0 && self.state.surface.tri_cell_id.iter().all(|&c| (c as usize) < snap.scalars.len()) {
+                self.state.surface.tri_cell_id.iter().map(|&c| snap.scalars[c as usize]).collect()
+            } else if snap.scalars.len() == n_tris { snap.scalars.clone() } else { Vec::new() };
+            self.state.post.loaded_field_raw = snap.scalars;
+            if let Some(nm) = snap.active_field_name { self.state.post.loaded_field_name = nm; }
+            if let Some(m) = Some(mapped).filter(|v| !v.is_empty()) {
+                let n_verts = self.state.surface.positions_f64.len();
+                let (mut vsum, mut vcnt) = (vec![0.0_f64; n_verts], vec![0u32; n_verts]);
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for (t, &v) in m.iter().enumerate() {
+                    if !v.is_finite() { continue; }
+                    lo = lo.min(v); hi = hi.max(v);
+                    for k in 0..3 {
+                        if let Some(&iu) = self.state.surface.indices.get(t * 3 + k) {
+                            let vi = iu as usize;
+                            if vi < n_verts { vsum[vi] += f64::from(v); vcnt[vi] += 1; }
+                        }
+                    }
+                }
+                self.state.post.vertex_scalars = vsum.into_iter().zip(vcnt).map(|(s, c)| if c > 0 { (s / f64::from(c)) as f32 } else { 0.0_f32 }).collect();
+                self.state.post.cell_scalars = m;
+                if lo.is_finite() && hi.is_finite() {
+                    self.state.post.min_val = lo;
+                    self.state.post.max_val = if (hi - lo).abs() < 1.0e-6 { lo + 1.0 } else { hi };
+                }
+                self.state.custom_field_upload_pending = true;
+                self.state.previz_dirty = true;
+                self.state.viewport_dirty = true;
+            }
+        }
+    }
+
+    fn trigger_open_project(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("CFDSolver Project Intent", &["toml"]).pick_file() else { return };
+        let intent = match crate::io::ProjectIntent::load_from_path(&path) {
+            Ok(i) => i,
+            Err(e) => { self.state.last_status_msg = format!("Open project.toml failed: {e}"); return; }
+        };
+        self.state.import_unit = intent.import_unit;
+        self.state.selected_fluid_material = intent.fluid_material;
+        self.state.selected_solid_material = intent.solid_material;
+        let fallbacks = crate::state::physics_catalog::build_fallback_schemas();
+        let blocks: Vec<_> = intent.active_modules.into_iter().filter_map(|(id, var)| {
+            let sc = self.state.schema_catalog.iter().find(|s| s.module_id == id).or_else(|| fallbacks.iter().find(|s| s.module_id == id))?;
+            let mut b = crate::state::ActivePhysicsBlock::from_schema(sc);
+            crate::state::physics_catalog::hydrate_block_defaults(&mut b);
+            if !var.is_empty() { b.variant = var; }
+            Some(b)
+        }).collect();
+        if !blocks.is_empty() { self.state.active_blocks = blocks; }
+        self.state.graph.cht_params.scheme = intent.cht_scheme;
+        self.state.graph.cht_params.r_contact_m2kw = intent.cht_r_contact;
+        self.state.gizmos.farfield.upstream_l = intent.farfield_multipliers[0];
+        self.state.gizmos.farfield.downstream_l = intent.farfield_multipliers[1];
+        self.state.gizmos.farfield.lateral_l = intent.farfield_multipliers[2];
+        self.state.gizmos.mrf.rpm = intent.mrf_rpm;
+        if let Some(m) = intent.mesh {
+            self.state.backend.mesh_base_cell_mm = m.base_cell_mm;
+            self.state.backend.mesh_domain_mode = m.domain_mode;
+            self.state.backend.bl_layers = m.bl_layers;
+            self.state.backend.bl_growth_ratio = m.bl_growth_ratio;
+            self.state.backend.bl_first_layer_um = m.bl_first_layer_um;
+        }
+        self.state.backend.refinement_zones = intent.refinement_zones.into_iter().map(|z| {
+            crate::state::backend_session::RefinementZoneSpec { target_patch: z.target_patch, level: z.level, radius_m: z.radius_m, size_m: z.size_m }
+        }).collect();
+        self.state.sync_graph();
+        self.state.previz_dirty = true;
+        self.state.viewport_dirty = true;
+        self.state.last_status_msg = format!("Loaded {}", path.display());
+    }
+
     fn trigger_open_case_dialog(&mut self) {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
             self.state.backend.push_action(BackendAction::OpenCaseDir(dir));
@@ -178,7 +270,7 @@ impl CfdCockpitApp {
             return;
         };
         let intent = crate::io::ProjectIntent {
-            schema_version: 1,
+            schema_version: 2,
             geometry_name: self.state.surface.name.clone(),
             import_unit: self.state.import_unit.clone(),
             fluid_material: self.state.selected_fluid_material.clone(),
@@ -198,6 +290,16 @@ impl CfdCockpitApp {
                 self.state.gizmos.farfield.lateral_l,
             ],
             mrf_rpm: self.state.gizmos.mrf.rpm,
+            mesh: Some(crate::io::ProjectMeshConfig {
+                base_cell_mm: self.state.backend.mesh_base_cell_mm,
+                domain_mode: self.state.backend.mesh_domain_mode.clone(),
+                bl_layers: self.state.backend.bl_layers,
+                bl_growth_ratio: self.state.backend.bl_growth_ratio,
+                bl_first_layer_um: self.state.backend.bl_first_layer_um,
+            }),
+            refinement_zones: self.state.backend.refinement_zones.iter().map(|z| {
+                crate::io::ProjectRefinementZone { target_patch: z.target_patch.clone(), level: z.level, radius_m: z.radius_m, size_m: z.size_m }
+            }).collect(),
         };
         match intent.save_to_path(&path) {
             Ok(()) => {
@@ -270,6 +372,7 @@ impl eframe::App for CfdCockpitApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.frame_counter = self.frame_counter.saturating_add(1);
         self.poll_ipc();
+        self.poll_shm();
         self.handle_shortcuts(ctx);
 
         // Built-in self-screenshot mode (`--screenshot <out.png>`) for automated visual comparison
@@ -302,39 +405,34 @@ impl eframe::App for CfdCockpitApp {
             if self.frame_counter % 15 == 0 {
                 self.state.backend.push_action(BackendAction::PollSolverJob);
             }
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            let ms = if self.shm_consumer.is_some() { 80 } else { 120 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         } else if self.state.solve.running && !self.state.solve.paused {
-            self.state.solve.step_demo_iteration();
+            if self.shm_consumer.is_none() {
+                self.state.solve.step_demo_iteration();
+            }
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else if self.ipc.as_ref().is_some_and(|c| c.has_pending()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+        if self.state.backend.active_opt_job_id.is_some() {
+            if self.frame_counter % 15 == 0 {
+                self.state.backend.push_action(BackendAction::PollOptimizationJob);
+                self.state.backend.push_action(BackendAction::PollOptTelemetry);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
 
         let top_actions = draw_top_bar(ctx, &mut self.state);
-        if top_actions.import_cad_clicked {
-            self.trigger_import_dialog();
-        }
-        if top_actions.open_case_clicked {
-            self.trigger_open_case_dialog();
-        }
-        if top_actions.save_project_clicked {
-            self.trigger_save_project();
-        }
-        if top_actions.validate_case_clicked {
-            self.state.backend.push_action(BackendAction::ValidateCase);
-        }
-        if top_actions.generate_case_clicked {
-            self.state.backend.push_action(BackendAction::GenerateCase);
-        }
-        if top_actions.sync_patches_clicked {
-            self.state.backend.push_action(BackendAction::SyncPatchesToBackend);
-        }
-        if top_actions.material_editor_clicked {
-            self.state.backend.material_editor_open = true;
-        }
-        if top_actions.reset_all_clicked {
-            self.state.backend.push_action(BackendAction::ResetAllDefaults);
-        }
+        if top_actions.import_cad_clicked { self.trigger_import_dialog(); }
+        if top_actions.open_case_clicked { self.trigger_open_case_dialog(); }
+        if top_actions.open_project_clicked { self.trigger_open_project(); }
+        if top_actions.save_project_clicked { self.trigger_save_project(); }
+        if top_actions.validate_case_clicked { self.state.backend.push_action(BackendAction::ValidateCase); }
+        if top_actions.generate_case_clicked { self.state.backend.push_action(BackendAction::GenerateCase); }
+        if top_actions.sync_patches_clicked { self.state.backend.push_action(BackendAction::SyncPatchesToBackend); }
+        if top_actions.material_editor_clicked { self.state.backend.material_editor_open = true; }
+        if top_actions.reset_all_clicked { self.state.backend.push_action(BackendAction::ResetAllDefaults); }
         if top_actions.run_solver_clicked {
             self.state.set_tab(WorkspaceTab::Solve);
             self.state.backend.push_action(BackendAction::StartSolver);

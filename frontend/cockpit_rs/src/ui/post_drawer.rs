@@ -12,7 +12,7 @@ use crate::state::post_state::ScalarFieldId;
 use crate::state::CockpitState;
 use crate::ui::theme::{
     matte_toggle, ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, ELECTRIC_BLUE_TINT, ELEVATED,
-    HAIRLINE, OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY, VIBRANT_PINK,
+    EMERALD_OK, HAIRLINE, OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY, VIBRANT_PINK,
 };
 
 const LEGEND_STEPS: usize = 64;
@@ -104,6 +104,17 @@ pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
                 field_dirty = true;
             }
         });
+
+        let has_vectors = !state.post.cell_vectors.is_empty();
+        if ui
+            .add_enabled(
+                has_vectors,
+                egui::Checkbox::new(&mut state.post.show_velocity_vectors, "Velocity Vectors (U)"),
+            )
+            .changed()
+        {
+            view_dirty = true;
+        }
     });
     ui.add_space(5.0_f32);
 
@@ -170,7 +181,7 @@ pub fn draw_post_operator_stack(ui: &mut egui::Ui, state: &mut CockpitState) {
 
     // 3. Section Plane Card (Vibrant Pink semantic stripe)
     let hy_half = ((state.surface.aabb_max[1] - state.surface.aabb_min[1]).abs() * 0.5_f64).max(1.0e-3_f64) as f32;
-    let has_mesh = state.backend.active_mesh_id.is_some();
+    let has_mesh = state.backend.active_mesh_id.is_some() || state.backend.active_case_dir.is_some();
     draw_striped_card(ui, VIBRANT_PINK, |ui| {
         let sp = &mut state.post.section_plane;
         ui.horizontal(|ui| {
@@ -295,6 +306,12 @@ pub fn draw_post_plot_drawer(ctx: &egui::Context, state: &mut CockpitState) {
                 ui.label(RichText::new("Post-Processing Plot Drawer — Active Rake Metrics").strong().size(11.5_f32));
                 ui.label(RichText::new("·").size(10.0_f32).color(TEXT_MUTED));
                 ui.label(RichText::new("Line Probe 01").monospace().size(9.5_f32).color(VIBRANT_PINK));
+                let (src_lbl, src_col) = if state.post.probe_from_backend {
+                    ("[Backend]", EMERALD_OK)
+                } else {
+                    ("[Demo]", TEXT_MUTED)
+                };
+                ui.label(RichText::new(src_lbl).monospace().size(9.5_f32).color(src_col));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lp = &state.post.line_probe;
                     let (txt, col) = if let Some(i) = lp.hovered_sample.filter(|&i| i < lp.xc.len()) {
