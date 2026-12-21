@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
@@ -560,6 +561,51 @@ class MaterialDatabase:
                 json.dump(mat.to_dict(), f, indent=2)
             logger.info("Persisted material '%s' to %s", mat.name, target_file)
 
+        return mat
+
+    def upsert_material(self, spec: Union[Material, Dict[str, Any]], persist: bool = True) -> Material:
+        """Create or update a custom material with temperature-dependent laws and atomic JSON save.
+
+        Accepts core SI properties plus optional ``sutherland_coeffs``, ``janaf_coeffs``,
+        ``piecewise_linear_cp``, and orthotropic ``thermal_conductivity_tensor`` ([kxx, kyy, kzz]).
+        """
+        from backend.core._case_ext import sanitize_material_slug
+
+        if isinstance(spec, Material):
+            mat = spec
+        elif isinstance(spec, dict):
+            name = str(spec.get("name", "")).strip()
+            if not name:
+                raise ValueError("materials.upsert requires a non-empty 'name'")
+            data = dict(spec)
+            if "thermal_conductivity_tensor" in data:
+                kt = data["thermal_conductivity_tensor"]
+                if not isinstance(kt, (list, tuple)) or len(kt) != 3:
+                    raise ValueError("thermal_conductivity_tensor must be [kxx, kyy, kzz]")
+                if "thermal_conductivity" not in data or data["thermal_conductivity"] is None:
+                    data["thermal_conductivity"] = float((float(kt[0]) + float(kt[1]) + float(kt[2])) / 3.0)
+            if "sutherland_coeffs" in data:
+                sc = data["sutherland_coeffs"]
+                if not isinstance(sc, dict) or not {"As", "Ts"}.issubset(sc.keys()):
+                    raise ValueError("sutherland_coeffs must contain 'As' and 'Ts'")
+            if "janaf_coeffs" in data:
+                data.setdefault("nasa_polynomials", data["janaf_coeffs"])
+            if "piecewise_linear_cp" in data:
+                pw = data["piecewise_linear_cp"]
+                if not isinstance(pw, list) or len(pw) < 2:
+                    raise ValueError("piecewise_linear_cp must be a list of at least 2 [T_K, Cp] pairs")
+            mat = Material.from_dict(data)
+        else:
+            raise TypeError(f"Expected Material or dict, got {type(spec).__name__}")
+
+        self._materials[mat.name.lower()] = mat
+        if persist:
+            self.db_dir.mkdir(parents=True, exist_ok=True)
+            target_file = self.db_dir / f"{sanitize_material_slug(mat.name)}.json"
+            tmp_file = target_file.with_suffix(".json.tmp")
+            tmp_file.write_text(json.dumps(mat.to_dict(), indent=2), encoding="utf-8")
+            os.replace(tmp_file, target_file)
+            logger.info("Upserted material '%s' to %s", mat.name, target_file)
         return mat
 
     def get_material(self, name: str) -> Optional[Material]:

@@ -34,6 +34,11 @@ from backend.meshing.models import (
 from backend.meshing.mesh_engine import MeshEngine
 from backend.meshing.polymesh_io import export_openfoam_polymesh
 from backend.physics_modules.registry import ModuleRegistry
+from backend.physics_modules.ui_schemas import get_feature_support_matrix
+from backend.core._case_ext import (
+    evaluate_spatial_rule_dsl,
+    write_native_results_to_openfoam,
+)
 from backend.core.case_generator import CaseGenerator
 from backend.core.materials import MaterialDatabase
 from backend.native_rust.foam_reader import FoamReader, list_time_dirs
@@ -80,8 +85,27 @@ from .binary_buffers import (
 )
 from .async_endpoints import AsyncOptimizationController
 from .async_jobs import AsyncJobManager, JobRecord, JobStatus
+from .frontend_v03_handlers import (
+    apply_module_configs,
+    build_meshing_config_from_params,
+    pack_field_binary_f32,
+    run_insitu_slice_endpoint,
+    validate_si_expression_payload,
+)
 from .multiphysics_ipc import get_physics_capabilities, run_multiphysics_job
 from .optimization_ipc import get_optimization_capabilities, run_optimization_job
+from .results_compare_handlers import (
+    compute_case_kpis,
+    compute_diff_fields,
+    load_case_mesh_and_bcs,
+    run_native_cpp20_chunked_with_shm,
+)
+from .run_persistence import (
+    export_interpolation_file,
+    export_setup_payload,
+    import_setup_payload,
+    interpolate_fields_to_case,
+)
 from .telemetry import TelemetryStreamer
 
 
@@ -118,15 +142,19 @@ def _generate_mesh_payload(
     case_dir: Optional[str] = None,
     base_h: float = 0.05,
     domain_mode: str = "internal_fluid",
+    mesh_params: Optional[Dict[str, Any]] = None,
 ) -> Tuple[UnstructuredMesh, bytes, MeshQualityBufferDescriptor, Dict[str, Any]]:
     """Execute meshing, compute quality metrics, and pack Paket 2 buffer."""
     from backend.meshing.models import compute_mesh_j_ens
 
+    mp = mesh_params or {}
+    if mp.get("max_threads") is not None:
+        os.environ["CFD_MAX_THREADS"] = str(int(mp["max_threads"]))
+    if mp.get("max_ram_mb") is not None:
+        os.environ["CFD_MAX_RAM_MB"] = str(float(mp["max_ram_mb"]))
+
     mesh_engine = MeshEngine()
-    cfg = MeshingConfig(
-        domain_mode=domain_mode,
-        sizing=CurvatureSizingConfig(h0=base_h, h_min=base_h * 0.2, h_max=base_h * 2.0),
-    )
+    cfg, refinement_zones = build_meshing_config_from_params(mp, base_h=base_h, domain_mode=domain_mode)
 
     if surf_mesh is not None:
         unstructured = mesh_engine.generate_mesh(surf_mesh, config=cfg)
@@ -205,6 +233,29 @@ def _generate_mesh_payload(
     max_skew_val = float(np.max(skewness)) if len(skewness) > 0 else 0.0
     max_no_val = float(np.max(non_ortho)) if len(non_ortho) > 0 else 0.0
     min_vol_val = float(np.min(volume)) if len(volume) > 0 else 0.0
+    min_oq_val = 1.0
+    mean_oq_val = 1.0
+    if n_cells > 0:
+        try:
+            from backend.meshing._models_quality import compute_fluent_quality_metrics
+
+            fq = compute_fluent_quality_metrics(unstructured)
+            min_oq_val = float(fq.get("oq_min", 1.0))
+            mean_oq_val = float(fq.get("oq_mean", 1.0))
+        except Exception:
+            pass
+    worst_cell_center = [0.0, 0.0, 0.0]
+    if n_cells > 0 and len(unstructured.cell_centres) == n_cells:
+        defect = skewness.astype(np.float64) + non_ortho.astype(np.float64) / 90.0
+        if np.any(defect > 0.0):
+            worst_idx = int(np.argmax(defect))
+        elif len(volume) == n_cells:
+            worst_idx = int(np.argmin(volume))
+        else:
+            worst_idx = 0
+        wc = np.asarray(unstructured.cell_centres[worst_idx], dtype=np.float64)
+        if wc.size == 3 and np.all(np.isfinite(wc)):
+            worst_cell_center = [float(wc[0]), float(wc[1]), float(wc[2])]
     summary = {
         "n_cells": n_cells,
         "n_points": unstructured.num_points,
@@ -212,6 +263,9 @@ def _generate_mesh_payload(
         "max_skewness": max_skew_val,
         "max_non_ortho": max_no_val,
         "min_volume": min_vol_val,
+        "min_ortho_quality": min_oq_val,
+        "mean_ortho_quality": mean_oq_val,
+        "worst_cell_center": worst_cell_center,
     }
     buf, descriptor = pack_mesh_quality_buffer(
         skewness=skewness,
@@ -234,6 +288,9 @@ def _generate_mesh_payload(
         "binary_descriptor": descriptor.to_dict(),
         "binary_buffer_bytes": len(buf),
         "folded_face_indices": [],
+        "inflation_applied": cfg.inflation.to_dict() if cfg.inflation is not None else None,
+        "refinement_zones_applied": refinement_zones,
+        "farfield_padding_applied": cfg.farfield_padding.to_dict() if cfg.farfield_padding is not None else None,
     }
     return unstructured, buf, descriptor, payload
 
@@ -244,6 +301,7 @@ def _run_isolated_mesh_generate(
     case_dir: Optional[str] = None,
     base_h: float = 0.05,
     domain_mode: str = "internal_fluid",
+    mesh_params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Top-level spawn-safe worker for subprocess-isolated ``mesh.generate``."""
     _, _, _, payload = _generate_mesh_payload(
@@ -252,6 +310,7 @@ def _run_isolated_mesh_generate(
         case_dir=case_dir,
         base_h=base_h,
         domain_mode=domain_mode,
+        mesh_params=mesh_params,
     )
     return payload
 
@@ -305,6 +364,9 @@ class IPCService:
             "mesh.generate": self.endpoint_mesh_generate,
             "job.cancel": self.endpoint_job_cancel,
             "materials.list": self.endpoint_materials_list,
+            "materials.upsert": self.endpoint_materials_upsert,
+            "expressions.validate": self.endpoint_expressions_validate,
+            "post.insitu_slice": self.endpoint_post_insitu_slice,
             "case.validate": self.endpoint_case_validate,
             "case.generate": self.endpoint_case_generate,
             "solver.start": self.endpoint_solver_start,
@@ -323,6 +385,12 @@ class IPCService:
             "results.list_times": self.endpoint_results_list_times,
             "results.list_fields": self.endpoint_results_list_fields,
             "results.load": self.endpoint_results_load,
+            "results.compute_kpis": self.endpoint_results_compute_kpis,
+            "results.diff_fields": self.endpoint_results_diff_fields,
+            "setup.export": self.endpoint_setup_export,
+            "setup.import": self.endpoint_setup_import,
+            "results.export_ip": self.endpoint_results_export_ip,
+            "results.interpolate_fields": self.endpoint_results_interpolate_fields,
         }
 
     # -------------------------------------------------------------------------
@@ -386,6 +454,7 @@ class IPCService:
         req_proto = params.get("protocol_version", "2.0") if isinstance(params, dict) else "2.0"
         return {
             "backend_version": self.BACKEND_VERSION,
+            "schema_version": "0.3.2",
             "protocol_version": self.PROTOCOL_VERSION,
             "status": "ready",
             "capabilities": [
@@ -404,7 +473,24 @@ class IPCService:
                 "globe_premesh_preview",
                 "cda_resolvent_adjoint",
                 "native_prt_jt_parser",
+                "paket3b_ansys_schemas",
+                "paket3c_pro_modules",
+                "materials_upsert",
+                "spatial_rule_dsl",
+                "results_binary_dump",
+                "insitu_postproc_slice",
+                "solver_async_write_results",
+                "insitu_slice_fields",
+                "cfdfld03_live_shm",
+                "results_compute_kpis",
+                "results_diff_fields",
+                "multiphysics_case_mesh",
+                "persistent_run_logs",
+                "autosave_retention",
+                "setup_export_import",
+                "ip_kdtree_warmstart",
             ],
+            "feature_support_matrix": get_feature_support_matrix(),
             "supported_formats": ["step", "stp", "stl", "obj", "prt", "mphys", "polyMesh", "openfoam"],
             "si_base_units": list(SI_BASE_UNITS),
         }
@@ -543,8 +629,9 @@ class IPCService:
         patch_assignments = params.get("patch_assignments", {})
         errors: List[str] = []
 
-        # Update patches
+        # Update patches (supports legacy dict, face_indices list, and Paket 3.B.E spatial_rule_dsl / thermal / shell)
         updated_patches: Dict[str, np.ndarray] = {}
+        patch_metadata: Dict[str, Dict[str, Any]] = dict(entry.get("patch_metadata", {}))
         if isinstance(patch_assignments, dict):
             for pname, face_list in patch_assignments.items():
                 f_arr = np.asarray(face_list, dtype=np.int32)
@@ -553,17 +640,32 @@ class IPCService:
                 updated_patches[pname] = f_arr
         elif isinstance(patch_assignments, list):
             for item in patch_assignments:
-                pname = item.get("patch_name", "unnamed")
-                faces = item.get("face_indices", [])
-                f_arr = np.asarray(faces, dtype=np.int32)
-                if np.any(f_arr < 0) or np.any(f_arr >= len(mesh.faces)):
+                pname = str(item.get("patch_name", "unnamed"))
+                faces = item.get("face_indices") or []
+                rule_dsl = item.get("spatial_rule_dsl")
+                if not faces and rule_dsl:
+                    try:
+                        f_arr = evaluate_spatial_rule_dsl(
+                            str(rule_dsl), mesh.vertices, mesh.faces, mesh.normals
+                        )
+                    except Exception as exc:
+                        errors.append(f"Patch '{pname}' spatial_rule_dsl error: {exc}")
+                        f_arr = np.empty(0, dtype=np.int32)
+                else:
+                    f_arr = np.asarray(faces, dtype=np.int32)
+                if len(f_arr) > 0 and (np.any(f_arr < 0) or np.any(f_arr >= len(mesh.faces))):
                     errors.append(f"Patch '{pname}' contains out-of-bounds face indices")
                 updated_patches[pname] = f_arr
+                patch_metadata[pname] = {
+                    k: item[k] for k in ("patch_type", "flow_bc_kind", "thermal_bc_mode", "thermal_params", "shell_conduction", "spatial_rule_dsl")
+                    if k in item
+                }
 
         output_buffer_path = params.get("output_buffer_path")
         patch_id_map: Dict[str, int] = {}
         if not errors:
             mesh.patches = updated_patches
+            entry["patch_metadata"] = patch_metadata
             entry["geometry_revision"] += 1
 
             # Update Paket 1 binary buffer with updated patch face_group_id
@@ -678,6 +780,7 @@ class IPCService:
                 "case_dir": str(case_dir) if case_dir else None,
                 "base_h": base_h,
                 "domain_mode": domain_mode,
+                "mesh_params": dict(params),
             }
             job = self.job_manager.create_job(
                 "mesh.generate",
@@ -701,6 +804,7 @@ class IPCService:
                 case_dir=str(case_dir) if case_dir else None,
                 base_h=base_h,
                 domain_mode=domain_mode,
+                mesh_params=params,
             )
             mesh_id = payload["mesh_id"]
             self._mesh_cache[mesh_id] = {
@@ -753,19 +857,49 @@ class IPCService:
         return self.materials_db.list_materials(category=category)
 
     # -------------------------------------------------------------------------
+    # 7b. materials.upsert (Paket 3.C)
+    # -------------------------------------------------------------------------
+    def endpoint_materials_upsert(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("materials.upsert parameters must be an object")
+        persist = bool(params.get("persist", True))
+        spec = params.get("material") if isinstance(params.get("material"), dict) else params
+        mat = self.materials_db.upsert_material(spec, persist=persist)
+        return {"status": "upserted", "persisted": persist, "material": mat.to_dict()}
+
+    # -------------------------------------------------------------------------
+    # 7c. expressions.validate & post.insitu_slice (Paket 3.C / M2-M4)
+    # -------------------------------------------------------------------------
+    def endpoint_expressions_validate(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("expressions.validate parameters must be an object")
+        return validate_si_expression_payload(params)
+
+    def endpoint_post_insitu_slice(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("post.insitu_slice parameters must be an object")
+        return run_insitu_slice_endpoint(params, self._mesh_cache)
+
+    # -------------------------------------------------------------------------
     # 8. case.validate
     # -------------------------------------------------------------------------
     def endpoint_case_validate(self, params: Any) -> Dict[str, Any]:
         if not isinstance(params, dict):
             raise ValueError("case.validate parameters must be an object")
 
-        active_mods = params.get("active_modules", ["Energy", "Viscous & Turbulence"])
-        # Configure registry
-        for mname, mod in self.module_registry.get_all_modules().items():
-            mod.config.enabled = (mname in active_mods or mod.name in active_mods)
+        raw_active = params.get("active_modules")
+        module_configs = params.get("module_configs")
+        if raw_active is None and module_configs is None:
+            raw_active = ["Energy", "Viscous & Turbulence"]
+
+        cfg_errors, active_mods = apply_module_configs(self.module_registry, raw_active, module_configs)
+        if isinstance(params.get("numerics"), dict):
+            num_mod = self.module_registry.get_module("Numerics")
+            if num_mod is not None:
+                num_mod.config.parameters.update(params["numerics"])
 
         warnings = self.module_registry.validate_configuration()
-        errors: List[Dict[str, str]] = []
+        errors: List[Dict[str, str]] = list(cfg_errors)
 
         # Check materials and required properties if specified
         materials_param = params.get("materials")
@@ -830,7 +964,28 @@ class IPCService:
         write_interval = float(params.get("write_interval", 0.05))
         mpi_ranks = int(params.get("mpi_ranks", 16))
         patches = params.get("patches", {"inlet": "velocity_inlet", "outlet": "pressure_outlet", "wall": "wall"})
+        geo_id = params.get("geometry_id")
+        if geo_id and geo_id in self._geometry_cache and isinstance(patches, list):
+            g_mesh: SurfaceMesh = self._geometry_cache[geo_id]["mesh"]
+            resolved_patches = []
+            for p_item in patches:
+                if isinstance(p_item, dict) and p_item.get("spatial_rule_dsl") and not p_item.get("face_indices"):
+                    p_copy = dict(p_item)
+                    p_copy["face_indices"] = evaluate_spatial_rule_dsl(
+                        str(p_item["spatial_rule_dsl"]), g_mesh.vertices, g_mesh.faces, g_mesh.normals
+                    ).tolist()
+                    resolved_patches.append(p_copy)
+                else:
+                    resolved_patches.append(p_item)
+            patches = resolved_patches
         regions = params.get("regions")
+        module_configs = params.get("module_configs")
+        numerics = params.get("numerics")
+        operating_conditions = params.get("operating_conditions")
+        surface_monitors = params.get("surface_monitors")
+        expressions = params.get("expressions")
+        if module_configs is not None:
+            apply_module_configs(self.module_registry, params.get("active_modules"), module_configs)
 
         gen = CaseGenerator(self.module_registry)
         case_path = gen.create_case(
@@ -843,6 +998,11 @@ class IPCService:
             mpi_ranks=mpi_ranks,
             patches=patches,
             regions=regions,
+            module_configs=module_configs,
+            numerics=numerics,
+            operating_conditions=operating_conditions,
+            surface_monitors=surface_monitors,
+            expressions=expressions,
         )
 
         gen_files = [str(f.relative_to(case_path)) for f in case_path.rglob("*") if f.is_file()]
@@ -926,7 +1086,13 @@ class IPCService:
         """Runs a coupled Phase 3A-3G multiphysics job with optional OS-SHM v3 streaming."""
         if not isinstance(params, dict):
             raise ValueError("solver.run_multiphysics parameters must be an object")
-        res = run_multiphysics_job(params, keep_shm_registry=self._shm_orchestrators)
+        res = run_multiphysics_job(
+            params,
+            case_mesh_loader=lambda cd: load_case_mesh_and_bcs(cd, params.get("patch_bcs")),
+            keep_shm_registry=self._shm_orchestrators,
+            write_results=bool(params.get("write_results", False)),
+            write_time_dir=str(params.get("write_time_dir", "1")),
+        )
         self._active_solvers[res["run_id"]] = {
             "run_id": res["run_id"],
             "case_dir": str(params.get("case_dir", "")),
@@ -954,142 +1120,123 @@ class IPCService:
         solver_cmd = params.get("solver_cmd")
 
         if solver_mode == "multiphysics_cpp20":
-            mp_res = run_multiphysics_job(params, keep_shm_registry=self._shm_orchestrators)
-            mp_run_id = mp_res["run_id"]
-            self._active_solvers[mp_run_id] = {
-                "run_id": mp_run_id,
-                "case_dir": str(case_dir),
-                "solver": solver,
-                "mpi_ranks": mpi_ranks,
-                "status": mp_res["status"],
-                "solver_mode": "multiphysics_cpp20",
-                "active_modules": mp_res["active_modules"],
-                "start_time": time.time(),
-            }
-            return mp_res
+            shm_ring_name = str(params.get("shm_ring_name") or f"cfd_shm_{run_id}")
+            enable_shm = bool(params.get("enable_shm", True))
+            is_async = bool(params.get("async", False))
+            write_results = bool(params.get("write_results", True))
+            write_time_dir = str(params.get("write_time_dir", "1"))
+            mp_params = dict(params)
+            if enable_shm:
+                mp_params["shm_ring_name"] = shm_ring_name
+            else:
+                mp_params.pop("shm_ring_name", None)
+
+            def _execute_mp(job_rec: Optional[JobRecord] = None) -> Dict[str, Any]:
+                def _on_step(step: int, n_steps: int, _last_out: Dict[str, Any], rep: Any) -> None:
+                    if job_rec is not None:
+                        job_rec.progress = min(0.99, float(step) / float(max(1, n_steps)))
+                        job_rec.latest_residuals = {
+                            "iter": int(step),
+                            "residual_u": 0.0 if rep.flow_converged else 1.0,
+                            "residual_p": 0.0 if rep.flow_converged else 1.0,
+                            "residual_t": 0.0 if rep.flow_converged else 1.0,
+                            "courant_max": 0.0,
+                        }
+
+                mp_res = run_multiphysics_job(
+                    mp_params,
+                    case_mesh_loader=lambda cd: load_case_mesh_and_bcs(cd, params.get("patch_bcs")),
+                    keep_shm_registry=self._shm_orchestrators,
+                    on_step=_on_step,
+                    should_cancel=(job_rec.is_cancelled if job_rec is not None else None),
+                    write_results=write_results,
+                    write_time_dir=write_time_dir,
+                )
+                mp_run_id = mp_res["run_id"]
+                if mp_run_id in self._shm_orchestrators and mp_run_id != run_id:
+                    self._shm_orchestrators[run_id] = self._shm_orchestrators.pop(mp_run_id)
+                mp_res["run_id"] = run_id if is_async else mp_run_id
+                mp_res.setdefault("shm_ring_name", shm_ring_name)
+                if job_rec is not None:
+                    mp_res["job_id"] = job_rec.job_id
+                self._active_solvers[mp_res["run_id"]] = {
+                    "run_id": mp_res["run_id"],
+                    "job_id": job_rec.job_id if job_rec is not None else None,
+                    "case_dir": str(case_dir),
+                    "solver": solver,
+                    "mpi_ranks": mpi_ranks,
+                    "status": mp_res["status"],
+                    "solver_mode": "multiphysics_cpp20",
+                    "shm_ring_name": mp_res["shm_ring_name"],
+                    "active_modules": mp_res["active_modules"],
+                    "written_fields": mp_res.get("written_fields", []),
+                    "start_time": time.time(),
+                }
+                if not is_async and run_id in self._shm_orchestrators and mp_run_id != run_id:
+                    self._shm_orchestrators[mp_run_id] = self._shm_orchestrators.pop(run_id)
+                return mp_res
+
+            if is_async:
+                job = self.job_manager.create_job("solver.start", _execute_mp)
+                self._active_solvers[run_id] = {
+                    "run_id": run_id,
+                    "job_id": job.job_id,
+                    "case_dir": str(case_dir),
+                    "solver": solver,
+                    "mpi_ranks": mpi_ranks,
+                    "status": "running",
+                    "solver_mode": "multiphysics_cpp20",
+                    "shm_ring_name": shm_ring_name,
+                    "start_time": time.time(),
+                }
+                return {
+                    "run_id": run_id,
+                    "job_id": job.job_id,
+                    "status": "started",
+                    "case_dir": str(case_dir),
+                    "solver_mode": "multiphysics_cpp20",
+                    "shm_ring_name": shm_ring_name,
+                }
+            return _execute_mp(None)
 
         if solver_mode == "native_cpp20":
-            mphys_path = params.get("mphys_path")
-            patch_specs = params.get("patch_bcs") or []
-            cfg_dict = params.get("solver_config") or {}
-            mesh_obj: Any = None
-            patch_bcs: List[PatchBC] = []
+            shm_ring_name = str(params.get("shm_ring_name") or f"cfd_shm_{run_id}")
+            is_async = bool(params.get("async", False))
 
-            if mphys_path and Path(mphys_path).is_file():
-                with MeshHandle.open(mphys_path) as mh:
-                    if not patch_specs and mh.boundaries:
-                        for pid, (pname, bmeta) in enumerate(mh.boundaries.items()):
-                            if isinstance(bmeta, (tuple, list)):
-                                sf, nf = int(bmeta[0]), int(bmeta[1])
-                                ptype = "empty" if "empty" in str(pname).lower() else "wall"
-                            else:
-                                sf = int(bmeta.get("start_face", bmeta.get("startFace", 0)))
-                                nf = int(bmeta.get("n_faces", bmeta.get("nFaces", 0)))
-                                ptype = str(bmeta.get("type", "wall")).lower()
-                            bc_t = (
-                                SolverPatchBcType.EMPTY
-                                if ptype == "empty"
-                                else SolverPatchBcType.SYMMETRY
-                                if "symmetry" in ptype
-                                else SolverPatchBcType.WALL_NOSLIP
-                            )
-                            patch_bcs.append(
-                                PatchBC(
-                                    name=str(pname),
-                                    start_face=sf,
-                                    num_faces=nf,
-                                    bc_type=bc_t,
-                                    patch_id=pid,
-                                )
-                            )
-                    else:
-                        patch_bcs = list(patch_specs) if all(isinstance(p, PatchBC) for p in patch_specs) else [
-                            PatchBC(**p) for p in patch_specs
-                        ]
-                    cfg = NativeSolverConfig(**cfg_dict) if cfg_dict else NativeSolverConfig()
-                    res = NativeFVMSolver.solve_flow(mh, config=cfg, patch_bcs=patch_bcs)
-            else:
-                poly_dir = Path(case_dir) / "constant" / "polyMesh"
-                if not poly_dir.exists():
-                    raise FileNotFoundError(f"polyMesh not found in case_dir: {poly_dir}")
-                fm = FoamReader.load_mesh(poly_dir)
-                n_faces = int(fm.n_faces)
-                full_neighbour = np.full(n_faces, -1, dtype=np.int64)
-                n_int = int(fm.n_internal_faces)
-                if n_int > 0:
-                    full_neighbour[:n_int] = np.asarray(fm.neighbour[:n_int], dtype=np.int64)
-                boundaries_dict = {
-                    bp.name: {
-                        "type": bp.patch_type,
-                        "start_face": int(bp.start_face),
-                        "n_faces": int(bp.n_faces),
-                    }
-                    for bp in getattr(fm, "boundaries", [])
-                }
-                mesh_obj = UnstructuredMesh(
-                    points=np.asarray(fm.points, dtype=np.float64),
-                    owner=np.asarray(fm.owner, dtype=np.int64),
-                    neighbour=full_neighbour,
-                    face_areas=np.asarray(fm.face_areas, dtype=np.float64),
-                    face_centres=np.asarray(fm.face_centres, dtype=np.float64),
-                    cell_centres=np.asarray(fm.cell_centres, dtype=np.float64),
-                    cell_volumes=np.asarray(fm.cell_volumes, dtype=np.float64),
-                    delta_f=np.asarray(fm.delta_f, dtype=np.float64),
-                    k_f=np.asarray(fm.k_f, dtype=np.float64),
-                    face_offsets=np.asarray(fm.face_offsets, dtype=np.int64),
-                    face_nodes=np.asarray(fm.face_nodes, dtype=np.int64),
-                    boundaries=boundaries_dict,
+            def _execute_native(job_rec: Optional[JobRecord] = None) -> Dict[str, Any]:
+                return run_native_cpp20_chunked_with_shm(
+                    run_id=run_id,
+                    case_dir=str(case_dir),
+                    solver_name=solver,
+                    mpi_ranks=mpi_ranks,
+                    params=params,
+                    active_solvers=self._active_solvers,
+                    shm_registry=self._shm_orchestrators,
+                    job_rec=job_rec,
                 )
-                if patch_specs:
-                    patch_bcs = list(patch_specs) if all(isinstance(p, PatchBC) for p in patch_specs) else [
-                        PatchBC(**p) for p in patch_specs
-                    ]
-                else:
-                    for pid, bp in enumerate(getattr(fm, "boundaries", [])):
-                        ptype = str(bp.patch_type).lower()
-                        bc_t = (
-                            SolverPatchBcType.EMPTY
-                            if ptype == "empty"
-                            else SolverPatchBcType.SYMMETRY
-                            if "symmetry" in ptype
-                            else SolverPatchBcType.WALL_NOSLIP
-                        )
-                        patch_bcs.append(
-                            PatchBC(
-                                name=str(bp.name),
-                                start_face=int(bp.start_face),
-                                num_faces=int(bp.n_faces),
-                                bc_type=bc_t,
-                                patch_id=pid,
-                            )
-                        )
-                cfg = NativeSolverConfig(**cfg_dict) if cfg_dict else NativeSolverConfig()
-                res = NativeFVMSolver.solve_flow(mesh_obj, config=cfg, patch_bcs=patch_bcs)
 
-            self._active_solvers[run_id] = {
-                "run_id": run_id,
-                "case_dir": str(case_dir),
-                "solver": solver,
-                "mpi_ranks": mpi_ranks,
-                "status": "completed",
-                "solver_mode": "native_cpp20",
-                "iterations": res.iterations,
-                "converged": res.converged,
-                "max_continuity_err": res.max_continuity_err,
-                "start_time": time.time(),
-            }
-            return {
-                "run_id": run_id,
-                "status": "completed",
-                "case_dir": str(case_dir),
-                "solver_mode": "native_cpp20",
-                "iterations": res.iterations,
-                "converged": res.converged,
-                "residual_u": res.residual_u,
-                "residual_p": res.residual_p,
-                "residual_t": res.residual_t,
-                "max_continuity_err": res.max_continuity_err,
-            }
+            if is_async:
+                job = self.job_manager.create_job("solver.start", _execute_native)
+                self._active_solvers[run_id] = {
+                    "run_id": run_id,
+                    "job_id": job.job_id,
+                    "case_dir": str(case_dir),
+                    "solver": solver,
+                    "mpi_ranks": mpi_ranks,
+                    "status": "running",
+                    "solver_mode": "native_cpp20",
+                    "shm_ring_name": shm_ring_name,
+                    "start_time": time.time(),
+                }
+                return {
+                    "run_id": run_id,
+                    "job_id": job.job_id,
+                    "status": "started",
+                    "case_dir": str(case_dir),
+                    "solver_mode": "native_cpp20",
+                    "shm_ring_name": shm_ring_name,
+                }
+            return _execute_native(None)
 
         if not execute_binary:
             self._active_solvers[run_id] = {
@@ -1204,7 +1351,6 @@ class IPCService:
                 text = ctrl_path.read_text(encoding="utf-8")
                 text = re.sub(r"stopAt\s+[^;]+;", "stopAt          writeNow;", text)
                 ctrl_path.write_text(text, encoding="utf-8")
-                ctrl_path.write_text(text, encoding="utf-8")
 
         if run_id and run_id in self._shm_orchestrators:
             self._shm_orchestrators.pop(run_id).close()
@@ -1232,6 +1378,8 @@ class IPCService:
                     proc.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+            if entry.get("job_id"):
+                self.job_manager.cancel_job(str(entry["job_id"]))
             self.job_manager.cancel_job(run_id)
 
         if run_id and run_id in self._shm_orchestrators:
@@ -1328,11 +1476,30 @@ class IPCService:
                 logger.warning("Could not pre-load mesh for boundary fallback: %s", e)
 
         field_dict = FoamReader.load_field(field_file, mesh=mesh)
+        dims_valid = validate_si_dimensions(field_dict["dimensions"])
+        is_vec = bool(field_dict["is_vector"])
+        raw_internal = field_dict["internal_field"]
+        output_buffer_path = params.get("output_buffer_path")
+        omit_json = bool(params.get("omit_json_array", False))
 
-        # Convert numpy arrays to lists for JSON serialization
-        internal_data = field_dict["internal_field"]
-        if isinstance(internal_data, np.ndarray):
-            internal_data = internal_data.tolist()
+        bin_path: Optional[str] = None
+        bin_bytes = 0
+        n_elems = int(np.asarray(raw_internal).shape[0]) if np.asarray(raw_internal).ndim >= 1 else 1
+        n_comps = 3 if is_vec else 1
+        if output_buffer_path:
+            buf_bytes, n_elems, n_comps = pack_field_binary_f32(
+                np.asarray(raw_internal), dims_valid, is_vector=is_vec
+            )
+            bin_path = _atomic_write_bytes(str(output_buffer_path), buf_bytes)
+            bin_bytes = len(buf_bytes)
+
+        # Convert numpy arrays to lists for JSON serialization (skip giant >100k when binary dumped)
+        if bin_path is not None and (omit_json or n_elems > 100_000):
+            internal_data: Any = []
+        elif isinstance(raw_internal, np.ndarray):
+            internal_data = raw_internal.tolist()
+        else:
+            internal_data = raw_internal
 
         boundary_data: Dict[str, Any] = {}
         for pname, pvals in field_dict.get("boundary_fields", {}).items():
@@ -1352,15 +1519,57 @@ class IPCService:
         if patch_name and patch_name in boundary_data:
             source = boundary_data[patch_name]["source"]
 
-        return {
+        resp: Dict[str, Any] = {
             "name": field_dict["name"],
-            "dimensions": validate_si_dimensions(field_dict["dimensions"]),
-            "is_vector": field_dict["is_vector"],
+            "dimensions": dims_valid,
+            "is_vector": is_vec,
             "location": location,
             "source": source,
             "internal_field": internal_data,
             "boundary_fields": boundary_data,
+            "n_elements": n_elems,
+            "components": n_comps,
         }
+        if bin_path is not None:
+            resp["binary_buffer_path"] = bin_path
+            resp["binary_buffer_bytes"] = bin_bytes
+        return resp
+
+    # -------------------------------------------------------------------------
+    # 17. results.compute_kpis & 18. results.diff_fields (Paket 3.D / v0.3.2)
+    # -------------------------------------------------------------------------
+    def endpoint_results_compute_kpis(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("results.compute_kpis parameters must be an object")
+        return compute_case_kpis(params)
+
+    def endpoint_results_diff_fields(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("results.diff_fields parameters must be an object")
+        return compute_diff_fields(params)
+
+    # -------------------------------------------------------------------------
+    # 19. setup.export/import (≈ .set) & results.export_ip/interpolate_fields (≈ .ip)
+    # -------------------------------------------------------------------------
+    def endpoint_setup_export(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("setup.export parameters must be an object")
+        return export_setup_payload(self.module_registry, params)
+
+    def endpoint_setup_import(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("setup.import parameters must be an object")
+        return import_setup_payload(self.module_registry, params)
+
+    def endpoint_results_export_ip(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("results.export_ip parameters must be an object")
+        return export_interpolation_file(params)
+
+    def endpoint_results_interpolate_fields(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("results.interpolate_fields parameters must be an object")
+        return interpolate_fields_to_case(params)
 
 
 if __name__ == "__main__":

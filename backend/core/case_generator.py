@@ -10,6 +10,11 @@ import os
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Union
 from ..physics_modules.registry import ModuleRegistry
+from ._case_ext import (
+    build_numerics_fv_schemes_body,
+    format_thermal_patch_bc,
+    normalize_patches_payload,
+)
 
 
 _STEADY_SOLVERS = frozenset({
@@ -83,13 +88,49 @@ class CaseGenerator:
         mpi_ranks: int = 16,
         p_weight: float = 1.5,
         e_weight: float = 1.0,
-        patches: Optional[Dict[str, str]] = None,
+        patches: Optional[Union[Dict[str, str], List[Dict[str, Any]]]] = None,
         initial_conditions: Optional[Dict[str, Any]] = None,
         regions: Optional[Dict[str, str]] = None,
+        module_configs: Optional[Any] = None,
+        numerics: Optional[Dict[str, Any]] = None,
+        operating_conditions: Optional[Dict[str, Any]] = None,
+        surface_monitors: Optional[Dict[str, Any]] = None,
+        expressions: Optional[Dict[str, Any]] = None,
     ) -> Path:
         """
         Erstellt einen vollständigen OpenFOAM-Case mit abgestimmter Hardware- und Physik-Konfiguration.
         """
+        if module_configs is not None:
+            from backend.ipc.frontend_v03_handlers import apply_module_configs
+            apply_module_configs(self.registry, None, module_configs)
+        if numerics:
+            num_mod = self.registry.get_module("Numerics")
+            if num_mod is not None:
+                num_mod.config.parameters.update(numerics)
+        if operating_conditions:
+            op_mod = self.registry.get_module("OperatingConditions")
+            if op_mod is not None:
+                op_mod.config.enabled = True
+                op_mod.config.parameters.update(operating_conditions)
+        if surface_monitors:
+            sm_mod = self.registry.get_module("SurfaceMonitors")
+            if sm_mod is not None:
+                sm_mod.config.enabled = True
+                sm_mod.config.parameters.update(surface_monitors)
+        if expressions:
+            ex_mod = self.registry.get_module("Expressions")
+            if ex_mod is not None:
+                ex_mod.config.enabled = True
+                ex_mod.config.parameters.update(expressions)
+
+        simple_patches, rich_patch_meta = normalize_patches_payload(patches) if patches is not None else (None, {})
+        eff_numerics = dict(numerics or {})
+        num_mod_active = self.registry.get_module("Numerics")
+        if num_mod_active is not None and num_mod_active.config.enabled:
+            merged_num = dict(num_mod_active.config.parameters)
+            merged_num.update(eff_numerics)
+            eff_numerics = merged_num
+
         case_path = Path(target_dir) / case_name
         system_dir = case_path / "system"
         constant_dir = case_path / "constant"
@@ -105,11 +146,17 @@ class CaseGenerator:
         self._write_decompose_par_dict(system_dir, mpi_ranks, p_weight, e_weight)
 
         # 3. fvSchemes & fvSolution Basis
-        self._write_fv_schemes(system_dir, solver_name=solver_name)
-        self._write_fv_solution(system_dir, solver_name=solver_name)
+        self._write_fv_schemes(system_dir, solver_name=solver_name, numerics=eff_numerics or None)
+        self._write_fv_solution(system_dir, solver_name=solver_name, numerics=eff_numerics or None)
 
         # 4. 0/ Initial Fields generieren
-        self._write_initial_fields(zero_dir, patches, solver_name, initial_conditions)
+        self._write_initial_fields(
+            zero_dir,
+            simple_patches,
+            solver_name,
+            initial_conditions,
+            rich_patch_meta=rich_patch_meta,
+        )
 
         # 5. Modulspezifische Dictionaries schreiben (mit FoamFile-Header falls fehlend)
         written_rel_paths = set()
@@ -119,7 +166,7 @@ class CaseGenerator:
                 for rel_path, content in entries.items():
                     target_file = case_path / rel_path
                     target_file.parent.mkdir(parents=True, exist_ok=True)
-                    if "FoamFile" not in content:
+                    if "FoamFile" not in content and not rel_path.endswith(".json"):
                         rel_p = Path(rel_path)
                         loc = rel_p.parent.as_posix() or "constant"
                         content = _foam_dict_header(rel_p.name, location=loc) + content
@@ -138,7 +185,7 @@ class CaseGenerator:
             self._write_multiregion_case_files(
                 case_path=case_path,
                 regions=regions,
-                patches=patches,
+                patches=simple_patches,
                 initial_conditions=initial_conditions,
             )
 
@@ -410,12 +457,15 @@ scotchCoeffs
         solver_name: str = "chtMultiRegionFoam",
         is_solid: bool = False,
         location: str = "system",
+        numerics: Optional[Dict[str, Any]] = None,
     ):
         is_steady = solver_name.lower() in _STEADY_SOLVERS
         if is_solid:
             ddt_scheme = "Euler"
             grad_block = "    default         Gauss linear;"
             div_block = "    default         none;"
+        elif numerics:
+            ddt_scheme, grad_block, div_block = build_numerics_fv_schemes_body(numerics, is_steady)
         elif is_steady:
             ddt_scheme = "steadyState"
             grad_block = "    default         Gauss linear;\n    grad(U)         cellLimited Gauss linear 1;"
@@ -479,135 +529,148 @@ snGradSchemes
         solver_name: str = "chtMultiRegionFoam",
         is_solid: bool = False,
         location: str = "system",
+        numerics: Optional[Dict[str, Any]] = None,
     ):
         _ = solver_name
+        num = numerics or {}
+        n_no = int(num.get("n_non_ortho_correctors", 0))
+        tol_p = float(num.get("tol_p", 1e-7))
+        tol_u = float(num.get("tol_u", 1e-8))
+        tol_t = float(num.get("tol_t", 1e-7))
+        urf_p = float(num.get("urf_p", 0.3))
+        urf_u = float(num.get("urf_u", 0.7))
+        urf_t = float(num.get("urf_t", 0.7))
+        urf_k = float(num.get("urf_k", 0.7))
+        urf_om = float(num.get("urf_omega", 0.7))
+        urf_rho = float(num.get("urf_rho", 1.0))
         if is_solid:
             content = (
                 _foam_dict_header("fvSolution", location=location)
-                + """solvers
-{
+                + f"""solvers
+{{
     "(h|e|T)"
-    {
+    {{
         solver          PCG;
         preconditioner  DIC;
-        tolerance       1e-7;
+        tolerance       {tol_t:g};
         relTol          0.01;
-    }
+    }}
     "(h|e|T)Final"
-    {
+    {{
         solver          PCG;
         preconditioner  DIC;
-        tolerance       1e-7;
+        tolerance       {tol_t:g};
         relTol          0;
-    }
-}
+    }}
+}}
 PIMPLE
-{
-    nNonOrthogonalCorrectors 0;
-}
+{{
+    nNonOrthogonalCorrectors {n_no};
+}}
 relaxationFactors
-{
+{{
     equations
-    {
-        "(h|e|T)"       0.7;
-    }
-}
+    {{
+        "(h|e|T)"       {urf_t:g};
+    }}
+}}
 """
             )
         else:
             content = (
                 _foam_dict_header("fvSolution", location=location)
-                + """solvers
-{
+                + f"""solvers
+{{
     p
-    {
+    {{
         solver          GAMG;
         smoother        DIC;
-        tolerance       1e-7;
+        tolerance       {tol_p:g};
         relTol          0.01;
-    }
+    }}
     pFinal
-    {
+    {{
         $p;
         relTol          0;
-    }
+    }}
     p_rgh
-    {
+    {{
         solver          GAMG;
         smoother        DIC;
-        tolerance       1e-7;
+        tolerance       {tol_p:g};
         relTol          0.01;
-    }
+    }}
     p_rghFinal
-    {
+    {{
         $p_rgh;
         relTol          0;
-    }
+    }}
     rho
-    {
+    {{
         solver          diagonal;
-    }
+    }}
     U
-    {
+    {{
         solver          smoothSolver;
         smoother        symGaussSeidel;
-        tolerance       1e-8;
+        tolerance       {tol_u:g};
         relTol          0.1;
-    }
+    }}
     "(h|e|T|k|omega|epsilon|alphat|nut|Yi|Ydefault.*)"
-    {
+    {{
         $U;
-    }
+    }}
     "(U|h|e|T|k|omega|epsilon|alphat|nut|Yi|Ydefault.*)Final"
-    {
+    {{
         $U;
         relTol          0;
-    }
-}
+    }}
+}}
 SIMPLE
-{
-    nNonOrthogonalCorrectors 0;
+{{
+    nNonOrthogonalCorrectors {n_no};
     consistent      yes;
     pRefCell        0;
     pRefValue       0;
     residualControl
-    {
-        p               1e-4;
-        U               1e-4;
-        "(h|e|T|k|omega|epsilon)" 1e-4;
-    }
-}
+    {{
+        p               {tol_p:g};
+        U               {tol_u:g};
+        "(h|e|T|k|omega|epsilon)" {tol_t:g};
+    }}
+}}
 PIMPLE
-{
+{{
     nOuterCorrectors 2;
     nCorrectors     2;
-    nNonOrthogonalCorrectors 1;
+    nNonOrthogonalCorrectors {max(1, n_no) if not num else n_no};
     residualControl
-    {
-        p               1e-4;
-        U               1e-4;
-        "(h|e|T|k|omega|epsilon)" 1e-4;
-    }
-}
+    {{
+        p               {tol_p:g};
+        U               {tol_u:g};
+        "(h|e|T|k|omega|epsilon)" {tol_t:g};
+    }}
+}}
 relaxationFactors
-{
+{{
     fields
-    {
-        p               0.3;
-        p_rgh           0.3;
-    }
+    {{
+        p               {urf_p:g};
+        p_rgh           {urf_p:g};
+        rho             {urf_rho:g};
+    }}
     equations
-    {
-        U               0.7;
-        h               0.7;
-        e               0.7;
-        T               0.7;
-        k               0.7;
-        omega           0.7;
-        epsilon         0.7;
-        "(Yi|Ydefault.*)" 0.7;
-    }
-}
+    {{
+        U               {urf_u:g};
+        h               {urf_t:g};
+        e               {urf_t:g};
+        T               {urf_t:g};
+        k               {urf_k:g};
+        omega           {urf_om:g};
+        epsilon         {urf_om:g};
+        "(Yi|Ydefault.*)" {urf_u:g};
+    }}
+}}
 """
             )
         _write_if_changed(system_dir / "fvSolution", content)
@@ -618,6 +681,7 @@ relaxationFactors
         patches: Optional[Dict[str, str]],
         solver_name: str,
         initial_conditions: Optional[Dict[str, Any]] = None,
+        rich_patch_meta: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         """Erstellt lauffähige OpenFOAM 0/-Startfelder basierend auf aktiven Modulen."""
         init_conds = dict(initial_conditions or {})
@@ -711,7 +775,10 @@ relaxationFactors
                 patch_map=patch_map,
                 field_type="scalar",
                 field_name="T",
+                rich_patch_meta=rich_patch_meta,
             )
+            visc_mod = active_mods.get("Viscous & Turbulence")
+            wall_prt = float(visc_mod.config.parameters.get("wall_prandtl", 0.85)) if visc_mod is not None else 0.85
             self._write_single_field(
                 zero_dir / "alphat",
                 class_name="volScalarField",
@@ -721,6 +788,7 @@ relaxationFactors
                 patch_map=patch_map,
                 field_type="scalar",
                 field_name="alphat",
+                wall_prandtl=wall_prt,
             )
 
         # 3. Turbulence fields (k, omega, epsilon, nut)
@@ -879,13 +947,21 @@ relaxationFactors
         inlet_value: str = "(1 0 0)",
         location: str = "0",
         is_solid: bool = False,
+        rich_patch_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+        wall_prandtl: float = 0.85,
     ) -> None:
         """Schreibt eine einzelne syntaktisch valide OpenFOAM-Feld-Datei."""
         _ = field_type
         b_lines = []
+        rmeta = rich_patch_meta or {}
         for patch, ptype in patch_map.items():
             p_lower = patch.lower()
             pt_lower = str(ptype).lower()
+            if field_name == "T" and patch in rmeta:
+                custom_t = format_thermal_patch_bc(rmeta[patch], default_t=internal_field.replace("uniform ", "").strip(), is_solid=is_solid)
+                if custom_t is not None:
+                    b_lines.append(f"    {patch}\n    {{\n{custom_t}\n    }}")
+                    continue
 
             if "empty" in pt_lower or "empty" in p_lower or patch == "frontAndBack":
                 entry = "        type            empty;"
@@ -919,7 +995,11 @@ relaxationFactors
                 elif field_name == "nut":
                     entry = "        type            nutkWallFunction;\n        value           uniform 0;"
                 elif field_name == "alphat":
-                    entry = "        type            alphatWallFunction;\n        value           uniform 0;"
+                    entry = (
+                        "        type            alphatWallFunction;\n"
+                        f"        Prt             {wall_prandtl:g};\n"
+                        "        value           uniform 0;"
+                    )
                 elif field_name == "U":
                     entry = "        type            noSlip;"
                 else:
@@ -967,7 +1047,11 @@ relaxationFactors
                 elif field_name == "nut":
                     entry = "        type            nutkWallFunction;\n        value           uniform 0;"
                 elif field_name == "alphat":
-                    entry = "        type            alphatWallFunction;\n        value           uniform 0;"
+                    entry = (
+                        "        type            alphatWallFunction;\n"
+                        f"        Prt             {wall_prandtl:g};\n"
+                        "        value           uniform 0;"
+                    )
                 else:
                     entry = "        type            zeroGradient;"
             else:

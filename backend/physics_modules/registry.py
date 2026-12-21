@@ -10,6 +10,42 @@ from typing import Any, Dict, List, Optional, Union
 from .base_module import BasePhysicsModule
 from .monolithic_fsi import MonolithicFSIModule
 from .plugin_registry import get_module_spec_registry
+from .pro_modules import build_pro_modules
+from .ui_schemas import get_module_ui_schema
+
+
+_MODULE_ALIASES: Dict[str, str] = {
+    "Energy": "Energy",
+    "Energy & Heat": "Energy",
+    "Viscous": "Viscous & Turbulence",
+    "Viscous & Turbulence": "Viscous & Turbulence",
+    "Multiphase": "Multiphase",
+    "Species": "Species & Chemistry",
+    "Species & Chemistry": "Species & Chemistry",
+    "DPM": "Discrete Phase (DPM)",
+    "EWF": "Eulerian Wall Film (EWF)",
+    "Radiation": "Radiation",
+    "Acoustics": "Acoustics",
+    "Ablation": "Ablation & TPS",
+    "Battery": "Battery Simulation",
+    "MHD": "Magnetohydrodynamics (MHD)",
+    "Porous": "Porous Media & Heat Exchanger",
+    "Structural": "Monolithic Eulerian FSI",
+    "MonolithicFSI": "Monolithic Eulerian FSI",
+    "FSI": "Monolithic Eulerian FSI",
+    "Potential": "Potential / Electrochemistry",
+    "Electrochemistry": "Potential / Electrochemistry",
+    "VBM": "Virtual Blade Model (VBM)",
+    "Fiber": "Fiber Model",
+    "Numerics": "Numerics",
+    "OperatingConditions": "OperatingConditions",
+    "MovingMesh": "MovingMesh",
+    "SurfaceMonitors": "SurfaceMonitors",
+    "Expressions": "Expressions",
+    "Solidification": "Solidification",
+    "Icing": "Icing",
+    "PopulationBalance": "PopulationBalance",
+}
 
 
 class EnergyModule(BasePhysicsModule):
@@ -29,43 +65,72 @@ class EnergyModule(BasePhysicsModule):
         return ["T", "h", "thermo:Cp", "thermo:rho"]
 
     def generate_dictionary_entries(self, case_dir: str) -> Dict[str, str]:
-        return {
+        _ = case_dir
+        p = self.config.parameters
+        eos_map = {
+            "perfect gas": "perfectGas",
+            "incompressible ideal gas": "incompressiblePerfectGas",
+            "boussinesq": "Boussinesq",
+            "peng-robinson": "PengRobinsonGas",
+        }
+        cp_map = {
+            "constant": "hConst",
+            "janaf polynomial": "janaf",
+            "piecewise-linear": "hPolynomial",
+        }
+        k_map = {
+            "constant": "const",
+            "sutherland": "sutherland",
+            "kinetic theory": "sutherland",
+        }
+        eos = eos_map.get(str(p.get("eos_model", "Perfect Gas")).lower(), "perfectGas")
+        thermo = cp_map.get(str(p.get("cp_model", "Constant")).lower(), "hConst")
+        transport = k_map.get(str(p.get("k_model", "Constant")).lower(), "const")
+        energy_type = str(self.config.model_variant or "sensibleEnthalpy")
+        if energy_type not in ("sensibleEnthalpy", "sensibleInternalEnergy", "totalEnthalpy"):
+            energy_type = "sensibleEnthalpy"
+        out: Dict[str, str] = {
             "constant/thermophysicalProperties": (
                 "thermoType\n{\n    type heRhoThermo;\n    mixture pureMixture;\n"
-                "    transport const;\n    thermo hConst;\n    equationOfState perfectGas;\n"
-                "    specie specie;\n    energy sensibleEnthalpy;\n}"
+                f"    transport {transport};\n    thermo {thermo};\n    equationOfState {eos};\n"
+                f"    specie specie;\n    energy {energy_type};\n}}\n"
             )
         }
+        if p.get("buoyancy_enabled"):
+            gy = float(p.get("gravity_y_ms2", -9.81))
+            out["constant/g"] = (
+                "dimensions      [0 1 -2 0 0 0 0];\n"
+                f"value           (0 {gy:g} 0);\n"
+            )
+        fv_blocks: List[str] = []
+        if p.get("solidification_enabled"):
+            cu = float(p.get("mushy_zone_const", 1e5))
+            seg = str(p.get("segregation_rule", "Lever Rule"))
+            fv_blocks.append(
+                "solidificationMeltingSource1\n{\n"
+                "    type            solidificationMeltingSource;\n"
+                "    active          yes;\n    selectionMode   all;\n"
+                "    solidificationMeltingSourceCoeffs\n    {\n"
+                f"        Cu              {cu:g};\n"
+                f"        // segregation_rule: {seg}\n"
+                "        Tsol            820;\n        Tliq            900;\n"
+                "        L               390000;\n        rhoRef          2700;\n"
+                "        beta            2.3e-5;\n        q               0.001;\n    }\n}\n"
+            )
+        q_vol = float(p.get("volumetric_heat_source_w_m3", 0.0)) + float(p.get("internal_heat_gen_w_m3", 0.0))
+        if abs(q_vol) > 0.0:
+            fv_blocks.append(
+                "energyHeatSource\n{\n    type            semiImplicitSource;\n"
+                "    active          yes;\n    selectionMode   all;\n"
+                "    semiImplicitSourceCoeffs\n    {\n        volumeMode      specific;\n"
+                f"        injectionRateSuSp\n        {{\n            h   ({q_vol:g} 0);\n        }}\n    }}\n}}\n"
+            )
+        if fv_blocks:
+            out["system/fvOptions"] = "\n".join(fv_blocks)
+        return out
 
     def get_ui_schema(self) -> Dict[str, Any]:
-        return {
-            "module_id": "Energy",
-            "display_name": "Energy & Heat",
-            "ui_category": "thermal",
-            "description": self.description,
-            "variants": ["sensibleEnthalpy", "sensibleInternalEnergy"],
-            "default_variant": "sensibleEnthalpy",
-            "requires_modules": [],
-            "parameters": {
-                "t_ref_k": {
-                    "type": "float",
-                    "label": "Referenztemperatur",
-                    "description": "Thermische Referenztemperatur T_ref",
-                    "default": 298.15,
-                    "min": 0.0,
-                    "max": 5000.0,
-                    "unit_si": "K",
-                    "display_unit_default": "K",
-                },
-                "cht_coupling_mode": {
-                    "type": "select",
-                    "label": "CHT-Kopplungsmodus",
-                    "description": "Thermische Kopplung für Festkörperzonen",
-                    "options": ["none", "conjugate_heat_transfer"],
-                    "default": "none",
-                },
-            },
-        }
+        return get_module_ui_schema("Energy")
 
 
 class ViscousTurbulenceModule(BasePhysicsModule):
@@ -88,80 +153,99 @@ class ViscousTurbulenceModule(BasePhysicsModule):
         _ = case_dir
         variant = str(self.config.model_variant).strip()
         v_low = variant.lower()
+        p = self.config.parameters
         if v_low in ("laminar", "inviscid"):
             body = "simulationType laminar;\n"
-        elif v_low.startswith("les") or v_low.startswith("des") or v_low.startswith("iddes"):
+        elif v_low.startswith("les") or v_low.startswith("des") or v_low.startswith("iddes") or v_low == "sas":
             if "iddes" in v_low:
                 les_model = "SpalartAllmarasIDDES"
             elif "des" in v_low:
                 les_model = "SpalartAllmarasDES"
-            elif "smagorinsky" in v_low:
+            elif "smagorinsky" in v_low or str(p.get("les_subgrid_model", "")).lower() == "smagorinsky":
                 les_model = "Smagorinsky"
-            elif "keqn" in v_low:
+            elif "keqn" in v_low or "keqn" in str(p.get("les_subgrid_model", "")).lower():
                 les_model = "kEqn"
             elif "wale" in v_low:
                 les_model = "WALE"
             else:
                 les_model = variant[3:].strip() or "WALE"
+            coeffs = ""
+            if les_model == "WALE":
+                coeffs = f"\n    WALECoeffs\n    {{\n        Cw {float(p.get('les_cw', 0.325)):g};\n    }}"
+            elif les_model == "Smagorinsky":
+                coeffs = f"\n    SmagorinskyCoeffs\n    {{\n        Cs {float(p.get('les_cs', 0.1)):g};\n    }}"
+            elif "DES" in les_model:
+                coeffs = f"\n    {les_model}Coeffs\n    {{\n        CDES {float(p.get('des_cdes', 0.65)):g};\n    }}"
             body = (
                 f"simulationType  LES;\nLES\n{{\n    LESModel {les_model};\n"
-                "    turbulence on;\n    printCoeffs on;\n"
-                "    delta cubeRootVol;\n}"
+                f"    turbulence on;\n    printCoeffs on;\n    delta cubeRootVol;{coeffs}\n}}"
             )
         else:
-            ras_model = {
-                "k-omega sst": "kOmegaSST",
-                "k-epsilon": "kEpsilon",
-                "spalart-allmaras": "SpalartAllmaras",
-            }.get(v_low, variant)
+            if "transition sst" in v_low:
+                ras_model = "kOmegaSSTLM"
+            elif "k-kl-omega" in v_low:
+                ras_model = "kkLOmega"
+            elif "k-omega" in v_low or "sst" in v_low:
+                ras_model = "kOmegaSST"
+            elif "k-epsilon" in v_low:
+                sub = str(p.get("ke_variant", "Standard")).lower()
+                ras_model = "RNGkEpsilon" if sub == "rng" else ("realizableKE" if sub == "realizable" else "kEpsilon")
+            elif "spalart" in v_low:
+                ras_model = "SpalartAllmaras"
+            elif "reynolds stress" in v_low:
+                ras_model = "SSG"
+            else:
+                ras_model = variant
+
+            coeffs_block = ""
+            if ras_model in ("kOmegaSST", "kOmegaSSTLM"):
+                ak1 = 1.0 / max(float(p.get("tke_inner_prandtl", 1.176)), 1e-6)
+                ak2 = 1.0 / max(float(p.get("tke_outer_prandtl", 1.0)), 1e-6)
+                aw1 = 1.0 / max(float(p.get("sdr_inner_prandtl", 2.0)), 1e-6)
+                aw2 = 1.0 / max(float(p.get("sdr_outer_prandtl", 1.168)), 1e-6)
+                coeffs_block = (
+                    "\n    kOmegaSSTCoeffs\n    {\n"
+                    f"        alphaK1         {ak1:.6g};\n"
+                    f"        alphaK2         {ak2:.6g};\n"
+                    f"        alphaOmega1     {aw1:.6g};\n"
+                    f"        alphaOmega2     {aw2:.6g};\n"
+                    f"        beta1           {float(p.get('beta_i_inner', 0.075)):g};\n"
+                    f"        beta2           {float(p.get('beta_i_outer', 0.0828)):g};\n"
+                    f"        betaStar        {float(p.get('beta_star_inf', 0.09)):g};\n"
+                    f"        a1              {float(p.get('a1', 0.31)):g};\n"
+                    f"        c1              {float(p.get('prod_limiter_clip', 10.0)):g};\n"
+                    "    }"
+                )
+            elif ras_model in ("kEpsilon", "RNGkEpsilon", "realizableKE"):
+                coeffs_block = (
+                    f"\n    {ras_model}Coeffs\n    {{\n"
+                    f"        Cmu             {float(p.get('c_mu', 0.09)):g};\n"
+                    f"        C1              {float(p.get('c1_epsilon', 1.44)):g};\n"
+                    f"        C2              {float(p.get('c2_epsilon', 1.92)):g};\n"
+                    f"        sigmaK          {float(p.get('sigma_k_eps', 1.0)):g};\n"
+                    f"        sigmaEps        {float(p.get('sigma_eps', 1.3)):g};\n"
+                    "    }"
+                )
+            elif ras_model == "SpalartAllmaras":
+                coeffs_block = (
+                    "\n    SpalartAllmarasCoeffs\n    {\n"
+                    f"        Cb1             {float(p.get('sa_cb1', 0.1355)):g};\n"
+                    f"        Cb2             {float(p.get('sa_cb2', 0.622)):g};\n"
+                    f"        Cv1             {float(p.get('sa_cv1', 7.1)):g};\n"
+                    f"        sigmaNut        {float(p.get('sa_sigma', 0.6667)):g};\n"
+                    f"        Cw2             {float(p.get('sa_cw2', 0.3)):g};\n"
+                    f"        Cw3             {float(p.get('sa_cw3', 2.0)):g};\n"
+                    "    }"
+                )
+            prt = float(p.get("energy_prandtl", 0.85))
             body = (
                 f"simulationType RAS;\nRAS\n{{\n    RASModel {ras_model};\n"
-                "    turbulence on;\n    printCoeffs on;\n}"
+                f"    turbulence on;\n    printCoeffs on;\n    Prt {prt:g};{coeffs_block}\n}}"
             )
         return {"constant/turbulenceProperties": body}
 
     def get_ui_schema(self) -> Dict[str, Any]:
-        return {
-            "module_id": "Viscous",
-            "display_name": "Viscous & Turbulence",
-            "ui_category": "flow_turbulence",
-            "description": self.description,
-            "variants": ["Inviscid", "Laminar", "Spalart-Allmaras", "k-epsilon", "k-omega SST", "LES WALE"],
-            "default_variant": "k-omega SST",
-            "requires_modules": [],
-            "parameters": {
-                "turbulence_intensity": {
-                    "type": "float",
-                    "label": "Turbulenzintensität I",
-                    "description": "Freistrom-Turbulenzgrad am Einlass",
-                    "default": 0.05,
-                    "min": 0.001,
-                    "max": 0.50,
-                    "unit_si": "-",
-                    "display_unit_default": "%",
-                    "visible_if": {"variant_not_in": ["Inviscid", "Laminar"]},
-                },
-                "turbulent_length_scale_m": {
-                    "type": "float",
-                    "label": "Turbulentes Längenmaß L",
-                    "description": "Charakteristisches turbulentes Längenmaß",
-                    "default": 0.01,
-                    "min": 1e-6,
-                    "max": 10.0,
-                    "unit_si": "m",
-                    "display_unit_default": "m",
-                    "visible_if": {"variant_not_in": ["Inviscid", "Laminar"]},
-                },
-                "wall_treatment": {
-                    "type": "select",
-                    "label": "Wandbehandlung",
-                    "description": "Auflösung der laminaren Unterschicht vs. Wandfunktionen",
-                    "options": ["lowRe_yPlus1", "nutkWallFunction"],
-                    "default": "lowRe_yPlus1",
-                    "visible_if": {"variant_in": ["k-omega SST", "Spalart-Allmaras", "k-epsilon"]},
-                },
-            },
-        }
+        return get_module_ui_schema("Viscous")
 
 
 class MultiphaseModule(BasePhysicsModule):
@@ -188,33 +272,7 @@ class MultiphaseModule(BasePhysicsModule):
         }
 
     def get_ui_schema(self) -> Dict[str, Any]:
-        return {
-            "module_id": "Multiphase",
-            "display_name": "Multiphase",
-            "ui_category": "multiphase",
-            "description": self.description,
-            "variants": ["VoF_InterfaceTracking", "Eulerian_Eulerian"],
-            "default_variant": "VoF_InterfaceTracking",
-            "requires_modules": [],
-            "parameters": {
-                "surface_tension_n_m": {
-                    "type": "float",
-                    "label": "Oberflächenspannung sigma",
-                    "default": 0.0728,
-                    "unit_si": "N/m",
-                },
-                "primary_phase": {
-                    "type": "string",
-                    "label": "Primäre Phase",
-                    "default": "water",
-                },
-                "secondary_phase": {
-                    "type": "string",
-                    "label": "Sekundäre Phase",
-                    "default": "air",
-                },
-            },
-        }
+        return get_module_ui_schema("Multiphase")
 
 
 class SpeciesChemistryModule(BasePhysicsModule):
@@ -268,36 +326,7 @@ class SpeciesChemistryModule(BasePhysicsModule):
         return warnings
 
     def get_ui_schema(self) -> Dict[str, Any]:
-        return {
-            "module_id": "Species",
-            "display_name": "Species & Chemistry",
-            "ui_category": "reactions",
-            "description": self.description,
-            "variants": ["Finite-Rate / Eddy-Dissipation", "Surface Heterogeneous Kinetics / Generic Catalysis", "Inert Species Transport"],
-            "default_variant": "Finite-Rate / Eddy-Dissipation",
-            "requires_modules": ["Energy"],
-            "parameters": {
-                "species": {
-                    "type": "list",
-                    "label": "Speziesliste",
-                    "description": "Transportierte chemische Spezies",
-                    "default": ["O2", "N2"],
-                    "unit_si": "-",
-                },
-                "reactions_file": {
-                    "type": "string",
-                    "label": "Reaktionsmechanismus",
-                    "description": "Pfad zur Chemkin- / OpenFOAM-Reaktionsdatei",
-                    "default": "constant/reactions",
-                },
-                "reaction_model": {
-                    "type": "select",
-                    "label": "Reaktionskinetik",
-                    "options": ["laminarArrhenius", "eddyDissipationConcept", "partiallyStirredReactor", "surfaceHeterogeneousKinetics"],
-                    "default": "laminarArrhenius",
-                },
-            },
-        }
+        return get_module_ui_schema("Species")
 
 
 class DpmLagrangianModule(BasePhysicsModule):
@@ -323,6 +352,9 @@ class DpmLagrangianModule(BasePhysicsModule):
             )
         }
 
+    def get_ui_schema(self) -> Dict[str, Any]:
+        return get_module_ui_schema("DPM")
+
 
 class EulerianWallFilmModule(BasePhysicsModule):
     def __init__(self):
@@ -347,6 +379,9 @@ class EulerianWallFilmModule(BasePhysicsModule):
                 "    density 1000;\n}\n"
             )
         }
+
+    def get_ui_schema(self) -> Dict[str, Any]:
+        return get_module_ui_schema("EWF")
 
 
 class RadiationModule(BasePhysicsModule):
@@ -374,6 +409,9 @@ class RadiationModule(BasePhysicsModule):
             )
         }
 
+    def get_ui_schema(self) -> Dict[str, Any]:
+        return get_module_ui_schema("Radiation")
+
 
 class AcousticsModule(BasePhysicsModule):
     def __init__(self):
@@ -399,6 +437,9 @@ class AcousticsModule(BasePhysicsModule):
             )
         }
 
+    def get_ui_schema(self) -> Dict[str, Any]:
+        return get_module_ui_schema("Acoustics")
+
 
 class AblationModule(BasePhysicsModule):
     def __init__(self):
@@ -423,6 +464,9 @@ class AblationModule(BasePhysicsModule):
             )
         }
 
+    def get_ui_schema(self) -> Dict[str, Any]:
+        return get_module_ui_schema("Ablation")
+
 
 class BatteryThermalModule(BasePhysicsModule):
     def __init__(self):
@@ -446,6 +490,9 @@ class BatteryThermalModule(BasePhysicsModule):
                 "EquivalentCircuit2RCCoeffs\n{\n    nominalCapacityAh 5.0;\n    R0 0.015;\n    R1 0.010;\n    C1 1500;\n    R2 0.008;\n    C2 3000;\n}\n"
             )
         }
+
+    def get_ui_schema(self) -> Dict[str, Any]:
+        return get_module_ui_schema("Battery")
 
 
 class MhdPlasmaModule(BasePhysicsModule):
@@ -472,6 +519,9 @@ class MhdPlasmaModule(BasePhysicsModule):
             )
         }
 
+    def get_ui_schema(self) -> Dict[str, Any]:
+        return get_module_ui_schema("MHD")
+
 
 class PorousHexModule(BasePhysicsModule):
     def __init__(self):
@@ -496,6 +546,9 @@ class PorousHexModule(BasePhysicsModule):
             )
         }
 
+    def get_ui_schema(self) -> Dict[str, Any]:
+        return get_module_ui_schema("Porous")
+
 
 class ModuleRegistry:
     """Zentrale Schaltstelle für alle Physikmodule."""
@@ -519,14 +572,18 @@ class ModuleRegistry:
             MhdPlasmaModule(),
             PorousHexModule(),
             MonolithicFSIModule(),
+            *build_pro_modules(),
         ]
         for m in modules:
             self._modules[m.name] = m
 
     def _resolve_module_name(self, name: str) -> Optional[str]:
-        """Resolve an exact module key or declarative ModuleSpec alias to ``self._modules``."""
+        """Resolve an exact module key, alias, or declarative ModuleSpec alias to ``self._modules``."""
         if name in self._modules:
             return name
+        alias_target = _MODULE_ALIASES.get(name)
+        if alias_target is not None and alias_target in self._modules:
+            return alias_target
         spec_reg = get_module_spec_registry()
         if spec_reg.has(name):
             spec = spec_reg.get(name)
@@ -589,6 +646,11 @@ class ModuleRegistry:
         if module_id is not None:
             resolved = self._resolve_module_name(module_id)
             if resolved is not None:
+                if resolved == "Monolithic Eulerian FSI":
+                    return get_module_ui_schema("Structural")
                 return self._modules[resolved].get_ui_schema()
             raise KeyError(f"Module '{module_id}' not found in registry")
-        return [mod.get_ui_schema() for mod in self._modules.values()]
+        out: List[Dict[str, Any]] = []
+        for mod_key, mod in self._modules.items():
+            out.append(get_module_ui_schema("Structural") if mod_key == "Monolithic Eulerian FSI" else mod.get_ui_schema())
+        return out

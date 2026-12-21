@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import logging
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -590,6 +590,8 @@ class MultiphysicsOrchestrator:
         *,
         n_steps: int = 1,
         dt: float = 1e-3,
+        on_step: Optional[Callable[[int, int, Dict[str, Any], MultiphysicsStepReport], None]] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Runs a multi-step warm-started coupled sequence with NaN circuit breaker.
@@ -599,6 +601,9 @@ class MultiphysicsOrchestrator:
           patch_bcs: Boundary condition specifications for the flow solver.
           n_steps: Number of coupled steps to execute (>= 1).
           dt: Physical time increment between steps [s].
+          on_step: Optional callback invoked after each step with
+            `(step, n_steps, last_out, step_report)`.
+          should_cancel: Optional cancellation probe checked before each step.
           **kwargs: Initial fields forwarded to `run_coupled_step`.
 
         Returns:
@@ -612,6 +617,9 @@ class MultiphysicsOrchestrator:
         aborted = False
 
         for step in range(1, n_steps + 1):
+            if should_cancel is not None and should_cancel():
+                aborted = True
+                break
             last_out = self.run_coupled_step(
                 mesh,
                 patch_bcs,
@@ -621,6 +629,8 @@ class MultiphysicsOrchestrator:
             )
             rep: MultiphysicsStepReport = last_out["report"]
             step_reports.append(rep.to_dict())
+            if on_step is not None:
+                on_step(step, n_steps, last_out, rep)
             if not rep.all_finite:
                 logger.error("Non-finite field detected at coupled step %d; aborting sequence.", step)
                 aborted = True

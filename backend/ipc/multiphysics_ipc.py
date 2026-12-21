@@ -355,6 +355,10 @@ def run_multiphysics_job(
     *,
     case_mesh_loader: Optional[Callable[[str], Tuple[UnstructuredMesh, List[PatchBC]]]] = None,
     keep_shm_registry: Optional[Dict[str, Any]] = None,
+    on_step: Optional[Callable[[int, int, Dict[str, Any], Any], None]] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
+    write_results: bool = False,
+    write_time_dir: str = "1",
 ) -> Dict[str, Any]:
     """Executes a coupled Phase 3A-3G multiphysics job for JSON-RPC IPC.
 
@@ -388,6 +392,8 @@ def run_multiphysics_job(
         mesh, patch_bcs = _build_box_hex_mesh(4, 4, 2, 0.04, 0.04, 0.02)
 
     nc = int(mesh.num_cells)
+    if plan.shm_ring_name:
+        plan.shm_payload_bytes = max(int(plan.shm_payload_bytes), nc * 48 + 8192)
     step_kwargs: Dict[str, Any] = {}
     if plan.vof_cfg is not None:
         xc = mesh.cell_centres[:, 0]
@@ -411,7 +417,13 @@ def run_multiphysics_job(
         orch = MultiphysicsOrchestrator(plan)
         try:
             seq = orch.run_coupled_sequence(
-                mesh, patch_bcs, n_steps=n_steps, dt=dt_seq, **step_kwargs
+                mesh,
+                patch_bcs,
+                n_steps=n_steps,
+                dt=dt_seq,
+                on_step=on_step,
+                should_cancel=should_cancel,
+                **step_kwargs,
             )
             keep_shm_registry[run_id] = orch
         except Exception:
@@ -420,10 +432,35 @@ def run_multiphysics_job(
     else:
         with MultiphysicsOrchestrator(plan) as orch:
             seq = orch.run_coupled_sequence(
-                mesh, patch_bcs, n_steps=n_steps, dt=dt_seq, **step_kwargs
+                mesh,
+                patch_bcs,
+                n_steps=n_steps,
+                dt=dt_seq,
+                on_step=on_step,
+                should_cancel=should_cancel,
+                **step_kwargs,
             )
 
-    last_report = seq["step_reports"][-1]
+    written_fields: List[str] = []
+    final_fields = seq.get("fields") or {}
+    if write_results and case_dir and final_fields:
+        from backend.core._case_ext import write_native_results_to_openfoam
+
+        p_names = [pb.name for pb in patch_bcs] or ["wall"]
+        solver_name = str(params.get("solver_name", ""))
+        written_fields = write_native_results_to_openfoam(
+            Path(case_dir),
+            str(write_time_dir),
+            final_fields.get("u"),
+            final_fields.get("p"),
+            final_fields.get("t"),
+            p_names,
+            is_compressible=any(
+                k in solver_name.lower() for k in ("cht", "rho", "reacting", "buoyant")
+            ),
+        )
+
+    last_report = seq["step_reports"][-1] if seq["step_reports"] else {"active_modules": []}
     return {
         "run_id": run_id,
         "status": "aborted" if seq["aborted"] else "completed",
@@ -433,6 +470,7 @@ def run_multiphysics_job(
         "active_modules": last_report["active_modules"],
         "report": last_report,
         "step_reports": seq["step_reports"],
+        "written_fields": written_fields,
         "port_hamiltonian_audit": audit_all_port_hamiltonian_contracts(),
         "preflight_warnings": preflight_warnings,
     }

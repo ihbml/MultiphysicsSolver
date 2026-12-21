@@ -42,6 +42,7 @@ class JobRecord:
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     progress: float = 0.0
+    latest_residuals: Optional[Dict[str, Any]] = None
     result: Optional[Any] = None
     error: Optional[str] = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -56,7 +57,7 @@ class JobRecord:
         return self.cancel_event.is_set()
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "job_id": self.job_id,
             "command": self.command,
             "status": self.status.value,
@@ -68,6 +69,9 @@ class JobRecord:
             "error": self.error,
             "isolated": self.isolated,
         }
+        if self.latest_residuals is not None:
+            payload["latest_residuals"] = dict(self.latest_residuals)
+        return payload
 
 
 def _get_process_rss_mb(pid: Optional[int]) -> Optional[float]:

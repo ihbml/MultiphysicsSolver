@@ -190,6 +190,7 @@ class AsyncCheckpointWriter:
         zlib_level: int = 1,
         sync_fsync: bool = False,
         block_timeout_s: Optional[float] = 30.0,
+        retain_last_k: int = 0,
     ) -> None:
         if max_queue_size <= 0:
             raise ValueError(f"max_queue_size must be positive, got {max_queue_size}")
@@ -197,6 +198,8 @@ class AsyncCheckpointWriter:
             raise ValueError(f"Invalid backpressure policy: {backpressure!r}")
         if not (0 <= zlib_level <= 9):
             raise ValueError(f"zlib_level must be in [0, 9], got {zlib_level}")
+        if int(retain_last_k) < 0:
+            raise ValueError(f"retain_last_k must be >= 0, got {retain_last_k}")
 
         self._dir = Path(checkpoint_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
@@ -206,6 +209,7 @@ class AsyncCheckpointWriter:
         self._zlib_level = int(zlib_level)
         self._sync_fsync = bool(sync_fsync)
         self._block_timeout_s = block_timeout_s
+        self._retain_last_k = int(retain_last_k)
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -317,6 +321,14 @@ class AsyncCheckpointWriter:
                 entry["filename"] = filename
                 entry["written_at_epoch_s"] = time.time()
                 self._index_entries.append(entry)
+                while self._retain_last_k > 0 and len(self._index_entries) > self._retain_last_k:
+                    evicted = self._index_entries.pop(0)
+                    evicted_name = str(evicted.get("filename", ""))
+                    if evicted_name:
+                        try:
+                            (self._dir / evicted_name).unlink()
+                        except OSError:
+                            pass
                 index_bytes = json.dumps({
                     "format": "mphys.checkpoint_index.v1",
                     "vtkhdf_compatible": True,

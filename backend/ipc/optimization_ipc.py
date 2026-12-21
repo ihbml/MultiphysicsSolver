@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from backend.ipc.results_compare_handlers import load_case_mesh_and_bcs
 from backend.ipc.telemetry import IterationEvent
 from backend.meshing.difvm_topology import compute_difvm_topology
 from backend.meshing.models import CellType, UnstructuredMesh
@@ -228,7 +229,11 @@ def run_optimization_job(
     if mode not in valid_modes:
         raise ValueError(f"Unsupported optimization mode {mode!r}; expected one of {sorted(valid_modes)}")
 
-    mesh, patches = _build_duct_from_params(dict(params.get("mesh", {})))
+    case_dir_raw = params.get("case_dir")
+    if case_dir_raw and (Path(case_dir_raw) / "constant" / "polyMesh").exists():
+        mesh, patches = load_case_mesh_and_bcs(str(case_dir_raw), params.get("patch_bcs"))
+    else:
+        mesh, patches = _build_duct_from_params(dict(params.get("mesh", {})))
     phys = dict(params.get("physics", {}))
     cfg = BrinkmanOptConfig(
         rho=float(phys.get("rho", 1.0)),
@@ -271,10 +276,12 @@ def run_optimization_job(
 
     if mode in ("topopt_gcmma", "robust_3field"):
         cc = np.asarray(mesh.cell_centres, dtype=np.float64)
-        lx = float(np.max(mesh.points[:, 0]))
+        x_min = float(np.min(mesh.points[:, 0]))
+        x_max = float(np.max(mesh.points[:, 0]))
+        x_span = max(x_max - x_min, 1e-12)
         mask = np.zeros(mesh.num_cells, dtype=np.int32)
-        mask[cc[:, 0] < 0.2 * lx] = 1
-        mask[cc[:, 0] > 0.8 * lx] = 1
+        mask[cc[:, 0] < x_min + 0.2 * x_span] = 1
+        mask[cc[:, 0] > x_max - 0.2 * x_span] = 1
         mapping = SimpHelmholtzMapping(mesh, r_filter=0.06, beta=2.0, eta=0.5, non_design_mask=mask)
         if mode == "topopt_gcmma":
             ev_obj: Any = ThermoFluidBrinkmanEvaluator(mesh, patches, mapping, cfg, vol_frac_max=0.65, non_design_mask=mask)
@@ -287,7 +294,16 @@ def run_optimization_job(
         x_opt, f_opt, g_opt, converged = res.x_opt, float(res.f_opt), res.g_opt, bool(res.converged)
         fwd_evals, adj_evals = int(res.total_forward_evals), int(res.total_adjoint_evals)
         for h in res.history:
-            _emit(h.outer_iter + 1, {"f_norm": h.f_norm, "f_raw": h.f_raw}, {"g_max": h.g_max, "m_nd_pct": h.m_nd_pct})
+            _emit(
+                h.outer_iter + 1,
+                {"f_norm": h.f_norm, "f_raw": h.f_raw},
+                {
+                    "g_max": h.g_max,
+                    "m_nd_pct": h.m_nd_pct,
+                    "objective_1": float(h.f_raw),
+                    "objective_2": float(h.g_max),
+                },
+            )
         metrics = {"outer_iters": res.outer_iters, "f_raw_final": float(res.history[-1].f_raw) if res.history else f_opt}
         fields_to_save["gamma_opt"] = x_opt
 
@@ -301,7 +317,8 @@ def run_optimization_job(
             res_s = SlsqpDriver(max_iters=max_iters, ftol=1e-6).optimize(base_ev, x0, xmin, xmax)
             x_opt, f_opt, g_opt, converged = res_s.x_opt, float(res_s.f_opt), res_s.g_opt, bool(res_s.converged)
             fwd_evals, adj_evals = int(res_s.total_forward_evals), int(res_s.total_adjoint_evals)
-            _emit(1, {"f_norm": f_opt}, {"outer_iters": res_s.outer_iters})
+            g_max_ev = float(np.max(g_opt)) if np.asarray(g_opt).size > 0 else 0.0
+            _emit(1, {"f_norm": f_opt}, {"outer_iters": res_s.outer_iters, "objective_1": float(f_opt), "objective_2": g_max_ev})
             metrics = {"outer_iters": res_s.outer_iters}
         elif mode == "global_hybrid":
             strategy = str(params.get("global_strategy", "lhs"))
@@ -314,7 +331,8 @@ def run_optimization_job(
             res_g = drv.optimize(base_ev, xmin, xmax, x0=x0)
             x_opt, f_opt, g_opt, converged = res_g.x_opt, float(res_g.f_opt), res_g.g_opt, bool(res_g.converged)
             fwd_evals, adj_evals = int(res_g.total_forward_evals), int(res_g.total_adjoint_evals)
-            _emit(1, {"f_norm": f_opt}, {"strategy": strategy, "handoffs": len(res_g.handoff_candidates)})
+            g_max_ev = float(np.max(g_opt)) if np.asarray(g_opt).size > 0 else 0.0
+            _emit(1, {"f_norm": f_opt}, {"strategy": strategy, "handoffs": len(res_g.handoff_candidates), "objective_1": float(f_opt), "objective_2": g_max_ev})
             metrics = {"strategy": strategy, "handoffs": len(res_g.handoff_candidates), "global_best_f": float(res_g.global_best.f)}
         else:
             unc = [
@@ -325,16 +343,19 @@ def run_optimization_job(
             res_f = SlsqpDriver(max_iters=max_iters, ftol=1e-6).optimize(fosm_ev, x0, xmin, xmax)
             x_opt, f_opt, g_opt, converged = res_f.x_opt, float(res_f.f_opt), res_f.g_opt, bool(res_f.converged)
             fwd_evals, adj_evals = int(fosm_ev.forward_evals), int(fosm_ev.adjoint_evals)
-            _emit(1, {"f_norm": f_opt}, {"adjoints_last_eval": fosm_ev.adjoints_last_eval})
+            g_max_ev = float(np.max(g_opt)) if np.asarray(g_opt).size > 0 else 0.0
+            _emit(1, {"f_norm": f_opt}, {"adjoints_last_eval": fosm_ev.adjoints_last_eval, "objective_1": float(f_opt), "objective_2": g_max_ev})
             metrics = {"adjoints_last_eval": fosm_ev.adjoints_last_eval, "outer_iters": res_f.outer_iters}
         fields_to_save["verts_opt"] = ffd.forward(x_opt)
 
     else:  # body_fitted_bridge
         cc = np.asarray(mesh.cell_centres, dtype=np.float64)
-        ly = float(np.max(mesh.points[:, 1]))
-        lx = float(np.max(mesh.points[:, 0]))
-        half_w = 0.36 * ly - 0.10 * ly * np.sin(np.pi * cc[:, 0] / max(lx, 1e-12))
-        gamma = 1.0 / (1.0 + np.exp(16.0 * (np.abs(cc[:, 1] - 0.5 * ly) - half_w)))
+        x_min, x_max = float(np.min(mesh.points[:, 0])), float(np.max(mesh.points[:, 0]))
+        y_min, y_max = float(np.min(mesh.points[:, 1])), float(np.max(mesh.points[:, 1]))
+        lx = max(x_max - x_min, 1e-12)
+        ly = max(y_max - y_min, 1e-12)
+        half_w = 0.36 * ly - 0.10 * ly * np.sin(np.pi * (cc[:, 0] - x_min) / lx)
+        gamma = 1.0 / (1.0 + np.exp(16.0 * (np.abs(cc[:, 1] - (y_min + 0.5 * ly)) - half_w)))
         bridge = TopOptBodyFittedBridge()
         br = bridge.extract_body_fitted_mesh(mesh, gamma, patches, iso_level=0.5, snap_iters=4)
         opt_res, pol_mesh, dp_init, dp_final = bridge.finish_with_stage2_shape_opt(
@@ -342,7 +363,15 @@ def run_optimization_job(
         )
         x_opt, f_opt, g_opt, converged = opt_res.x_opt, float(opt_res.f_opt), opt_res.g_opt, bool(opt_res.converged)
         fwd_evals, adj_evals = int(opt_res.total_forward_evals), int(opt_res.total_adjoint_evals)
-        _emit(1, {"dp_init": dp_init, "dp_final": dp_final}, {"extracted_cells": int(pol_mesh.num_cells)})
+        _emit(
+            1,
+            {"dp_init": dp_init, "dp_final": dp_final},
+            {
+                "extracted_cells": int(pol_mesh.num_cells),
+                "objective_1": float(dp_final),
+                "objective_2": float(br.mean_abs_psi_after),
+            },
+        )
         metrics = {
             "extracted_cells": int(pol_mesh.num_cells),
             "dp_init_pa": dp_init,
