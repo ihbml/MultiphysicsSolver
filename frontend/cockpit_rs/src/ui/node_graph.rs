@@ -14,21 +14,30 @@ use crate::state::workflow_graph::{
 use crate::state::CockpitState;
 use crate::ui::node_inspector::draw_inspector_pane;
 use crate::ui::theme::{
-    matte_toggle, ACID_LIME, ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, CRIMSON_RED,
-    ELECTRIC_BLUE, ELECTRIC_BLUE_TINT, ELECTRIC_VIOLET, ELEVATED, EMERALD_OK, HAIRLINE, OBSIDIAN,
-    ROSE_RED, TEXT_MUTED, TEXT_PRIMARY, VIBRANT_PINK,
+    current_tokens, matte_toggle, ThemeTokens, ACID_LIME, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE,
+    ELECTRIC_BLUE_TINT, ELECTRIC_VIOLET, EMERALD_OK, ROSE_RED, VIBRANT_PINK,
 };
 
 const GRID_STEP: f32 = 22.0_f32;
-const GRID_COLOR: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x26);
 const NODE_HEADER_H: f32 = 18.0_f32;
 const PORT_RADIUS: f32 = 3.5_f32;
 const DESIGN_GRAPH_SPAN_X: f32 = 1005.0_f32;
+
+fn blend_color(base: Color32, accent: Color32, t: f32) -> Color32 {
+    let k = t.clamp(0.0_f32, 1.0_f32);
+    let inv = 1.0_f32 - k;
+    Color32::from_rgb(
+        (base.r() as f32 * inv + accent.r() as f32 * k).round() as u8,
+        (base.g() as f32 * inv + accent.g() as f32 * k).round() as u8,
+        (base.b() as f32 * inv + accent.b() as f32 * k).round() as u8,
+    )
+}
 
 pub fn draw_workflow_graph_drawer(ctx: &egui::Context, state: &mut CockpitState) {
     if state.zen_mode || !state.show_graph_drawer {
         return;
     }
+    let tokens = current_tokens(ctx);
 
     egui::TopBottomPanel::bottom("cfd_workflow_graph_drawer")
         .resizable(true)
@@ -36,8 +45,8 @@ pub fn draw_workflow_graph_drawer(ctx: &egui::Context, state: &mut CockpitState)
         .height_range(160.0_f32..=360.0_f32)
         .frame(
             egui::Frame::new()
-                .fill(OBSIDIAN)
-                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .fill(tokens.canvas)
+                .stroke(Stroke::new(1.0_f32, tokens.hairline))
                 .inner_margin(egui::Margin::ZERO),
         )
         .show(ctx, |ui| {
@@ -52,12 +61,12 @@ pub fn draw_workflow_graph_drawer(ctx: &egui::Context, state: &mut CockpitState)
                     Pos2::new(split_x + 0.5_f32, full_rect.top()),
                     Pos2::new(split_x + 0.5_f32, full_rect.bottom()),
                 ],
-                Stroke::new(1.0_f32, HAIRLINE),
+                Stroke::new(1.0_f32, tokens.hairline),
             );
 
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                 ui.set_clip_rect(left_rect);
-                draw_graph_pane(ui, state, left_rect);
+                draw_graph_pane(ui, state, left_rect, tokens);
             });
 
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(right_rect), |ui| {
@@ -67,7 +76,7 @@ pub fn draw_workflow_graph_drawer(ctx: &egui::Context, state: &mut CockpitState)
         });
 }
 
-fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect) {
+fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect, tokens: ThemeTokens) {
     let header_h = 26.0_f32;
     let header_rect =
         Rect::from_min_max(pane_rect.min, Pos2::new(pane_rect.right(), pane_rect.top() + header_h));
@@ -79,7 +88,7 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
             Pos2::new(header_rect.left(), header_rect.bottom() - 0.5_f32),
             Pos2::new(header_rect.right(), header_rect.bottom() - 0.5_f32),
         ],
-        Stroke::new(1.0_f32, HAIRLINE),
+        Stroke::new(1.0_f32, tokens.hairline),
     );
 
     let inner_header = header_rect.shrink2(Vec2::new(8.0_f32, 2.0_f32));
@@ -89,17 +98,17 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
                 RichText::new("Multiphysics Coupling Graph")
                     .strong()
                     .size(11.5_f32)
-                    .color(TEXT_PRIMARY),
+                    .color(tokens.text_primary),
             );
             ui.add_space(6.0_f32);
 
             let add_btn = egui::Button::new(
                 RichText::new("+ Add Node")
                     .size(10.5_f32)
-                    .color(TEXT_PRIMARY),
+                    .color(tokens.text_primary),
             )
-            .fill(ELEVATED)
-            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .fill(tokens.elevated)
+            .stroke(Stroke::new(1.0_f32, tokens.hairline))
             .corner_radius(CornerRadius::same(2));
             if ui.add(add_btn).clicked() {
                 state.command_palette_open = true;
@@ -129,7 +138,7 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
                 };
 
                 egui::Frame::new()
-                    .fill(ACTIVE_PILL)
+                    .fill(tokens.active_pill)
                     .stroke(Stroke::new(1.0_f32, pill_col.gamma_multiply(0.55_f32)))
                     .corner_radius(CornerRadius::same(2))
                     .inner_margin(egui::Margin::symmetric(6, 1))
@@ -155,8 +164,8 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
     });
 
     let painter = ui.painter_at(canvas_rect);
-    painter.rect_filled(canvas_rect, CornerRadius::ZERO, OBSIDIAN);
-    draw_subtle_grid(&painter, canvas_rect, state.graph.pan);
+    painter.rect_filled(canvas_rect, CornerRadius::ZERO, tokens.canvas);
+    draw_subtle_grid(&painter, canvas_rect, state.graph.pan, blend_color(tokens.canvas, tokens.hairline, 0.45_f32));
 
     if ui.rect_contains_pointer(canvas_rect) {
         let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
@@ -267,7 +276,7 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
             1.6_f32
         };
         if is_preview {
-            draw_dashed_bezier(&painter, *pts, Stroke::new(1.3_f32, TEXT_MUTED.gamma_multiply(0.8_f32)));
+            draw_dashed_bezier(&painter, *pts, Stroke::new(1.3_f32, tokens.text_muted.gamma_multiply(0.8_f32)));
         } else {
             if is_selected || !edge.valid {
                 painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
@@ -317,13 +326,15 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
     let mut node_moves: Vec<(String, [f32; 2])> = Vec::new();
     let mut remove_module_id: Option<String> = None;
 
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
     for node in &state.graph.nodes {
         let Some(&rect) = node_rects.get(&node.id) else {
             continue;
         };
         let is_selected = matches!(&state.graph.selection, GraphSelection::Node(id) if id == &node.id);
+        let is_hovered = pointer_pos.is_some_and(|p| rect.contains(p));
         let is_opt_stub = matches!(node.kind, GraphNodeKind::OptimizationLoop);
-        draw_node_card(&painter, node, rect, zoom, is_selected, is_opt_stub);
+        draw_node_card(&painter, node, rect, zoom, is_selected, is_hovered, is_opt_stub, tokens);
 
         let node_resp = ui.interact(
             rect,
@@ -363,7 +374,7 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
             let close_resp = ui
                 .interact(close_rect, ui.id().with(("graph_rm", mod_id)), egui::Sense::click())
                 .on_hover_text("Remove physics block");
-            let (_, header_fg) = header_palette(&node.accent_category);
+            let (_, _, header_fg) = header_palette(&node.accent_category, tokens);
             if close_resp.hovered() {
                 painter.rect_filled(
                     close_rect,
@@ -407,8 +418,8 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(ELEVATED)
-                    .stroke(Stroke::new(1.0_f32, ACTIVE_BORDER))
+                    .fill(tokens.elevated)
+                    .stroke(Stroke::new(1.0_f32, tokens.active_border))
                     .corner_radius(CornerRadius::same(2))
                     .inner_margin(egui::Margin::same(4))
                     .show(ui, |ui| {
@@ -442,8 +453,8 @@ fn draw_graph_pane(ui: &mut egui::Ui, state: &mut CockpitState, pane_rect: Rect)
     });
 }
 
-fn draw_subtle_grid(painter: &egui::Painter, rect: Rect, pan: [f32; 2]) {
-    let stroke = Stroke::new(1.0_f32, GRID_COLOR);
+fn draw_subtle_grid(painter: &egui::Painter, rect: Rect, pan: [f32; 2], grid_color: Color32) {
+    let stroke = Stroke::new(1.0_f32, grid_color);
     let ox = pan[0].rem_euclid(GRID_STEP);
     let oy = pan[1].rem_euclid(GRID_STEP);
 
@@ -465,41 +476,45 @@ fn draw_subtle_grid(painter: &egui::Painter, rect: Rect, pan: [f32; 2]) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_node_card(
     painter: &egui::Painter,
     node: &GraphNode,
     rect: Rect,
     zoom: f32,
     is_selected: bool,
+    is_hovered: bool,
     is_opt_stub: bool,
+    tokens: ThemeTokens,
 ) {
     let radius = CornerRadius::same(2);
-    let (header_bg, header_fg) = header_palette(&node.accent_category);
+    let (accent, header_bg, header_fg) = header_palette(&node.accent_category, tokens);
     let header_h = NODE_HEADER_H * zoom;
     let header_rect =
         Rect::from_min_max(rect.min, Pos2::new(rect.right(), (rect.top() + header_h).min(rect.bottom())));
 
-    painter.rect_filled(rect, radius, CARBON);
+    painter.rect_filled(rect, radius, tokens.panel);
+    painter.rect_filled(header_rect, CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 }, header_bg);
     painter.rect_filled(
-        header_rect,
-        CornerRadius {
-            nw: 2,
-            ne: 2,
-            sw: 0,
-            se: 0,
-        },
-        header_bg,
+        Rect::from_min_max(rect.min, Pos2::new(rect.right(), (rect.top() + 2.0_f32).min(header_rect.bottom()))),
+        CornerRadius { nw: 2, ne: 2, sw: 0, se: 0 },
+        accent,
+    );
+    painter.rect_filled(
+        Rect::from_min_max(rect.min, Pos2::new(rect.left() + 3.0_f32, header_rect.bottom())),
+        CornerRadius::ZERO,
+        accent,
     );
 
-    let border_col = if is_selected {
-        ELECTRIC_BLUE_TINT
+    let border_col = if is_selected || is_hovered {
+        accent
     } else if is_opt_stub {
-        ACTIVE_BORDER
+        tokens.active_border
     } else {
-        HAIRLINE
+        accent.gamma_multiply(0.55_f32)
     };
-    let border_w = if is_selected { 1.5_f32 } else { 1.0_f32 };
-    if is_opt_stub && !is_selected {
+    let border_w = if is_selected { 1.6_f32 } else if is_hovered { 1.3_f32 } else { 1.0_f32 };
+    if is_opt_stub && !is_selected && !is_hovered {
         draw_dashed_rect(painter, rect, Stroke::new(border_w, border_col));
     } else {
         painter.rect_stroke(rect, radius, Stroke::new(border_w, border_col), StrokeKind::Inside);
@@ -508,11 +523,11 @@ fn draw_node_card(
     let is_physics = matches!(node.kind, GraphNodeKind::PhysicsModule(_));
     let title_right_pad = if is_physics { 18.0_f32 * zoom } else { 6.0_f32 * zoom };
     let title_clip = Rect::from_min_max(
-        Pos2::new(header_rect.left() + 6.0_f32 * zoom, header_rect.top()),
+        Pos2::new(header_rect.left() + 7.0_f32 * zoom, header_rect.top()),
         Pos2::new((header_rect.right() - title_right_pad).max(header_rect.left() + 12.0_f32), header_rect.bottom()),
     );
     painter.with_clip_rect(title_clip).text(
-        Pos2::new(header_rect.left() + 6.0_f32 * zoom, header_rect.center().y),
+        Pos2::new(header_rect.left() + 7.0_f32 * zoom, header_rect.center().y + 0.5_f32),
         egui::Align2::LEFT_CENTER,
         &node.title,
         FontId::proportional((10.5_f32 * zoom).max(8.5_f32)),
@@ -529,7 +544,7 @@ fn draw_node_card(
             egui::Align2::CENTER_CENTER,
             &node.subtitle,
             FontId::monospace((8.3_f32 * zoom).max(6.8_f32)),
-            TEXT_MUTED,
+            tokens.text_muted,
         );
     } else if node.in_ports.is_empty() && node.out_ports.len() == 1 && body_rect.height() >= 24.0_f32 * zoom {
         painter.with_clip_rect(sub_clip).text(
@@ -537,7 +552,7 @@ fn draw_node_card(
             egui::Align2::LEFT_CENTER,
             &node.subtitle,
             FontId::monospace((8.5_f32 * zoom).max(7.0_f32)),
-            TEXT_MUTED,
+            tokens.text_muted,
         );
     } else if node.in_ports.len() <= 1 && node.out_ports.len() <= 1 {
         let sub_y = if body_rect.height() >= 24.0_f32 * zoom {
@@ -550,7 +565,7 @@ fn draw_node_card(
             egui::Align2::CENTER_CENTER,
             &node.subtitle,
             FontId::monospace((8.5_f32 * zoom).max(7.0_f32)),
-            TEXT_MUTED,
+            tokens.text_muted,
         );
     }
 
@@ -558,14 +573,14 @@ fn draw_node_card(
         let p = port_position(node, rect, true, idx, node.in_ports.len(), zoom);
         let col = port_color(port);
         painter.circle_filled(p, PORT_RADIUS * zoom.max(0.75_f32), col);
-        painter.circle_stroke(p, PORT_RADIUS * zoom.max(0.75_f32), Stroke::new(1.0_f32, OBSIDIAN));
+        painter.circle_stroke(p, PORT_RADIUS * zoom.max(0.75_f32), Stroke::new(1.0_f32, tokens.canvas));
         if body_rect.height() >= 24.0_f32 * zoom || node.in_ports.len() > 1 {
             painter.with_clip_rect(body_rect).text(
                 Pos2::new(p.x + 6.5_f32 * zoom, p.y),
                 egui::Align2::LEFT_CENTER,
                 port.label(),
                 label_font.clone(),
-                TEXT_MUTED,
+                tokens.text_muted,
             );
         }
     }
@@ -574,14 +589,14 @@ fn draw_node_card(
         let p = port_position(node, rect, false, idx, node.out_ports.len(), zoom);
         let col = port_color(port);
         painter.circle_filled(p, PORT_RADIUS * zoom.max(0.75_f32), col);
-        painter.circle_stroke(p, PORT_RADIUS * zoom.max(0.75_f32), Stroke::new(1.0_f32, OBSIDIAN));
+        painter.circle_stroke(p, PORT_RADIUS * zoom.max(0.75_f32), Stroke::new(1.0_f32, tokens.canvas));
         if body_rect.height() >= 24.0_f32 * zoom || !matches!(node.kind, GraphNodeKind::PhysicsModule(_)) {
             painter.with_clip_rect(body_rect).text(
                 Pos2::new(p.x - 6.5_f32 * zoom, p.y),
                 egui::Align2::RIGHT_CENTER,
                 port.label(),
                 label_font.clone(),
-                TEXT_PRIMARY.gamma_multiply(0.85_f32),
+                tokens.text_primary.gamma_multiply(0.88_f32),
             );
         }
     }
@@ -593,7 +608,7 @@ fn draw_node_card(
         } else if badge.contains("Check") {
             AMBER_GOLD
         } else {
-            TEXT_MUTED
+            tokens.text_muted
         };
         let badge_pos = Pos2::new(rect.right() - 5.0_f32 * zoom, rect.bottom() - 2.0_f32 * zoom);
         if body_rect.height() >= 28.0_f32 * zoom && badge.contains("No Energy") {
@@ -658,19 +673,22 @@ fn port_position(
     )
 }
 
-fn header_palette(accent_category: &str) -> (Color32, Color32) {
-    match accent_category {
-        "cad" => (ELECTRIC_BLUE, Color32::WHITE),
-        "mesh" => (ACID_LIME, OBSIDIAN),
-        "energy" => (AMBER_GOLD, OBSIDIAN),
-        "radiation" => (ROSE_RED, Color32::WHITE),
-        "species" => (Color32::from_rgb(0xA5, 0x46, 0x7C), Color32::WHITE),
-        "solver" => (ELECTRIC_VIOLET, Color32::WHITE),
-        "mhd" => (Color32::from_rgb(0x3B, 0x4C, 0x8A), Color32::WHITE),
-        "shm" => (Color32::from_rgb(0x2B, 0x30, 0x3D), TEXT_PRIMARY),
-        "opt" => (Color32::from_rgb(0x23, 0x27, 0x33), TEXT_MUTED),
-        _ => (Color32::from_rgb(0x58, 0x61, 0x73), TEXT_PRIMARY),
-    }
+fn header_palette(accent_category: &str, tokens: ThemeTokens) -> (Color32, Color32, Color32) {
+    let accent = match accent_category {
+        "cad" => ELECTRIC_BLUE,
+        "mesh" => ACID_LIME,
+        "energy" => AMBER_GOLD,
+        "radiation" => ROSE_RED,
+        "species" => Color32::from_rgb(0xA5, 0x46, 0x7C),
+        "solver" => ELECTRIC_VIOLET,
+        "mhd" => Color32::from_rgb(0x5B, 0x74, 0xD6),
+        "shm" => Color32::from_rgb(0x5C, 0x67, 0x80),
+        "opt" => tokens.active_border,
+        _ => Color32::from_rgb(0x6D, 0x78, 0x8E),
+    };
+    let bg = blend_color(tokens.panel, accent, 0.24_f32);
+    let fg = if accent_category == "opt" { tokens.text_muted } else { tokens.text_primary };
+    (accent, bg, fg)
 }
 
 fn port_color(port: PortType) -> Color32 {

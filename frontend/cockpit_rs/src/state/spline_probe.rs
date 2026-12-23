@@ -11,6 +11,7 @@ use crate::io::SurfaceRenderData;
 use crate::render::camera::camera_relative_f32;
 use crate::render::raycast::{project_point_to_surface, SurfaceHit};
 use crate::render::volume_grid::VolumeGrid3D;
+use crate::state::post_state::detect_dominant_axis;
 use crate::state::spline_probe_eval::{
     analytic_bl_temp, analytic_pressure_and_cp, analytic_tau_w, analytic_u_inf,
     central_or_onesided_diff, solve_spalding_uplus,
@@ -283,17 +284,41 @@ fn make_control_point_from_hit(hit: &SurfaceHit, patch_name: String) -> ProbeCon
     }
 }
 
+fn blade_axis_order(surf: &SurfaceRenderData) -> (usize, usize, usize) {
+    let span = detect_dominant_axis(surf.aabb_min, surf.aabb_max);
+    let spans = [
+        (surf.aabb_max[0] - surf.aabb_min[0]).abs(),
+        (surf.aabb_max[1] - surf.aabb_min[1]).abs(),
+        (surf.aabb_max[2] - surf.aabb_min[2]).abs(),
+    ];
+    let (a, b) = ((span + 1) % 3, (span + 2) % 3);
+    let (chord, thick) = if span == 1 && spans[0] >= spans[2] {
+        (0, 2)
+    } else if spans[a] >= spans[b] {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    (span, chord, thick)
+}
+
 fn build_chord_spline_probe(id: u32, surf: &SurfaceRenderData, grid: Option<&VolumeGrid3D>) -> EngineeringProbe {
     let diag = surface_diag(surf);
-    let mid_y = 0.5_f64 * (surf.aabb_min[1] + surf.aabb_max[1]);
-    let x0 = surf.aabb_min[0];
-    let hx = (surf.aabb_max[0] - surf.aabb_min[0]).max(1.0e-5_f64);
-    let z_hi = surf.aabb_max[2] + 0.05_f64 * diag;
+    let (span_ax, chord_ax, thick_ax) = blade_axis_order(surf);
+    let mid_span = 0.5_f64 * (surf.aabb_min[span_ax] + surf.aabb_max[span_ax]);
+    let c0 = surf.aabb_min[chord_ax];
+    let hc = (surf.aabb_max[chord_ax] - surf.aabb_min[chord_ax]).max(1.0e-5_f64);
+    let thick_hi = surf.aabb_max[thick_ax] + 0.17_f64 * diag;
     let origin = surface_midpoint(surf);
+    let mut fallback_n = [0.0_f32; 3];
+    fallback_n[thick_ax] = 1.0_f32;
 
     let mut cps = Vec::with_capacity(4);
     for frac in [0.06_f64, 0.34_f64, 0.64_f64, 0.92_f64] {
-        let seed = [x0 + frac * hx, mid_y, z_hi + 0.12_f64 * diag];
+        let mut seed = [0.0_f64; 3];
+        seed[chord_ax] = c0 + frac * hc;
+        seed[span_ax] = mid_span;
+        seed[thick_ax] = thick_hi;
         if let Some(hit) = project_point_to_surface(seed, surf, None) {
             let name = resolve_patch_name(surf, hit.patch_id);
             cps.push(make_control_point_from_hit(&hit, name));
@@ -301,7 +326,7 @@ fn build_chord_spline_probe(id: u32, surf: &SurfaceRenderData, grid: Option<&Vol
             cps.push(ProbeControlPoint {
                 world_pos: seed,
                 rel_pos: camera_relative_f32(DVec3::from(seed), origin),
-                wall_normal: [0.0, 0.0, 1.0],
+                wall_normal: fallback_n,
                 patch_id: None,
                 patch_name: "free_space".into(),
             });
@@ -328,15 +353,21 @@ fn build_chord_spline_probe(id: u32, surf: &SurfaceRenderData, grid: Option<&Vol
 
 fn build_le_span_spline_probe(id: u32, surf: &SurfaceRenderData, grid: Option<&VolumeGrid3D>) -> EngineeringProbe {
     let diag = surface_diag(surf);
-    let x_le = surf.aabb_min[0] - 0.02_f64 * diag;
-    let y0 = surf.aabb_min[1];
-    let hy = (surf.aabb_max[1] - surf.aabb_min[1]).max(1.0e-5_f64);
-    let mid_z = 0.5_f64 * (surf.aabb_min[2] + surf.aabb_max[2]);
+    let (span_ax, chord_ax, thick_ax) = blade_axis_order(surf);
+    let c_le = surf.aabb_min[chord_ax] - 0.02_f64 * diag;
+    let s0 = surf.aabb_min[span_ax];
+    let hs = (surf.aabb_max[span_ax] - surf.aabb_min[span_ax]).max(1.0e-5_f64);
+    let mid_thick = 0.5_f64 * (surf.aabb_min[thick_ax] + surf.aabb_max[thick_ax]);
     let origin = surface_midpoint(surf);
+    let mut fallback_n = [0.0_f32; 3];
+    fallback_n[chord_ax] = -1.0_f32;
 
     let mut cps = Vec::with_capacity(4);
     for frac in [0.15_f64, 0.38_f64, 0.62_f64, 0.85_f64] {
-        let seed = [x_le, y0 + frac * hy, mid_z];
+        let mut seed = [0.0_f64; 3];
+        seed[chord_ax] = c_le;
+        seed[span_ax] = s0 + frac * hs;
+        seed[thick_ax] = mid_thick;
         if let Some(hit) = project_point_to_surface(seed, surf, None) {
             let name = resolve_patch_name(surf, hit.patch_id);
             cps.push(make_control_point_from_hit(&hit, name));
@@ -344,7 +375,7 @@ fn build_le_span_spline_probe(id: u32, surf: &SurfaceRenderData, grid: Option<&V
             cps.push(ProbeControlPoint {
                 world_pos: seed,
                 rel_pos: camera_relative_f32(DVec3::from(seed), origin),
-                wall_normal: [-1.0, 0.0, 0.0],
+                wall_normal: fallback_n,
                 patch_id: None,
                 patch_name: "free_space".into(),
             });

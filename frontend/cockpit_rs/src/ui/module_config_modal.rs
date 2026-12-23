@@ -60,6 +60,7 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
     egui::Window::new(format!("{} · Configuration", schema.display_name))
         .id(egui::Id::new("cfd_module_config_modal"))
         .open(&mut is_open)
+        .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(true)
         .default_width(680.0)

@@ -6,10 +6,7 @@ use crate::render::CameraPreset;
 use crate::state::spatial_rules::BcKind;
 use crate::state::spline_probe::{ProbeKind, ProbePickMode};
 use crate::state::{CockpitState, ParamValue, ShadingMode, WorkspaceTab};
-use crate::ui::theme::{
-    ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, ELECTRIC_BLUE_TINT, ELEVATED, HAIRLINE,
-    TEXT_MUTED, TEXT_PRIMARY,
-};
+use crate::ui::theme::{current_tokens, AMBER_GOLD, ELECTRIC_BLUE_TINT};
 
 pub const THERMAL_BC_MODES: [&str; 7] = [
     "Heat Flux",
@@ -100,6 +97,7 @@ pub fn draw_viewport_context_menu(
     let max_y = (screen.bottom() - est_h - 6.0).max(screen.top() + 6.0);
     let pos = Pos2::new(menu.screen_pos.x.clamp(screen.left() + 6.0, max_x), menu.screen_pos.y.clamp(screen.top() + 6.0, max_y));
 
+    let t = current_tokens(ctx);
     let mut should_close = false;
     let area_resp = egui::Area::new(egui::Id::new("viewport_ctx_menu"))
         .order(egui::Order::Foreground)
@@ -107,8 +105,8 @@ pub fn draw_viewport_context_menu(
         .constrain(true)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(CARBON)
-                .stroke(Stroke::new(1.0_f32, ACTIVE_BORDER))
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0_f32, t.active_border))
                 .corner_radius(CornerRadius::same(2))
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
@@ -152,8 +150,9 @@ fn draw_patch_menu(
         .map(|p| (p.name.clone(), p.bc_type.clone(), p.triangle_count, p.visible))
         .unwrap_or_else(|| (format!("Patch_{pid:02}"), "No-Slip Wall".into(), 0, true));
 
-    ui.label(RichText::new(format!("Patch: {patch_name} (#{pid})")).strong().size(11.5).color(TEXT_PRIMARY));
-    ui.label(RichText::new(format!("{bc_label} · {tri_count} tris")).monospace().size(9.5).color(TEXT_MUTED));
+    let t = current_tokens(ui.ctx());
+    ui.label(RichText::new(format!("Patch: {patch_name} (#{pid})")).strong().size(11.5).color(t.text_primary));
+    ui.label(RichText::new(format!("{bc_label} · {tri_count} tris")).monospace().size(9.5).color(t.text_muted));
     ui.separator();
 
     let (active_mode, shell_on) = match state.active_blocks.iter().find(|b| b.module_id == "Energy") {
@@ -170,14 +169,14 @@ fn draw_patch_menu(
     }
     if *thermal_open {
         egui::Frame::new()
-            .fill(ELEVATED)
-            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .fill(t.elevated)
+            .stroke(Stroke::new(1.0_f32, t.hairline))
             .corner_radius(CornerRadius::same(2))
             .inner_margin(egui::Margin::symmetric(4, 3))
             .show(ui, |ui| {
                 for mode in THERMAL_BC_MODES {
                     let is_active = active_mode.as_deref() == Some(mode);
-                    let col = if is_active { AMBER_GOLD } else { TEXT_PRIMARY };
+                    let col = if is_active { AMBER_GOLD } else { t.text_primary };
                     if menu_row(ui, mode, col, is_active).clicked() {
                         assign_patch_thermal_bc(state, pid, mode);
                         *should_close = true;
@@ -185,7 +184,7 @@ fn draw_patch_menu(
                 }
                 ui.separator();
                 let lbl = if shell_on { "Toggle Shell Conduction  [ON]" } else { "Toggle Shell Conduction  [OFF]" };
-                if menu_row(ui, lbl, if shell_on { AMBER_GOLD } else { TEXT_MUTED }, shell_on).clicked() {
+                if menu_row(ui, lbl, if shell_on { AMBER_GOLD } else { t.text_muted }, shell_on).clicked() {
                     let next = toggle_shell_conduction(state);
                     state.last_status_msg = format!("Shell Conduction {}", if next { "enabled" } else { "disabled" });
                     *should_close = true;
@@ -193,7 +192,7 @@ fn draw_patch_menu(
             });
     }
 
-    ui.label(RichText::new("Assign Flow BC").size(10.0).color(TEXT_MUTED));
+    ui.label(RichText::new("Assign Flow BC").size(10.0).color(t.text_muted));
     ui.horizontal(|ui| {
         for (lbl, kind) in [("Inlet", BcKind::Inlet), ("Outlet", BcKind::Outlet), ("Wall", BcKind::Wall), ("CHT", BcKind::ChtWall)] {
             if compact_chip(ui, lbl, false).clicked() {
@@ -210,26 +209,53 @@ fn draw_patch_menu(
         state.last_status_msg = format!("Synthesized spatial rule proposal for {patch_name}");
         *should_close = true;
     }
-    if menu_row(ui, "Configure Energy (Wall BC / Shell)...", TEXT_PRIMARY, false).clicked() {
+    if menu_row(ui, "Configure Energy (Wall BC / Shell)...", t.text_primary, false).clicked() {
         state.config_modal_module_id = Some("Energy".into());
         *should_close = true;
     }
-    if menu_row(ui, "Configure Turbulence Constants...", TEXT_PRIMARY, false).clicked() {
+    if menu_row(ui, "Configure Turbulence Constants...", t.text_primary, false).clicked() {
         state.config_modal_module_id = Some("Viscous".into());
         *should_close = true;
     }
     ui.separator();
 
     let vis_lbl = if visible { "Toggle Visibility  [Shown]" } else { "Toggle Visibility  [Hidden]" };
-    if menu_row(ui, vis_lbl, TEXT_PRIMARY, false).clicked() {
+    if menu_row(ui, vis_lbl, t.text_primary, false).clicked() {
         if let Some(p) = state.patches.iter_mut().find(|p| p.id == pid) {
             p.visible = !p.visible;
             state.last_status_msg = format!("Patch {} {}", p.name, if p.visible { "shown" } else { "hidden" });
         }
+        state.face_style_dirty = true;
         state.viewport_dirty = true;
         *should_close = true;
     }
-    if menu_row(ui, "Fit Camera (F)", TEXT_PRIMARY, false).clicked() {
+    let already_isolated = state.patches.len() > 1
+        && state.patches.iter().all(|p| (p.id == pid) == p.visible);
+    if menu_row(ui, "Isolate Patch", t.text_primary, already_isolated).clicked() {
+        for p in &mut state.patches {
+            p.visible = already_isolated || p.id == pid;
+        }
+        state.face_style_dirty = true;
+        state.viewport_dirty = true;
+        state.last_status_msg = if already_isolated {
+            "All patches shown".into()
+        } else {
+            format!("Isolated patch {patch_name}")
+        };
+        *should_close = true;
+    }
+    if state.patches.iter().any(|p| !p.visible)
+        && menu_row(ui, "Show All Patches", t.text_primary, false).clicked()
+    {
+        for p in &mut state.patches {
+            p.visible = true;
+        }
+        state.face_style_dirty = true;
+        state.viewport_dirty = true;
+        state.last_status_msg = "All patches shown".into();
+        *should_close = true;
+    }
+    if menu_row(ui, "Fit Camera (F)", t.text_primary, false).clicked() {
         action.fit_requested = true;
         *should_close = true;
     }
@@ -241,10 +267,11 @@ fn draw_viewport_menu(
     action: &mut ContextMenuAction,
     should_close: &mut bool,
 ) {
-    ui.label(RichText::new("Viewport Actions").strong().size(11.5).color(TEXT_PRIMARY));
+    let t = current_tokens(ui.ctx());
+    ui.label(RichText::new("Viewport Actions").strong().size(11.5).color(t.text_primary));
     ui.separator();
 
-    ui.label(RichText::new("View Preset").size(10.0).color(TEXT_MUTED));
+    ui.label(RichText::new("View Preset").size(10.0).color(t.text_muted));
     ui.horizontal(|ui| {
         for (lbl, preset) in [("Front", CameraPreset::Front), ("Top", CameraPreset::Top), ("Right", CameraPreset::Right), ("ISO", CameraPreset::Iso)] {
             if compact_chip(ui, lbl, false).clicked() {
@@ -258,7 +285,7 @@ fn draw_viewport_menu(
         }
     });
 
-    ui.label(RichText::new("Shading").size(10.0).color(TEXT_MUTED));
+    ui.label(RichText::new("Shading").size(10.0).color(t.text_muted));
     ui.horizontal_wrapped(|ui| {
         for (lbl, mode) in [
             ("MatCap", ShadingMode::MatCap),
@@ -294,16 +321,16 @@ fn draw_viewport_menu(
     }
     if state.tab == WorkspaceTab::Post {
         ui.separator();
-        ui.label(RichText::new("Post Probes & 3D Viz").size(10.0).color(TEXT_MUTED));
-        if menu_row(ui, "Start Line Probe (2pt)", TEXT_PRIMARY, false).clicked() {
+        ui.label(RichText::new("Post Probes & 3D Viz").size(10.0).color(t.text_muted));
+        if menu_row(ui, "Start Line Probe (2pt)", t.text_primary, false).clicked() {
             state.post.splines.start_new_probe(ProbeKind::Line, ProbePickMode::PickLineStart);
             *should_close = true;
         }
-        if menu_row(ui, "Draw Wall Spline", TEXT_PRIMARY, false).clicked() {
+        if menu_row(ui, "Draw Wall Spline", t.text_primary, false).clicked() {
             state.post.splines.start_new_probe(ProbeKind::WallSpline, ProbePickMode::AppendSplinePoint);
             *should_close = true;
         }
-        if menu_row(ui, "Place BL Normal Rake", TEXT_PRIMARY, false).clicked() {
+        if menu_row(ui, "Place BL Normal Rake", t.text_primary, false).clicked() {
             state.post.splines.start_new_probe(ProbeKind::BoundaryLayerNormalRake, ProbePickMode::PickBlNormalPoint);
             *should_close = true;
         }
@@ -330,7 +357,7 @@ fn draw_viewport_menu(
             *should_close = true;
         }
     }
-    if menu_row(ui, &format!("Cycle Overlays  [{}]", state.overlay_mode.label()), TEXT_PRIMARY, false).clicked() {
+    if menu_row(ui, &format!("Cycle Overlays  [{}]", state.overlay_mode.label()), t.text_primary, false).clicked() {
         state.overlay_mode = state.overlay_mode.cycle();
         *should_close = true;
     }
@@ -352,11 +379,11 @@ fn draw_viewport_menu(
         state.command_palette_query.clear();
         *should_close = true;
     }
-    if menu_row(ui, "Import CAD...", TEXT_PRIMARY, false).clicked() {
+    if menu_row(ui, "Import CAD...", t.text_primary, false).clicked() {
         action.import_cad_clicked = true;
         *should_close = true;
     }
-    if menu_row(ui, "How-To & Shortcuts (F1)", TEXT_PRIMARY, false).clicked() {
+    if menu_row(ui, "How-To & Shortcuts (F1)", t.text_primary, false).clicked() {
         state.howto_open = true;
         *should_close = true;
     }
@@ -405,8 +432,9 @@ fn mark_bc_dirty(state: &mut CockpitState) {
 }
 
 fn menu_row(ui: &mut egui::Ui, label: &str, color: Color32, active: bool) -> egui::Response {
-    let fill = if active { ACTIVE_PILL } else { Color32::TRANSPARENT };
-    let stroke = if active { Stroke::new(1.0_f32, ACTIVE_BORDER) } else { Stroke::NONE };
+    let t = current_tokens(ui.ctx());
+    let fill = if active { t.active_pill } else { Color32::TRANSPARENT };
+    let stroke = if active { Stroke::new(1.0_f32, t.active_border) } else { Stroke::NONE };
     ui.add_sized(
         [ui.available_width(), 20.0],
         egui::Button::new(RichText::new(label).size(10.5).color(color))
@@ -417,14 +445,16 @@ fn menu_row(ui: &mut egui::Ui, label: &str, color: Color32, active: bool) -> egu
 }
 
 fn toggle_row(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
-    let (tag, col) = if on { ("ON", TEXT_PRIMARY) } else { ("OFF", TEXT_MUTED) };
+    let t = current_tokens(ui.ctx());
+    let (tag, col) = if on { ("ON", t.text_primary) } else { ("OFF", t.text_muted) };
     menu_row(ui, &format!("{label}  [{tag}]"), col, on)
 }
 
 fn compact_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let fill = if active { ACTIVE_PILL } else { ELEVATED };
-    let stroke = Stroke::new(1.0_f32, if active { ACTIVE_BORDER } else { HAIRLINE });
-    let col = if active { TEXT_PRIMARY } else { TEXT_MUTED };
+    let t = current_tokens(ui.ctx());
+    let fill = if active { t.active_pill } else { t.elevated };
+    let stroke = Stroke::new(1.0_f32, if active { t.active_border } else { t.hairline });
+    let col = if active { t.text_primary } else { t.text_muted };
     ui.add(
         egui::Button::new(RichText::new(label).size(10.0).color(col))
             .fill(fill)

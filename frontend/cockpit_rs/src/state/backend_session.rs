@@ -77,6 +77,8 @@ pub enum BackendAction {
     PollOptTelemetry,
     ConnectShm,
     ResetAllDefaults,
+    ReconnectBackend,
+    CancelActiveJob,
 }
 
 #[derive(Debug, Clone)]

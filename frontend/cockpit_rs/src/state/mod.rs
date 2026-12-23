@@ -263,6 +263,10 @@ pub struct CockpitState {
 
     pub adapter_name: String,
     pub last_status_msg: String,
+    pub ui_theme: crate::ui::theme::CockpitThemeId,
+    pub theme_dirty: bool,
+    pub cursor_world_pos: Option<[f64; 3]>,
+    pub toasts: Vec<crate::ui::toasts::ToastEntry>,
     pub undo_stack: Vec<UndoAction>,
     pub redo_stack: Vec<UndoAction>,
 }
@@ -402,7 +406,11 @@ impl Default for CockpitState {
             compare,
 
             adapter_name: "wgpu".into(),
-            last_status_msg: "Ready — demo blade loaded".into(),
+            last_status_msg: "Ready - demo blade loaded".into(),
+            ui_theme: crate::ui::theme::CockpitThemeId::default(),
+            theme_dirty: false,
+            cursor_world_pos: None,
+            toasts: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -526,6 +534,17 @@ impl CockpitState {
         self.previz_dirty = true;
         self.viewport_dirty = true;
         self.sync_graph();
+    }
+
+    /// Re-applies patch visibility flags from `self.patches` onto `spatial_rules.face_styles`.
+    pub fn apply_patch_visibility_to_styles(&mut self) {
+        let hidden: Vec<u32> = self
+            .patches
+            .iter()
+            .filter(|p| !p.visible)
+            .map(|p| p.id)
+            .collect();
+        self.spatial_rules.apply_hidden_patch_mask(&hidden);
     }
 
     pub fn install_schema(&mut self, schemas: Vec<ModuleSchema>) {

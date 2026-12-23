@@ -1,15 +1,17 @@
 //! Reference-faithful Blender/nTop top workflow bar:
-//! Left: Brand + compact File/View menus; Center: truly centered workflow tabs with 2px #004AFD underline;
-//! Right: Primary Electric Blue `▶ Run Solver` CTA + subtle status dot.
+//! Left: Hex brand mark + compact File/View menus (with T1-T6 live theme switcher);
+//! Center: truly centered workflow tabs with measured width & 2px themed underline;
+//! Right: Active job pill + primary themed `Run Solver` CTA + status / Reconnect.
 
-use egui::{Color32, CornerRadius, RichText, Stroke};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke};
 
 use crate::state::{BackendStatus, CockpitState, WorkspaceTab};
 use crate::ui::display_units::{LengthUnit, PressureUnit, TempUnit};
 use crate::ui::theme::{
-    ACTIVE_PILL, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE, EMERALD_OK, HAIRLINE, OBSIDIAN,
-    TEXT_MUTED, TEXT_PRIMARY,
+    apply_cockpit_theme, current_tokens, matte_toggle, CockpitThemeId, AMBER_GOLD, CRIMSON_RED,
+    EMERALD_OK,
 };
+use crate::ui::toasts::draw_active_job_pill;
 
 #[derive(Debug, Default)]
 pub struct TopBarActions {
@@ -28,34 +30,65 @@ pub struct TopBarActions {
     pub reset_demo_blade_clicked: bool,
     pub reset_all_clicked: bool,
     pub run_solver_clicked: bool,
+    pub reconnect_clicked: bool,
+    pub cancel_job_clicked: bool,
+    pub active_theme_changed: Option<CockpitThemeId>,
+}
+
+fn draw_hex_brand_mark(painter: &egui::Painter, center: Pos2, accent: Color32, fg: Color32) {
+    let r = 7.2_f32;
+    let pts: Vec<Pos2> = (0..6)
+        .map(|i| {
+            let a = std::f32::consts::FRAC_PI_3 * (i as f32) - std::f32::consts::FRAC_PI_6;
+            Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
+        })
+        .collect();
+    painter.add(Shape::convex_polygon(pts.clone(), accent, Stroke::new(1.0_f32, fg.gamma_multiply(0.35_f32))));
+    let inner: Vec<Pos2> = (0..3)
+        .map(|i| {
+            let a = (2.0_f32 * std::f32::consts::FRAC_PI_3) * (i as f32) - std::f32::consts::FRAC_PI_2;
+            Pos2::new(center.x + 3.2_f32 * a.cos(), center.y + 3.2_f32 * a.sin())
+        })
+        .collect();
+    painter.add(Shape::convex_polygon(inner, fg, Stroke::NONE));
 }
 
 pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActions {
     let mut actions = TopBarActions::default();
+    let t = current_tokens(ctx);
 
     egui::TopBottomPanel::top("cfd_top_bar")
         .exact_height(34.0)
         .frame(
             egui::Frame::new()
-                .fill(OBSIDIAN)
-                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .fill(t.canvas)
+                .stroke(Stroke::new(1.0_f32, t.hairline))
                 .inner_margin(egui::Margin::symmetric(10, 4)),
         )
         .show(ctx, |ui| {
             let full_rect = ui.max_rect();
 
             ui.horizontal_centered(|ui| {
-                // Left zone: Brand + File/View menus (keeps workflow tabs cleanly centered)
-                ui.label(
-                    RichText::new("CFDSolver")
-                        .strong()
-                        .size(13.0)
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(RichText::new("v0.1").monospace().size(10.0).color(TEXT_MUTED));
-                ui.add_space(6.0);
+                // Left zone: Hex brand mark + CFDSolver + version + File/View menus
+                let (mark_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                draw_hex_brand_mark(ui.painter(), mark_rect.center(), t.primary_cta, t.primary_cta_fg);
+                ui.label(RichText::new("CFDSolver").strong().size(13.0).color(t.text_primary));
+                let ver_text = if state.backend.schema_version.is_empty() {
+                    "v0.3".to_string()
+                } else {
+                    format!("v{}", state.backend.schema_version)
+                };
+                egui::Frame::new()
+                    .fill(t.active_pill)
+                    .stroke(Stroke::new(1.0_f32, t.hairline))
+                    .corner_radius(CornerRadius::same(2))
+                    .inner_margin(egui::Margin::symmetric(4, 1))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(ver_text).monospace().size(9.5).color(t.text_muted));
+                    });
+                ui.add_space(4.0);
 
-                ui.menu_button(RichText::new("File").size(11.5).color(TEXT_MUTED), |ui| {
+                ui.menu_button(RichText::new("File").size(11.5).color(t.text_muted), |ui| {
                     if ui.button("Import CAD (.step / .stl / .obj / .prt)...").clicked() {
                         actions.import_cad_clicked = true;
                         ui.close_menu();
@@ -125,19 +158,16 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                         ui.close_menu();
                     }
                     ui.separator();
-                    ui.label(RichText::new("Import Source Unit").size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new("Import Source Unit").size(10.5).color(t.text_muted));
                     for u in ["mm", "m", "cm", "in"] {
-                        if ui
-                            .selectable_label(state.import_unit == u, format!("Unit: {u}"))
-                            .clicked()
-                        {
+                        if ui.selectable_label(state.import_unit == u, format!("Unit: {u}")).clicked() {
                             state.import_unit = u.to_string();
                             ui.close_menu();
                         }
                     }
                 });
 
-                ui.menu_button(RichText::new("View").size(11.5).color(TEXT_MUTED), |ui| {
+                ui.menu_button(RichText::new("View").size(11.5).color(t.text_muted), |ui| {
                     ui.checkbox(&mut state.show_right_panel, "Scene Outliner");
                     ui.checkbox(&mut state.show_graph_drawer, "Multiphysics Coupling Graph");
                     ui.checkbox(&mut state.show_log_drawer, "Backend IPC Log");
@@ -145,33 +175,46 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                         state.viewport_dirty = true;
                     }
                     ui.separator();
+                    ui.menu_button("Theme", |ui| {
+                        for theme in CockpitThemeId::ALL {
+                            let active = state.ui_theme == theme;
+                            let resp = ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                for c in theme.triad_colors() {
+                                    let (sw, _) = ui.allocate_exact_size(egui::vec2(9.0, 9.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(sw, CornerRadius::same(1), c);
+                                    ui.painter().rect_stroke(sw, CornerRadius::same(1), Stroke::new(0.8_f32, t.hairline), egui::StrokeKind::Inside);
+                                }
+                                let lbl = if active { format!("{} [x]", theme.label()) } else { theme.label().to_string() };
+                                ui.selectable_label(active, lbl)
+                            }).inner;
+                            if resp.clicked() {
+                                state.ui_theme = theme;
+                                state.theme_dirty = true;
+                                actions.active_theme_changed = Some(theme);
+                                apply_cockpit_theme(ctx, theme);
+                                ui.close_menu();
+                            }
+                        }
+                    });
                     ui.menu_button("Display Units", |ui| {
-                        ui.label(RichText::new("Temperature").size(10.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("Temperature").size(10.0).color(t.text_muted));
                         for u in TempUnit::ALL {
-                            if ui
-                                .selectable_label(state.backend.display_units.temp == u, u.label())
-                                .clicked()
-                            {
+                            if ui.selectable_label(state.backend.display_units.temp == u, u.label()).clicked() {
                                 state.backend.display_units.temp = u;
                             }
                         }
                         ui.separator();
-                        ui.label(RichText::new("Pressure").size(10.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("Pressure").size(10.0).color(t.text_muted));
                         for u in PressureUnit::ALL {
-                            if ui
-                                .selectable_label(state.backend.display_units.pressure == u, u.label())
-                                .clicked()
-                            {
+                            if ui.selectable_label(state.backend.display_units.pressure == u, u.label()).clicked() {
                                 state.backend.display_units.pressure = u;
                             }
                         }
                         ui.separator();
-                        ui.label(RichText::new("Length").size(10.0).color(TEXT_MUTED));
+                        ui.label(RichText::new("Length").size(10.0).color(t.text_muted));
                         for u in LengthUnit::ALL {
-                            if ui
-                                .selectable_label(state.backend.display_units.length == u, u.label())
-                                .clicked()
-                            {
+                            if ui.selectable_label(state.backend.display_units.length == u, u.label()).clicked() {
                                 state.backend.display_units.length = u;
                             }
                         }
@@ -183,75 +226,100 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                     }
                 });
 
-                if crate::ui::theme::matte_toggle(ui, state.howto_open, "? How-To").clicked() {
+                if matte_toggle(ui, state.howto_open, "? How-To").clicked() {
                     state.howto_open = !state.howto_open;
                 }
 
-                // Right zone: Primary Run Solver CTA + status dot
+                // Right zone: Run Solver CTA + Active Job pill + status / Reconnect
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (dot_col, label) = match &state.backend_status {
-                        BackendStatus::Ready(_) => (EMERALD_OK, "Ready"),
-                        BackendStatus::Connecting => (AMBER_GOLD, "Connecting"),
-                        BackendStatus::Error(_) => (CRIMSON_RED, "Offline"),
-                    };
-                    ui.label(RichText::new(label).size(11.0).color(dot_col));
-                    if !state.backend.schema_version.is_empty() {
-                        ui.add_space(4.0);
-                        egui::Frame::new()
-                            .fill(ACTIVE_PILL)
-                            .stroke(Stroke::new(1.0_f32, HAIRLINE))
-                            .corner_radius(CornerRadius::same(2))
-                            .inner_margin(egui::Margin::symmetric(4, 1))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!("v{}", state.backend.schema_version))
-                                        .monospace()
-                                        .size(9.5)
-                                        .color(TEXT_MUTED),
-                                );
-                            });
+                    match &state.backend_status {
+                        BackendStatus::Ready(_) => {
+                            ui.label(RichText::new("Ready").size(11.0).color(EMERALD_OK));
+                            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, EMERALD_OK);
+                        }
+                        BackendStatus::Connecting => {
+                            ui.label(RichText::new("Connecting").size(11.0).color(AMBER_GOLD));
+                            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, AMBER_GOLD);
+                        }
+                        BackendStatus::Error(err) => {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Reconnect").size(10.0).color(CRIMSON_RED))
+                                        .fill(t.active_pill)
+                                        .stroke(Stroke::new(1.0_f32, CRIMSON_RED.gamma_multiply(0.7_f32)))
+                                        .corner_radius(CornerRadius::same(2)),
+                                )
+                                .on_hover_text(format!("Backend offline: {err}. Click to reconnect."))
+                                .clicked()
+                            {
+                                actions.reconnect_clicked = true;
+                            }
+                            let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, CRIMSON_RED);
+                        }
                     }
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.5, dot_col);
-                    ui.add_space(6.0);
 
+                    let job_label = if state.backend.active_solver_job_id.is_some() {
+                        Some("Solver Job")
+                    } else if state.backend.active_opt_job_id.is_some() {
+                        Some("Opt Job")
+                    } else {
+                        None
+                    };
+                    if let Some(lbl) = job_label {
+                        ui.add_space(4.0);
+                        if draw_active_job_pill(ui, lbl, true) {
+                            actions.cancel_job_clicked = true;
+                        }
+                    }
+
+                    ui.add_space(6.0);
                     let run_btn = egui::Button::new(
-                        RichText::new("▶ Run Solver").strong().size(11.5).color(Color32::WHITE),
+                        RichText::new("Run Solver").strong().size(11.5).color(t.primary_cta_fg),
                     )
-                    .fill(ELECTRIC_BLUE)
+                    .fill(t.primary_cta)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(2));
-                    if ui.add(run_btn).clicked() {
+                    if ui.add(run_btn).on_hover_text("Start coupled solver (Solve tab)").clicked() {
                         actions.run_solver_clicked = true;
                     }
                 });
             });
 
-            // Truly centered workflow tabs strip (independent of left/right widths!)
-            let tabs_w = 450.0_f32;
-            let tabs_rect = egui::Rect::from_center_size(
+            // Truly centered workflow tabs strip measured dynamically from actual text widths.
+            let tab_font = FontId::proportional(11.5);
+            let h_pad = 14.0_f32;
+            let gap = 2.0_f32;
+            let mut total_tabs_w = 0.0_f32;
+            for (i, tab) in WorkspaceTab::ALL.iter().enumerate() {
+                let g = ui.painter().layout_no_wrap(tab.label().to_string(), tab_font.clone(), t.text_primary);
+                total_tabs_w += g.size().x + h_pad + if i > 0 { gap } else { 0.0 };
+            }
+            let tabs_rect = Rect::from_center_size(
                 full_rect.center(),
-                egui::vec2(tabs_w, full_rect.height()),
+                egui::vec2(total_tabs_w.ceil(), full_rect.height()),
             );
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for tab in WorkspaceTab::ALL {
-                        let active = state.tab == tab;
-                        let fill = if active { ACTIVE_PILL } else { Color32::TRANSPARENT };
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for (i, tab) in WorkspaceTab::ALL.iter().enumerate() {
+                        let active = state.tab == *tab;
+                        let fill = if active { t.active_pill } else { Color32::TRANSPARENT };
                         let txt = RichText::new(tab.label()).size(11.5).color(if active {
-                            TEXT_PRIMARY
+                            t.text_primary
                         } else {
-                            TEXT_MUTED
+                            t.text_muted
                         });
-                        let resp = ui.add(
-                            egui::Button::new(txt)
-                                .fill(fill)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(2)),
-                        );
+                        let resp = ui
+                            .add(
+                                egui::Button::new(txt)
+                                    .fill(fill)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(2)),
+                            )
+                            .on_hover_text(format!("{} (Alt+{})", tab.label(), i + 1));
                         if active {
                             let r = resp.rect;
                             ui.painter().line_segment(
@@ -259,11 +327,11 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                                     egui::pos2(r.left() + 2.0, r.bottom() + 1.0),
                                     egui::pos2(r.right() - 2.0, r.bottom() + 1.0),
                                 ],
-                                Stroke::new(2.0_f32, ELECTRIC_BLUE),
+                                Stroke::new(2.0_f32, t.tab_underline),
                             );
                         }
                         if resp.clicked() {
-                            state.set_tab(tab);
+                            state.set_tab(*tab);
                         }
                     }
                 });

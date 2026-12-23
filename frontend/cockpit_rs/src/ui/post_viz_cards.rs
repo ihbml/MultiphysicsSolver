@@ -12,9 +12,8 @@ use crate::state::post_viz_state::{
 use crate::state::viz_presets::{field_key, FieldRepresentationPreset, PresentationLookPreset};
 use crate::state::{CockpitState, ShadingMode};
 use crate::ui::theme::{
-    matte_toggle, ACID_LIME, ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, ELECTRIC_BLUE,
-    ELECTRIC_BLUE_TINT, ELECTRIC_VIOLET, ELEVATED, EMERALD_OK, HAIRLINE, TEXT_MUTED, TEXT_PRIMARY,
-    VIBRANT_PINK,
+    current_tokens, matte_toggle, ACID_LIME, AMBER_GOLD, ELECTRIC_BLUE, ELECTRIC_BLUE_TINT,
+    ELECTRIC_VIOLET, EMERALD_OK, VIBRANT_PINK,
 };
 
 const COLOR_BY_CHOICES: [Option<ScalarFieldId>; 5] = [
@@ -34,9 +33,10 @@ struct PlaneSyncSnapshot {
 
 /// Renders a matte elevated card with a 4px colored semantic left stripe.
 pub fn draw_striped_card(ui: &mut egui::Ui, stripe: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let t = current_tokens(ui.ctx());
     let frame = egui::Frame::new()
-        .fill(ELEVATED)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .fill(t.elevated)
+        .stroke(Stroke::new(1.0_f32, t.hairline))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(egui::Margin { left: 10, right: 7, top: 6, bottom: 6 });
     let resp = frame.show(ui, |ui| {
@@ -89,10 +89,11 @@ pub fn draw_post_viz_cards(
 }
 
 fn small_action_btn(ui: &mut egui::Ui, label: &str, w: f32, stroke: Color32, fg: Color32) -> bool {
+    let t = current_tokens(ui.ctx());
     ui.add(
         egui::Button::new(RichText::new(label).size(9.0_f32).color(fg))
             .min_size(egui::vec2(w, 20.0_f32))
-            .fill(ACTIVE_PILL)
+            .fill(t.active_pill)
             .stroke(Stroke::new(1.0_f32, stroke))
             .corner_radius(CornerRadius::same(2)),
     )
@@ -100,9 +101,10 @@ fn small_action_btn(ui: &mut egui::Ui, label: &str, w: f32, stroke: Color32, fg:
 }
 
 fn slider_row(ui: &mut egui::Ui, label: &str, val: &mut f32, range: std::ops::RangeInclusive<f32>, sw: f32) -> bool {
+    let t = current_tokens(ui.ctx());
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(9.5_f32).color(TEXT_MUTED));
+        ui.label(RichText::new(label).size(9.5_f32).color(t.text_muted));
         ui.spacing_mut().slider_width = sw;
         changed = ui.add(egui::Slider::new(val, range)).changed();
     });
@@ -116,33 +118,51 @@ fn draw_look_and_presets_card(
     field_dirty: &mut bool,
     view_dirty: &mut bool,
 ) {
+    let t = current_tokens(ui.ctx());
     draw_striped_card(ui, AMBER_GOLD, |ui| {
-        egui::CollapsingHeader::new(RichText::new("Look Presets").strong().size(11.5_f32))
+        egui::CollapsingHeader::new(RichText::new("Look Presets").strong().size(11.5_f32).color(t.text_primary))
             .id_salt("post_viz_look_card")
             .default_open(true)
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    for look in PresentationLookPreset::ALL {
-                        if matte_toggle(ui, state.post.viz.active_look == look, look.label()).clicked() {
-                            state.post.apply_look_preset(look, &state.surface);
-                            state.shading = ShadingMode::UnlitScientific;
-                            *lut_dirty = true;
-                            *field_dirty = true;
-                            *view_dirty = true;
+                let bw = ((ui.available_width() - 6.0_f32) * 0.5_f32).max(80.0_f32);
+                for pair in PresentationLookPreset::ALL.chunks(2) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0_f32;
+                        for &look in pair {
+                            let active = state.post.viz.active_look == look;
+                            let fill = if active { t.active_pill } else { Color32::TRANSPARENT };
+                            let stroke = if active { Stroke::new(1.0_f32, t.active_border) } else { Stroke::new(1.0_f32, t.hairline) };
+                            let fg = if active { t.text_primary } else { t.text_muted };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(look.label()).size(10.5_f32).color(fg))
+                                        .min_size(egui::vec2(bw, 22.0_f32))
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(2)),
+                                )
+                                .clicked()
+                            {
+                                state.post.apply_look_preset(look, &state.surface);
+                                state.shading = ShadingMode::UnlitScientific;
+                                *lut_dirty = true;
+                                *field_dirty = true;
+                                *view_dirty = true;
+                            }
                         }
-                    }
-                });
+                    });
+                }
                 ui.add_space(2.0_f32);
-                egui::CollapsingHeader::new(RichText::new("Field Palette Defaults").size(10.5_f32).color(TEXT_PRIMARY))
+                egui::CollapsingHeader::new(RichText::new("Field Palette Defaults").size(10.5_f32).color(t.text_primary))
                     .id_salt("post_field_palette_defaults")
                     .default_open(false)
                     .show(ui, |ui| {
                         let active = state.post.active_field;
                         let is_custom = state.post.viz.presets.has_override(active);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(field_key(active)).monospace().size(9.5_f32).color(TEXT_MUTED));
+                            ui.label(RichText::new(field_key(active)).monospace().size(9.5_f32).color(t.text_muted));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let (badge, col) = if is_custom { ("[Custom]", AMBER_GOLD) } else { ("[Default]", TEXT_MUTED) };
+                                let (badge, col) = if is_custom { ("[Custom]", AMBER_GOLD) } else { ("[Default]", t.text_muted) };
                                 ui.label(RichText::new(badge).monospace().size(9.0_f32).color(col));
                             });
                         });
@@ -160,7 +180,7 @@ fn draw_look_and_presets_card(
                         });
                         ui.horizontal(|ui| {
                             let bw = ((ui.available_width() - 8.0_f32) / 3.0_f32).max(52.0_f32);
-                            if small_action_btn(ui, "Save Default", bw, AMBER_GOLD, TEXT_PRIMARY) {
+                            if small_action_btn(ui, "Save Default", bw, AMBER_GOLD, t.text_primary) {
                                 let preset = FieldRepresentationPreset {
                                     colormap: state.post.colormap,
                                     discrete_bands: state.post.discrete_bands,
@@ -174,14 +194,14 @@ fn draw_look_and_presets_card(
                                 };
                                 state.post.viz.presets.save_override(active, preset);
                             }
-                            if small_action_btn(ui, "Reset Field", bw, HAIRLINE, TEXT_PRIMARY) {
+                            if small_action_btn(ui, "Reset Field", bw, t.hairline, t.text_primary) {
                                 state.post.viz.presets.reset_field(active);
                                 state.post.apply_field_preset(&state.surface, active);
                                 *lut_dirty = true;
                                 *field_dirty = true;
                                 *view_dirty = true;
                             }
-                            if small_action_btn(ui, "Reset All", bw, HAIRLINE, TEXT_MUTED) {
+                            if small_action_btn(ui, "Reset All", bw, t.hairline, t.text_muted) {
                                 state.post.viz.presets.reset_all();
                                 state.post.apply_field_preset(&state.surface, active);
                                 *lut_dirty = true;
@@ -220,8 +240,9 @@ fn draw_multi_plane_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
     let active_count = state.post.viz.planes.iter().filter(|p| p.enabled).count();
     let title = if active_count > 0 { format!("Section Planes ({active_count}/3)") } else { "Section Planes".into() };
 
+    let t = current_tokens(ui.ctx());
     draw_striped_card(ui, VIBRANT_PINK, |ui| {
-        egui::CollapsingHeader::new(RichText::new(title).strong().size(11.5_f32))
+        egui::CollapsingHeader::new(RichText::new(title).strong().size(11.5_f32).color(t.text_primary))
             .id_salt("post_viz_planes_card")
             .default_open(true)
             .show(ui, |ui| {
@@ -234,7 +255,7 @@ fn draw_multi_plane_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                             state.post.viz.active_plane_idx = i;
                         }
                         if i < 2 {
-                            ui.label(RichText::new("|").size(9.5_f32).color(HAIRLINE));
+                            ui.label(RichText::new("|").size(9.5_f32).color(t.hairline));
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -255,7 +276,7 @@ fn draw_multi_plane_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                     let mut offset = p.origin[0] * nu[0] + p.origin[1] * nu[1] + p.origin[2] * nu[2];
                     let prev_offset = offset;
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Origin").size(10.0_f32).color(TEXT_MUTED));
+                        ui.label(RichText::new("Origin").size(10.0_f32).color(t.text_muted));
                         ui.spacing_mut().slider_width = (ui.available_width() - 78.0_f32).max(48.0_f32);
                         if ui.add(egui::Slider::new(&mut offset, -half_n..=half_n).max_decimals(3).suffix(" m")).changed() {
                             let d = offset - prev_offset;
@@ -264,7 +285,7 @@ fn draw_multi_plane_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Normal").size(10.0_f32).color(TEXT_MUTED));
+                        ui.label(RichText::new("Normal").size(10.0_f32).color(t.text_muted));
                         for (lbl, axis, yaw, pitch) in [
                             ("X", [1.0_f32, 0.0_f32, 0.0_f32], 90.0_f32, 0.0_f32),
                             ("Y", [0.0_f32, 1.0_f32, 0.0_f32], 0.0_f32, 90.0_f32),
@@ -285,14 +306,14 @@ fn draw_multi_plane_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                     let mut angle_dirty = false;
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(egui::vec2(34.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("Yaw").size(10.0_f32).color(TEXT_MUTED));
+                            ui.label(RichText::new("Yaw").size(10.0_f32).color(t.text_muted));
                         });
                         ui.spacing_mut().slider_width = sw;
                         angle_dirty |= ui.add(egui::Slider::new(&mut p.yaw_deg, -90.0_f32..=90.0_f32).max_decimals(0).suffix(" deg")).changed();
                     });
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(egui::vec2(34.0, 18.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.label(RichText::new("Pitch").size(10.0_f32).color(TEXT_MUTED));
+                            ui.label(RichText::new("Pitch").size(10.0_f32).color(t.text_muted));
                         });
                         ui.spacing_mut().slider_width = sw;
                         angle_dirty |= ui.add(egui::Slider::new(&mut p.pitch_deg, -90.0_f32..=90.0_f32).max_decimals(0).suffix(" deg")).changed();
@@ -322,20 +343,21 @@ fn draw_multi_plane_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                     state.post.section_plane.origin = state.post.viz.planes[0].origin;
                     state.post.section_plane.normal = state.post.viz.planes[0].normal;
                 }
+                let t = current_tokens(ui.ctx());
                 if ui
                     .add_enabled(
                         has_mesh,
-                        egui::Button::new(RichText::new("In-Situ Slice (Backend)").size(9.5_f32).color(TEXT_PRIMARY))
+                        egui::Button::new(RichText::new("In-Situ Slice (Backend)").size(9.5_f32).color(if has_mesh { t.text_primary } else { t.text_muted }))
                             .min_size(egui::vec2(ui.available_width(), 19.0_f32))
-                            .fill(ACTIVE_PILL)
-                            .stroke(Stroke::new(1.0_f32, VIBRANT_PINK)),
+                            .fill(t.active_pill)
+                            .stroke(Stroke::new(1.0_f32, if has_mesh { VIBRANT_PINK } else { t.hairline })),
                     )
                     .clicked()
                 {
                     state.backend.push_action(BackendAction::RunInsituSlice { mode: "plane".into() });
                 }
                 if let Some(msg) = state.backend.last_insitu_slice_summary.as_deref().filter(|m| m.starts_with("Plane")) {
-                    ui.label(RichText::new(msg).monospace().size(9.0_f32).color(TEXT_MUTED));
+                    ui.label(RichText::new(msg).monospace().size(9.0_f32).color(t.text_muted));
                 }
             });
     });
@@ -348,8 +370,9 @@ fn draw_multi_plane_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
 fn draw_iso_surfaces_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty: &mut bool) {
     let active_iso = state.post.viz.iso.layers.iter().filter(|l| l.enabled).count();
     let title = if active_iso > 0 { format!("Iso-Surfaces ({active_iso}/3)") } else { "Iso-Surfaces".into() };
+    let t = current_tokens(ui.ctx());
     draw_striped_card(ui, ELECTRIC_VIOLET, |ui| {
-        egui::CollapsingHeader::new(RichText::new(title).strong().size(11.5_f32))
+        egui::CollapsingHeader::new(RichText::new(title).strong().size(11.5_f32).color(t.text_primary))
             .id_salt("post_viz_iso_card")
             .default_open(false)
             .show(ui, |ui| {
@@ -357,8 +380,8 @@ fn draw_iso_surfaces_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirt
                 for i in 0..3 {
                     let layer = &mut state.post.viz.iso.layers[i];
                     egui::Frame::new()
-                        .fill(CARBON)
-                        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                        .fill(t.panel)
+                        .stroke(Stroke::new(1.0_f32, t.hairline))
                         .corner_radius(CornerRadius::same(2))
                         .inner_margin(egui::Margin::same(5))
                         .show(ui, |ui| {
@@ -389,7 +412,7 @@ fn draw_iso_surfaces_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirt
                             let sw = (ui.available_width() - 56.0_f32).max(56.0_f32);
                             changed |= slider_row(ui, "Val", &mut layer.iso_value, lo..=hi, sw);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Color").size(9.5_f32).color(TEXT_MUTED));
+                                ui.label(RichText::new("Color").size(9.5_f32).color(t.text_muted));
                                 let cur_lbl = layer.color_by.map_or("Solid", ScalarFieldId::label);
                                 egui::ComboBox::from_id_salt(("post_iso_color_by", i))
                                     .selected_text(cur_lbl)
@@ -421,10 +444,11 @@ fn draw_iso_surfaces_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirt
 }
 
 fn draw_volume_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty: &mut bool) {
+    let t = current_tokens(ui.ctx());
     draw_striped_card(ui, ELECTRIC_BLUE, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Volumetric Rendering").strong().size(11.5_f32));
-            let (badge, col) = if state.post.viz.volume_from_backend { ("[Backend]", EMERALD_OK) } else { ("[Demo]", TEXT_MUTED) };
+            ui.label(RichText::new("Volumetric Rendering").strong().size(11.5_f32).color(t.text_primary));
+            let (badge, col) = if state.post.viz.volume_from_backend { ("[Backend]", EMERALD_OK) } else { ("[Demo]", t.text_muted) };
             ui.label(RichText::new(badge).monospace().size(9.0_f32).color(col));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let on = state.post.viz.volume.enabled;
@@ -435,14 +459,14 @@ fn draw_volume_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty: &mu
                 }
             });
         });
-        egui::CollapsingHeader::new(RichText::new("Transfer Function & Raymarch").size(10.0_f32).color(TEXT_MUTED))
+        egui::CollapsingHeader::new(RichText::new("Transfer Function & Raymarch").size(10.0_f32).color(t.text_muted))
             .id_salt("post_viz_volume_card")
             .default_open(false)
             .show(ui, |ui| {
                 let vol = &mut state.post.viz.volume;
                 let mut changed = false;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Field").size(10.0_f32).color(TEXT_MUTED));
+                    ui.label(RichText::new("Field").size(10.0_f32).color(t.text_muted));
                     let mut next_field = vol.field;
                     egui::ComboBox::from_id_salt("post_volume_field")
                         .selected_text(next_field.label())
@@ -477,7 +501,7 @@ fn draw_volume_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty: &mu
                 }
                 changed |= slider_row(ui, "Gamma", &mut vol.gamma, 0.2_f32..=3.0_f32, sw);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Steps").size(9.5_f32).color(TEXT_MUTED));
+                    ui.label(RichText::new("Steps").size(9.5_f32).color(t.text_muted));
                     ui.spacing_mut().slider_width = sw;
                     changed |= ui.add(egui::Slider::new(&mut vol.step_count, 16..=64)).changed();
                 });
@@ -491,10 +515,11 @@ fn draw_volume_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty: &mu
 }
 
 fn draw_streamlines_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty: &mut bool) {
+    let t = current_tokens(ui.ctx());
     let has_vectors = !state.post.cell_vectors.is_empty();
     draw_striped_card(ui, ACID_LIME, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Streamlines & Vectors").strong().size(11.5_f32));
+            ui.label(RichText::new("Streamlines & Vectors").strong().size(11.5_f32).color(t.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let on = state.post.viz.streamlines.enabled;
                 if matte_toggle(ui, on, if on { "On" } else { "Off" }).clicked() {
@@ -504,7 +529,7 @@ fn draw_streamlines_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                 }
             });
         });
-        egui::CollapsingHeader::new(RichText::new("3D Streamlines & Seed Controls").size(10.0_f32).color(TEXT_MUTED))
+        egui::CollapsingHeader::new(RichText::new("3D Streamlines & Seed Controls").size(10.0_f32).color(t.text_muted))
             .id_salt("post_viz_streamlines_card")
             .default_open(false)
             .show(ui, |ui| {
@@ -512,7 +537,7 @@ fn draw_streamlines_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                 let mut geom_changed = ui.checkbox(&mut sl.enabled, "3D Streamlines").changed();
                 let mut local_view = false;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Seed").size(9.5_f32).color(TEXT_MUTED));
+                    ui.label(RichText::new("Seed").size(9.5_f32).color(t.text_muted));
                     let mut next_seed = sl.seed_mode;
                     egui::ComboBox::from_id_salt("post_streamline_seed")
                         .selected_text(next_seed.label())
@@ -529,7 +554,7 @@ fn draw_streamlines_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                 });
                 let sw = (ui.available_width() - 62.0_f32).max(52.0_f32);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Lines").size(9.5_f32).color(TEXT_MUTED));
+                    ui.label(RichText::new("Lines").size(9.5_f32).color(t.text_muted));
                     ui.spacing_mut().slider_width = sw;
                     geom_changed |= ui.add(egui::Slider::new(&mut sl.n_lines, 12..=96)).changed();
                 });
@@ -537,7 +562,7 @@ fn draw_streamlines_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                 geom_changed |= ui.checkbox(&mut sl.color_by_speed, "Color by |U|").changed();
                 local_view |= ui.checkbox(&mut sl.animate_pulses, "Flow Pulses").changed();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Pulse Spd").size(9.5_f32).color(TEXT_MUTED));
+                    ui.label(RichText::new("Pulse Spd").size(9.5_f32).color(t.text_muted));
                     ui.spacing_mut().slider_width = sw;
                     local_view |= ui.add(egui::Slider::new(&mut sl.pulse_speed, 0.2_f32..=3.0_f32).suffix("x")).changed();
                 });
@@ -556,6 +581,7 @@ fn draw_streamlines_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
 
 /// Floating matte-carbon transport pill anchored bottom-center of `vp_rect`.
 pub fn draw_post_animation_bar(ui: &egui::Ui, vp_rect: Rect, state: &mut CockpitState) {
+    let t = current_tokens(ui.ctx());
     let top_y = if vp_rect.width() < 980.0_f32 { vp_rect.bottom() - 66.0_f32 } else { vp_rect.bottom() - 34.0_f32 };
     let n_times = state.backend.result_times.len();
     egui::Area::new(egui::Id::new("post_anim_bar"))
@@ -564,8 +590,8 @@ pub fn draw_post_animation_bar(ui: &egui::Ui, vp_rect: Rect, state: &mut Cockpit
         .fixed_pos(Pos2::new(vp_rect.center().x, top_y))
         .show(ui.ctx(), |ui| {
             egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 236))
-                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .fill(Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 236))
+                .stroke(Stroke::new(1.0_f32, t.hairline))
                 .corner_radius(CornerRadius::same(2))
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
@@ -581,30 +607,53 @@ pub fn draw_post_animation_bar(ui: &egui::Ui, vp_rect: Rect, state: &mut Cockpit
                                 for m in AnimationMode::ALL {
                                     ui.selectable_value(&mut next_mode, m, m.label());
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text("Animation playback mode");
                         if next_mode != anim.mode {
                             anim.mode = next_mode;
                             changed = true;
                         }
-                        if small_action_btn(ui, "|<<", 26.0_f32, HAIRLINE, TEXT_PRIMARY) {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("|<<").size(9.0_f32).color(t.text_primary))
+                                    .min_size(egui::vec2(26.0_f32, 20.0_f32))
+                                    .fill(t.active_pill)
+                                    .stroke(Stroke::new(1.0_f32, t.hairline))
+                                    .corner_radius(CornerRadius::same(2)),
+                            )
+                            .on_hover_text("Reset (|<<)")
+                            .clicked()
+                        {
                             anim.phase = 0.0_f32;
                             anim.time_s = 0.0_f32;
                             anim.active_time_idx = 0;
                             changed = true;
                         }
                         let (play_lbl, fill, stroke, fg) = if anim.playing {
-                            ("Pause", ELECTRIC_BLUE, ELECTRIC_BLUE_TINT, Color32::WHITE)
+                            ("Pause", t.primary_cta, ELECTRIC_BLUE_TINT, t.primary_cta_fg)
                         } else {
-                            ("Play", ACTIVE_PILL, ACTIVE_BORDER, TEXT_PRIMARY)
+                            ("Play", t.active_pill, t.active_border, t.text_primary)
                         };
                         if ui
                             .add(egui::Button::new(RichText::new(play_lbl).size(10.0_f32).color(fg)).fill(fill).stroke(Stroke::new(1.0_f32, stroke)).corner_radius(CornerRadius::same(2)))
+                            .on_hover_text("Play / Pause (Space)")
                             .clicked()
                         {
                             anim.playing = !anim.playing;
                             changed = true;
                         }
-                        if small_action_btn(ui, ">>|", 26.0_f32, HAIRLINE, TEXT_PRIMARY) {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(">>|").size(9.0_f32).color(t.text_primary))
+                                    .min_size(egui::vec2(26.0_f32, 20.0_f32))
+                                    .fill(t.active_pill)
+                                    .stroke(Stroke::new(1.0_f32, t.hairline))
+                                    .corner_radius(CornerRadius::same(2)),
+                            )
+                            .on_hover_text("Step forward (>>|)")
+                            .clicked()
+                        {
                             let next = anim.phase + 0.1_f32;
                             anim.phase = if anim.looping && next > 1.0_f32 { next - 1.0_f32 } else { next.clamp(0.0_f32, 1.0_f32) };
                             if anim.mode == AnimationMode::TransientTimes && n_times > 0 {
@@ -612,12 +661,16 @@ pub fn draw_post_animation_bar(ui: &egui::Ui, vp_rect: Rect, state: &mut Cockpit
                             }
                             changed = true;
                         }
-                        if matte_toggle(ui, anim.looping, "Loop").clicked() {
+                        if matte_toggle(ui, anim.looping, "Loop").on_hover_text("Toggle loop playback").clicked() {
                             anim.looping = !anim.looping;
                         }
-                        ui.add(egui::DragValue::new(&mut anim.speed).range(0.2_f32..=3.0_f32).speed(0.05_f32).max_decimals(1).suffix("x"));
+                        ui.add(egui::DragValue::new(&mut anim.speed).range(0.2_f32..=3.0_f32).speed(0.05_f32).max_decimals(1).suffix("x"))
+                            .on_hover_text("Playback speed");
                         ui.spacing_mut().slider_width = 86.0_f32;
-                        if ui.add(egui::Slider::new(&mut anim.phase, 0.0_f32..=1.0_f32).show_value(false)).changed() {
+                        if ui.add(egui::Slider::new(&mut anim.phase, 0.0_f32..=1.0_f32).show_value(false))
+                            .on_hover_text("Scrub animation timeline")
+                            .changed()
+                        {
                             if anim.mode == AnimationMode::TransientTimes && n_times > 1 {
                                 anim.active_time_idx = ((anim.phase * ((n_times - 1) as f32)).round() as usize).min(n_times - 1);
                             }
@@ -630,7 +683,7 @@ pub fn draw_post_animation_bar(ui: &egui::Ui, vp_rect: Rect, state: &mut Cockpit
                         } else {
                             format!("{:3.0}%", anim.phase * 100.0_f32)
                         };
-                        ui.label(RichText::new(readout).monospace().size(9.5_f32).color(TEXT_MUTED));
+                        ui.label(RichText::new(readout).monospace().size(9.5_f32).color(t.text_muted));
                         if changed {
                             match anim.mode {
                                 AnimationMode::PlaneSweep => state.post.viz.dirty_planes = true,

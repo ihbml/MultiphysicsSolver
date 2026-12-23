@@ -20,13 +20,31 @@ use crate::state::{CockpitState, ShadingMode, WorkspaceTab};
 pub fn apply_post_mode_preset(state: &mut CockpitState, camera: &mut CameraState, mode: &str, ctx: &egui::Context) {
     state.set_tab(WorkspaceTab::Post);
     state.shading = ShadingMode::UnlitScientific;
-    let hy_rel = (state.surface.aabb_max[1] - state.surface.aabb_min[1]).abs().max(1.0e-3) as f32;
+    let span_axis = crate::state::post_state::detect_dominant_axis(
+        state.surface.aabb_min,
+        state.surface.aabb_max,
+    );
+    let span_ext = (state.surface.aabb_max[span_axis] - state.surface.aabb_min[span_axis])
+        .abs()
+        .max(1.0e-3) as f32;
+    let mut span_normal = [0.0_f32; 3];
+    span_normal[span_axis] = 1.0_f32;
+    let (span_yaw, span_pitch) = match span_axis {
+        0 => (90.0_f32, 0.0_f32),
+        2 => (0.0_f32, 0.0_f32),
+        _ => (0.0_f32, 90.0_f32),
+    };
     match mode.to_ascii_lowercase().as_str() {
         "planes" | "plane" => {
             state.post.apply_look_preset(PresentationLookPreset::EngineeringUnlit, &state.surface);
             state.post.section_plane.enabled = true;
-            state.post.section_plane.origin[1] = 0.0_f32;
+            state.post.section_plane.normal = span_normal;
+            state.post.section_plane.origin = [0.0_f32, 0.0_f32, 0.0_f32];
             state.post.viz.planes[0].enabled = true;
+            state.post.viz.planes[0].normal = span_normal;
+            state.post.viz.planes[0].yaw_deg = span_yaw;
+            state.post.viz.planes[0].pitch_deg = span_pitch;
+            state.post.viz.planes[0].origin = [0.0_f32, 0.0_f32, 0.0_f32];
             state.post.viz.planes[1].enabled = true;
             state.post.viz.planes[1].opacity = 0.62_f32;
             state.post.viz.mark_all_dirty();
@@ -38,8 +56,13 @@ pub fn apply_post_mode_preset(state: &mut CockpitState, camera: &mut CameraState
             state.post.apply_look_preset(PresentationLookPreset::ThermalPlumeStudio, &state.surface);
             state.post.viz.volume.enabled = false;
             state.post.section_plane.enabled = true;
-            state.post.section_plane.origin[1] = hy_rel * 0.28_f32;
+            state.post.section_plane.normal = span_normal;
+            state.post.section_plane.origin = [0.0_f32, 0.0_f32, 0.0_f32];
+            state.post.section_plane.origin[span_axis] = span_ext * 0.28_f32;
             state.post.viz.planes[0].enabled = true;
+            state.post.viz.planes[0].normal = span_normal;
+            state.post.viz.planes[0].yaw_deg = span_yaw;
+            state.post.viz.planes[0].pitch_deg = span_pitch;
             state.post.viz.iso.layers[0].enabled = true;
             state.post.viz.iso.layers[0].field = ScalarFieldId::Temperature;
             state.post.viz.iso.layers[0].iso_value = 1245.0_f32;

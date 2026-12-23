@@ -9,7 +9,7 @@ use glam::{DVec3, Vec3};
 
 use crate::io::SurfaceRenderData;
 use crate::render::camera::camera_relative_f32;
-use crate::state::post_state::{PostState, ScalarFieldId};
+use crate::state::post_state::{detect_dominant_axis, PostState, ScalarFieldId};
 
 pub const DEFAULT_GRID_DIMS: [usize; 3] = [28, 28, 28];
 
@@ -57,17 +57,15 @@ impl VolumeGrid3D {
             raw_span[2].max(max_span * 0.10),
         ];
 
-        // Pad +20% upstream (-X), +35% downstream (+X), +18% in Y, +40% in Z.
-        let min_rel = [
-            raw_min[0] - 0.20 * span[0],
-            raw_min[1] - 0.18 * span[1],
-            raw_min[2] - 0.40 * span[2],
-        ];
-        let max_rel = [
-            raw_max[0] + 0.35 * span[0],
-            raw_max[1] + 0.18 * span[1],
-            raw_max[2] + 0.40 * span[2],
-        ];
+        let z_span = detect_dominant_axis(surf.aabb_min, surf.aabb_max) == 2;
+        // Pad +20% upstream, +35% downstream, +18% span, +40% pitch (Z-span remaps X/Y/Z -> pitch/chord/span).
+        let (min_rel, max_rel) = if z_span {
+            ([raw_min[0] - 0.40 * span[0], raw_min[1] - 0.20 * span[1], raw_min[2] - 0.18 * span[2]],
+             [raw_max[0] + 0.40 * span[0], raw_max[1] + 0.35 * span[1], raw_max[2] + 0.18 * span[2]])
+        } else {
+            ([raw_min[0] - 0.20 * span[0], raw_min[1] - 0.18 * span[1], raw_min[2] - 0.40 * span[2]],
+             [raw_max[0] + 0.35 * span[0], raw_max[1] + 0.18 * span[1], raw_max[2] + 0.40 * span[2]])
+        };
 
         let [nx, ny, nz] = dims;
         let total = nx * ny * nz;
@@ -92,7 +90,9 @@ impl VolumeGrid3D {
                 for x in 0..nx {
                     let u = x as f32 / (nx - 1) as f32;
                     let px = min_rel[0] + u * grid_span[0];
-                    let base_vel = eval_blade_passage_velocity(u, v, w);
+                    let (cu, cv, cw) = if z_span { (v, w, u) } else { (u, v, w) };
+                    let bv = eval_blade_passage_velocity(cu, cv, cw);
+                    let base_vel = if z_span { [bv[2], bv[0], bv[1]] } else { bv };
                     let vel = if vel_samples.is_empty() {
                         base_vel
                     } else {
@@ -139,8 +139,8 @@ impl VolumeGrid3D {
                     for x in 0..nx {
                         let u = x as f32 / (nx - 1) as f32;
                         let idx = x + y * nx + z * nx * ny;
-                        let vel = velocities[idx];
-                        scalars.push(eval_analytical_scalar(field, u, v, w, vel));
+                        let (cu, cv, cw) = if z_span { (v, w, u) } else { (u, v, w) };
+                        scalars.push(eval_analytical_scalar(field, cu, cv, cw, velocities[idx]));
                     }
                 }
             }

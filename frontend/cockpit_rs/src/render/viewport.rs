@@ -573,6 +573,7 @@ impl ViewportRenderer {
         show_open_warn: bool,
         show_flow_arrows: bool,
         show_gizmos: bool,
+        show_post_viz: bool,
         selected_patch: Option<u32>,
         hovered_patch: Option<u32>,
     ) {
@@ -643,9 +644,11 @@ impl ViewportRenderer {
             if let Some(surf) = &self.gpu_surface {
                 if shading == ShadingMode::UnlitScientific {
                     self.scientific.render(&mut pass, &self.frame_bg, &surf.bind_group, surf.vertex_draw_count);
-                    self.scientific.render_slice(&mut pass, &self.frame_bg, &surf.bind_group);
-                    self.previz.render_post_overlays(&mut pass, &self.frame_bg);
-                    self.post_viz.render(&mut pass, &self.frame_bg);
+                    if show_post_viz {
+                        self.scientific.render_slice(&mut pass, &self.frame_bg, &surf.bind_group);
+                        self.previz.render_post_overlays(&mut pass, &self.frame_bg);
+                        self.post_viz.render(&mut pass, &self.frame_bg);
+                    }
                 } else {
                     if shading == ShadingMode::XRay {
                         self.previz.render_volumes(&mut pass, &self.frame_bg);
@@ -665,7 +668,7 @@ impl ViewportRenderer {
                             pass.draw(0..surf.edge_vertex_count, 0..1);
                         }
                     }
-                    if shading == ShadingMode::XRay && self.post_viz.has_enabled_geometry() {
+                    if shading == ShadingMode::XRay && show_post_viz && self.post_viz.has_enabled_geometry() {
                         self.post_viz.render(&mut pass, &self.frame_bg);
                     }
                 }

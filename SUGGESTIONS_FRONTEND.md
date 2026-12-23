@@ -183,3 +183,22 @@ Gemäß `AGENTS.md` Regel 6 bleibt jede Rust-Datei fokussiert und strikt `< 800`
 * **Backend-Abhängigkeit:** Aufbauend auf `v0.3.2` (`045d4f7`) mit sofort lauffähigen clientseitigen 3D-Fallbacks; Paket-3.E-Endpunkte + `.prt`-Doppelskalierungs-Fix sind in [FRONTEND_REQUIREMENTS_ON_BACKEND.md](FRONTEND_REQUIREMENTS_ON_BACKEND.md) und [COMMUNICATION_BACKEND_FRONTEND.md](COMMUNICATION_BACKEND_FRONTEND.md) angefordert.
 * **Abnahme M9:** `73/73` Unit-Tests (`0,08 s`) + `5/5` Live-Python↔Rust-E2E-Tests (`22,58 s`, inkl. `live_backend_prt_parser_import_bladerev1cfd`) grün (`0` Compiler-Warnungen); alle `.rs`-Dateien unter `src/` `< 800` Zeilen (`binary_buffers.rs`: 793, `app.rs`: 779, `volume_grid.rs`: 774); visuelle Audits auf Demo-Blade, **`BladeRev1CFD.prt`** (5 Modi) und **`BladeRev1CFD.obj`** (61.660 Tris, HTML-Report `580 KB`, 3 SVGs, Base64-PNG, 0 Non-ASCII) bestanden.
 
+#### **M10 — Design- & UX-Perfektion (`Abgeschlossen & verifiziert (M10)`)**
+* [x] **Wave 1 — Visuelle & Rendering-Korrekturen:**
+  * Post-Viz- & Spline-Overlays strikt auf `WorkspaceTab::Post` begrenzt (`render/viewport.rs`, `app.rs`) — null geleakte Nadeln/Diamanten in `Meshing`, `Solve` und `Compare`.
+  * Echtes GPU-Patch-Ausblenden über `FACE_STYLE_HIDDEN_BIT = 0x8000_0000` mit Naga-uniformer `fwidth`-Auswertung vor `discard` (`state/spatial_rules.rs`, `render/shaders.wgsl`, `render/scientific_shaders.wgsl`, `state/mod.rs`, `app.rs`).
+  * Outliner mit Vektor-Auge (offen / durchgestrichen), `Show All`, `Isolate` & Filter-Feld bei `> 6` Patches (`ui/outliner.rs`, `ui/context_menu.rs`).
+  * ViewCube-Politur mit Foreshortening-Label-Gate (`nv.z >= 0.24`) und screen-verankerter RGB-Triade links unten ohne Textüberlappung (`ui/viewcube.rs`).
+  * `How-To`-Modal mit dynamischer Scroll-Höhe, reinem ASCII, erweiterten Shortcuts, `Order::Foreground` + `ctx.move_to_top(...)` (`ui/howto_modal.rs`) sowie universellem Modal-Scrim (`ui/toasts.rs`).
+  * Glass-Carbon getönte Node-Header mit 2px-Akzentstreifen im `Multiphysics Coupling Graph` (`ui/node_graph.rs`).
+  * `Solve`-Inspektor verbreitert (`308 px`), vollständiges `cfd_cockpit_residuals`-SHM-Eingabefeld (`136 px`), interaktive 16-Bin-Histogramm-Hover-Tooltips & ASCII-`omega`-Legende (`ui/solve_drawer.rs`).
+  * Ausgeglichenes 2×2-`Look Presets`-Raster, ruhige deaktivierte Buttons, Animation-Bar-Tooltips (`ui/post_viz_cards.rs`) & eingeklapptes `Legacy Line Rake` (`ui/post_drawer.rs`).
+  * `Compare`-Umschalter `Wipe | Split` + `< A >` / `< B >`-Run-Cycler sowie globales `Tab`-Pie-Menu in allen Workspaces (`ui/compare_hud.rs`, `app.rs`).
+* [x] **Wave 2 — Live-Themes (`T1`–`T6`), Achsen-Auto-Erkennung & 3D-Interaktion:**
+  * Live UI-Theme-Switcher für alle 6 Triaden (`T1`–`T6` aus `palettes.json`, inkl. **`T1 Warm Editorial` Light Studio Mode**) mit Swatch-Vorschau unter `View -> Theme`, `--theme`-CLI-Flag & `project.toml`-Persistenz (`ui/theme.rs`, `ui/top_bar.rs`, `ui/viewport_chrome.rs`, `ui/block_stack.rs`, `io/project.rs`, `main.rs`).
+  * Dominante-Achsen-Auto-Erkennung (`detect_dominant_axis`) in `state/post_state.rs`, `state/spline_probe.rs`, `render/volume_grid.rs`, `state/post_viz_state.rs` & `app_post_viz.rs` — Z-Achsen-Querschnittsschnitt auf echtem NX-`BladeRev1CFD.prt` automatisch korrekt ausgerichtet.
+  * Neues Modul `src/app_ux.rs`: `Alt+1..6`, `H`, `G`, `X`, `Space`-Shortcuts, idle-sichere CPU-Raycast-Weltkoordinaten (`X/Y/Z`) in der Statuszeile, direkt ziehbarer 3D-`P1`-Schnittebenen-Handle und ziehbare 3D-Spline-Kontrollpunkte.
+  * Neues Modul `src/ui/toasts.rs`: Auto-Expiring-Toast-Stack (max. 4, Klick zum Schließen), Active-Job-Cancel-Pill (`CancelActiveJob`) & Backend-`Reconnect` (`ReconnectBackend`) in `ui/top_bar.rs` / `app_backend.rs`.
+* **Abnahme M10:** `79/79` Unit-Tests (`0,09 s`) + `5/5` Live-Python↔Rust-E2E-Tests (`14,26 s`, inkl. `live_backend_prt_parser_import_bladerev1cfd`) grün (`0` Compiler-Warnungen); alle `.rs`-Dateien unter `src/` strikt `< 800` Zeilen (max. `app.rs`: 788, `app_backend.rs`: 779, `block_stack.rs`: 724); 3 visuelle Audit-Durchläufe (Pass A: 11 Screenshots, Pass B: 6 Screenshots, Pass C: `m10c_howto.png`) über alle 6 Workspaces, Themes `T1`/`T3`/`T4`/`T5`, Modals und **`BladeRev1CFD.prt`** bestanden.
+
+

@@ -14,15 +14,15 @@ use crate::state::workflow_graph::GraphSelection;
 use crate::state::{CockpitState, ParamValue, WorkspaceTab};
 use crate::ui::post_drawer::draw_post_operator_stack;
 use crate::ui::theme::{
-    category_stripe_color, ACID_LIME, ACTIVE_PILL, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE,
-    ELECTRIC_BLUE_TINT, ELEVATED, EMERALD_OK, HAIRLINE, OBSIDIAN, ROSE_RED, TEXT_MUTED,
-    TEXT_PRIMARY, VIBRANT_PINK,
+    category_stripe_color, current_tokens, ACID_LIME, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE,
+    ELECTRIC_BLUE_TINT, EMERALD_OK, ROSE_RED, VIBRANT_PINK,
 };
 
 pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
     if state.zen_mode || state.tab == WorkspaceTab::Solve {
         return;
     }
+    let t = current_tokens(ctx);
 
     egui::SidePanel::left("cfd_block_stack")
         .resizable(true)
@@ -30,8 +30,8 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
         .width_range(240.0..=370.0)
         .frame(
             egui::Frame::new()
-                .fill(OBSIDIAN)
-                .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0_f32, t.hairline))
                 .inner_margin(egui::Margin::same(8)),
         )
         .show(ctx, |ui| {
@@ -48,30 +48,30 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                 } else {
                     "Simulation Setup"
                 };
-                ui.label(RichText::new(heading).strong().size(12.5));
+                ui.label(RichText::new(heading).strong().size(12.5).color(t.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("{total_active} active"))
                             .monospace()
                             .size(10.0)
-                            .color(TEXT_MUTED),
+                            .color(t.text_muted),
                     );
                 });
             });
             ui.label(
                 RichText::new("Ordered recipe: CAD -> Mesh -> Physics -> BCs (click to edit)")
                     .size(9.5)
-                    .color(TEXT_MUTED),
+                    .color(t.text_muted),
             );
             ui.add_space(4.0);
 
             let add_btn = egui::Button::new(
                 RichText::new("+ Add Physics Block (Ctrl+K)")
                     .size(11.0)
-                    .color(TEXT_PRIMARY),
+                    .color(t.text_primary),
             )
             .min_size(egui::vec2(ui.available_width(), 24.0))
-            .fill(ELEVATED);
+            .fill(t.elevated);
             if ui.add(add_btn).clicked() {
                 state.command_palette_open = true;
                 state.command_palette_query.clear();
@@ -93,10 +93,10 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 egui::vec2(10.0, 14.0),
                                 egui::Sense::click(),
                             );
-                            paint_chevron(ui.painter(), chev_r.center(), geo_expanded, TEXT_MUTED);
+                            paint_chevron(ui.painter(), chev_r.center(), geo_expanded, t.text_muted);
                             let hdr_resp = ui.add(
                                 egui::Label::new(
-                                    RichText::new("01 Geometry").strong().size(11.5),
+                                    RichText::new("01 Geometry").strong().size(11.5).color(t.text_primary),
                                 )
                                 .sense(egui::Sense::click()),
                             );
@@ -129,7 +129,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             egui::Label::new(
                                 RichText::new(&state.surface.name)
                                     .size(10.5)
-                                    .color(TEXT_PRIMARY),
+                                    .color(t.text_primary),
                             )
                             .truncate(),
                         )
@@ -143,14 +143,14 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             ))
                             .monospace()
                             .size(9.5)
-                            .color(TEXT_MUTED),
+                            .color(t.text_muted),
                         );
 
                         if geo_expanded {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("Import Unit").size(10.0).color(TEXT_MUTED),
+                                    RichText::new("Import Unit").size(10.0).color(t.text_muted),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -159,7 +159,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                             RichText::new(&state.import_unit)
                                                 .monospace()
                                                 .size(10.0)
-                                                .color(TEXT_PRIMARY),
+                                                .color(t.text_primary),
                                         );
                                     },
                                 );
@@ -167,10 +167,10 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             ui.add_space(2.0);
                             ui.horizontal(|ui| {
                                 let w = (ui.available_width() - 4.0) * 0.5;
-                                if ui.add(egui::Button::new(RichText::new("Import CAD...").size(10.0).color(TEXT_PRIMARY)).min_size(egui::vec2(w, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE))).clicked() {
+                                if ui.add(egui::Button::new(RichText::new("Import CAD...").size(10.0).color(t.text_primary)).min_size(egui::vec2(w, 22.0)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.hairline))).clicked() {
                                     state.import_cad_requested = true;
                                 }
-                                if ui.add(egui::Button::new(RichText::new("GLOBE Preview").size(10.0).color(TEXT_PRIMARY)).min_size(egui::vec2(w, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, ELECTRIC_BLUE))).clicked() {
+                                if ui.add(egui::Button::new(RichText::new("GLOBE Preview").size(10.0).color(t.text_primary)).min_size(egui::vec2(w, 22.0)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, ELECTRIC_BLUE))).clicked() {
                                     state.backend.push_action(BackendAction::PreviewGlobe);
                                 }
                             });
@@ -208,7 +208,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                         RichText::new(format!("rev {}", state.revisions.mesh()))
                                             .monospace()
                                             .size(9.5)
-                                            .color(TEXT_MUTED),
+                                            .color(t.text_muted),
                                     );
                                     ui.with_layout(
                                         egui::Layout::left_to_right(egui::Align::Center),
@@ -221,7 +221,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                                 ui.painter(),
                                                 chev_r.center(),
                                                 mesh_expanded,
-                                                TEXT_MUTED,
+                                                t.text_muted,
                                             );
                                             let hdr_resp = ui
                                                 .add(
@@ -230,7 +230,8 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                                             "02 Mesh · Octree HexCore + BL",
                                                         )
                                                         .strong()
-                                                        .size(11.0),
+                                                        .size(11.0)
+                                                        .color(t.text_primary),
                                                     )
                                                     .truncate()
                                                     .sense(egui::Sense::click()),
@@ -250,7 +251,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             ui.add_space(4.0);
                             draw_mesh_drag_row(ui, "Base Cell [mm]", &mut state.backend.mesh_base_cell_mm, 0.05..=200.0, 0.1, 2);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("Domain").size(10.0).color(TEXT_MUTED));
+                                ui.label(RichText::new("Domain").size(10.0).color(t.text_muted));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("blk_02_domain_mode").selected_text(state.backend.mesh_domain_mode.clone()).width(122.0).show_ui(ui, |ui| {
                                         for m in ["internal_fluid", "external_aero", "cht_conjugate"] {
@@ -260,13 +261,13 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 });
                             });
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("BL Layers").size(10.0).color(TEXT_MUTED));
+                                ui.label(RichText::new("BL Layers").size(10.0).color(t.text_muted));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.add(egui::DragValue::new(&mut state.backend.bl_layers).range(0..=40).speed(0.25));
                                 });
                             });
                             draw_mesh_drag_row(ui, "BL Growth", &mut state.backend.bl_growth_ratio, 1.05..=2.0, 0.01, 2);
-                            draw_mesh_drag_row(ui, "1st Layer [µm]", &mut state.backend.bl_first_layer_um, 0.1..=5000.0, 0.5, 1);
+                            draw_mesh_drag_row(ui, "1st Layer [um]", &mut state.backend.bl_first_layer_um, 0.1..=5000.0, 0.5, 1);
                             if draw_mesh_drag_row(ui, "Target y+", &mut target_y_plus, 0.05..=300.0, 0.05, 2) {
                                 if let Some(visc) = state.active_blocks.iter_mut().find(|b| b.module_id == "Viscous") {
                                     if let Some(ParamValue::Float(v)) = visc.values.get_mut("target_y_plus") { *v = target_y_plus; changed = true; }
@@ -275,10 +276,10 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             ui.add_space(3.0);
                             ui.horizontal(|ui| {
                                 let w = (ui.available_width() - 4.0) * 0.62;
-                                if ui.add(egui::Button::new(RichText::new("Generate Mesh").size(10.0).color(TEXT_PRIMARY)).min_size(egui::vec2(w, 21.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, ACID_LIME))).clicked() {
+                                if ui.add(egui::Button::new(RichText::new("Generate Mesh").size(10.0).color(t.text_primary)).min_size(egui::vec2(w, 21.0)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, ACID_LIME))).clicked() {
                                     state.backend.push_action(BackendAction::GenerateMesh);
                                 }
-                                if ui.add(egui::Button::new(RichText::new("Reset").size(10.0).color(TEXT_MUTED)).min_size(egui::vec2(ui.available_width(), 21.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE))).clicked() {
+                                if ui.add(egui::Button::new(RichText::new("Reset").size(10.0).color(t.text_muted)).min_size(egui::vec2(ui.available_width(), 21.0)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.hairline))).clicked() {
                                     state.backend.reset_mesh_defaults();
                                 }
                             });
@@ -294,7 +295,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                         RichText::new("03 Physics Modules")
                             .strong()
                             .size(10.0)
-                            .color(TEXT_MUTED),
+                            .color(t.text_muted),
                     );
                     ui.add_space(2.0);
                 }
@@ -307,14 +308,14 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                     let stripe = category_stripe_color(&block.ui_category);
                     let schema = schemas.iter().find(|s| s.module_id == block.module_id);
                     let chips = block_summary_chips(block);
-                    let role = block_role_badge(&block.module_id);
+                    let role = block_role_badge(&block.module_id, t.text_primary);
 
                     draw_striped_card(ui, stripe, |ui| {
                         ui.horizontal(|ui| {
                             let (chev_r, chev_resp) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::click());
-                            paint_chevron(ui.painter(), chev_r.center(), block.expanded, TEXT_MUTED);
+                            paint_chevron(ui.painter(), chev_r.center(), block.expanded, t.text_muted);
                             let lbl_resp = ui.add(
-                                egui::Label::new(RichText::new(&block.display_name).strong().size(11.0))
+                                egui::Label::new(RichText::new(&block.display_name).strong().size(11.0).color(t.text_primary))
                                     .truncate().sense(egui::Sense::click()),
                             );
                             if chev_resp.clicked() || lbl_resp.clicked() {
@@ -347,7 +348,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             total_params = sc.parameters.len();
                             if !sc.variants.is_empty() {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Model").size(10.0).color(TEXT_MUTED));
+                                    ui.label(RichText::new("Model").size(10.0).color(t.text_muted));
                                     let prev = block.variant.clone();
                                     egui::ComboBox::from_id_salt(format!("var_{}", block.module_id))
                                         .selected_text(&block.variant).width(142.0)
@@ -382,8 +383,8 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             }
                         }
                         ui.add_space(2.0);
-                        let cfg_btn = egui::Button::new(RichText::new("Configure (Ansys)...").size(10.0).color(TEXT_PRIMARY))
-                            .min_size(egui::vec2(ui.available_width(), 20.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE));
+                        let cfg_btn = egui::Button::new(RichText::new("Configure (Ansys)...").size(10.0).color(t.text_primary))
+                            .min_size(egui::vec2(ui.available_width(), 20.0)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.hairline));
                         if ui.add(cfg_btn).on_hover_text(format!("Edit all {total_params} solver parameters")).clicked() {
                             open_config = Some(block.module_id.clone());
                         }
@@ -403,10 +404,10 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                             egui::vec2(10.0, 14.0),
                             egui::Sense::click(),
                         );
-                        paint_chevron(ui.painter(), chev_r.center(), show_expr, TEXT_MUTED);
+                        paint_chevron(ui.painter(), chev_r.center(), show_expr, t.text_muted);
                         let hdr_resp = ui.add(
                             egui::Label::new(
-                                RichText::new("04 Boundary Conditions").strong().size(11.0),
+                                RichText::new("04 Boundary Conditions").strong().size(11.0).color(t.text_primary),
                             )
                             .sense(egui::Sense::click()),
                         );
@@ -451,7 +452,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                         ui.label(
                             RichText::new("Auto-generated predicates survive CAD re-meshing:")
                                 .size(9.0)
-                                .color(TEXT_MUTED),
+                                .color(t.text_muted),
                         );
                         for r in &state.spatial_rules.rules {
                             ui.add(
@@ -459,7 +460,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                     RichText::new(format!("{} -> {}", r.name, r.rhai_preview))
                                         .monospace()
                                         .size(8.8)
-                                        .color(TEXT_MUTED),
+                                        .color(t.text_muted),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Wrap),
                             );
@@ -477,13 +478,13 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let bw = (ui.available_width() - 8.0) / 3.0;
-                    if ui.add(egui::Button::new(RichText::new("Validate").size(10.0).color(TEXT_PRIMARY)).min_size(egui::vec2(bw, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Validate").size(10.0).color(t.text_primary)).min_size(egui::vec2(bw, 22.0)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.hairline))).clicked() {
                         state.backend.push_action(BackendAction::ValidateCase);
                     }
-                    if ui.add(egui::Button::new(RichText::new("Generate Case").size(9.5).color(TEXT_PRIMARY)).min_size(egui::vec2(bw, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, ELECTRIC_BLUE))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Generate Case").size(9.5).color(t.text_primary)).min_size(egui::vec2(bw, 22.0)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, ELECTRIC_BLUE))).clicked() {
                         state.backend.push_action(BackendAction::GenerateCase);
                     }
-                    if ui.add(egui::Button::new(RichText::new("Reset All").size(10.0).color(TEXT_MUTED)).min_size(egui::vec2(bw, 22.0)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new("Reset All").size(10.0).color(t.text_muted)).min_size(egui::vec2(bw, 22.0)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.hairline))).clicked() {
                         state.backend.push_action(BackendAction::ResetAllDefaults);
                     }
                 });
@@ -531,10 +532,11 @@ fn draw_param_row(
     val: &mut ParamValue,
 ) -> bool {
     let mut changed = false;
+    let t = current_tokens(ui.ctx());
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if !unit.is_empty() && unit != "-" {
-                ui.label(RichText::new(unit).monospace().size(9.5).color(TEXT_MUTED));
+                ui.label(RichText::new(unit).monospace().size(9.5).color(t.text_muted));
             }
             match val {
                 ParamValue::Float(f) => {
@@ -577,7 +579,7 @@ fn draw_param_row(
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.add(
-                    egui::Label::new(RichText::new(label).size(10.0).color(TEXT_MUTED)).truncate(),
+                    egui::Label::new(RichText::new(label).size(10.0).color(t.text_muted)).truncate(),
                 )
                 .on_hover_text(desc);
             });
@@ -595,6 +597,7 @@ fn draw_mesh_drag_row(
     max_decimals: usize,
 ) -> bool {
     let mut changed = false;
+    let t = current_tokens(ui.ctx());
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             changed = ui
@@ -606,7 +609,7 @@ fn draw_mesh_drag_row(
                 )
                 .changed();
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new(label).size(10.0).color(TEXT_MUTED));
+                ui.label(RichText::new(label).size(10.0).color(t.text_muted));
             });
         });
     });
@@ -625,10 +628,10 @@ fn offline_param_meta(key: &str) -> (String, &'static str, Option<f64>, Option<f
     }
 }
 
-fn block_role_badge(module_id: &str) -> (&'static str, Color32) {
+fn block_role_badge(module_id: &str, flow_col: Color32) -> (&'static str, Color32) {
     let l = module_id.to_ascii_lowercase();
     if l.contains("viscous") || l.contains("flow") {
-        ("FLOW", TEXT_PRIMARY)
+        ("FLOW", flow_col)
     } else if l.contains("energy") || l.contains("cht") {
         ("CHT", AMBER_GOLD)
     } else if l.contains("rad") {
@@ -707,6 +710,7 @@ fn draw_chips(ui: &mut egui::Ui, labels: &[&str]) {
         }
     }
 
+    let t = current_tokens(ui.ctx());
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 3.0;
         for row in rows {
@@ -714,14 +718,14 @@ fn draw_chips(ui: &mut egui::Ui, labels: &[&str]) {
                 ui.spacing_mut().item_spacing.x = gap;
                 for lbl in row {
                     egui::Frame::new()
-                        .fill(ACTIVE_PILL)
-                        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+                        .fill(t.active_pill)
+                        .stroke(Stroke::new(1.0_f32, t.hairline))
                         .corner_radius(CornerRadius::same(2))
                         .inner_margin(egui::Margin::symmetric(5, 1))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(lbl).font(font_id.clone()).color(TEXT_PRIMARY),
+                                    RichText::new(lbl).font(font_id.clone()).color(t.text_primary),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             );
@@ -733,9 +737,10 @@ fn draw_chips(ui: &mut egui::Ui, labels: &[&str]) {
 }
 
 fn draw_striped_card(ui: &mut egui::Ui, stripe: Color32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let t = current_tokens(ui.ctx());
     let frame = egui::Frame::new()
-        .fill(ELEVATED)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .fill(t.elevated)
+        .stroke(Stroke::new(1.0_f32, t.hairline))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(egui::Margin {
             left: 10,

@@ -80,6 +80,11 @@ fn parse_args() -> LaunchConfig {
                     cfg.initial_cad_path = Some(PathBuf::from(cp));
                 }
             }
+            "--theme" => {
+                if let Some(th) = args.next() {
+                    cfg.initial_theme = cfd_cockpit::ui::theme::CockpitThemeId::from_id_str(&th);
+                }
+            }
             _ => {}
         }
     }

@@ -167,7 +167,7 @@ fn vs_surface(@builtin(vertex_index) vid: u32) -> SurfOut {
     return out;
 }
 
-fn matcap_cad_clay(n_world: vec3<f32>, v_dir: vec3<f32>) -> vec3<f32> {
+fn matcap_cad_clay(n_world: vec3<f32>, v_dir: vec3<f32>, dn: f32) -> vec3<f32> {
     let nv = normalize((frame.view * vec4<f32>(n_world, 0.0)).xyz);
     let u = nv.x * 0.5 + 0.5;
     let v = nv.y * 0.5 + 0.5;
@@ -190,7 +190,6 @@ fn matcap_cad_clay(n_world: vec3<f32>, v_dir: vec3<f32>) -> vec3<f32> {
     let cavity_rim = pow(r, 3.2) * 0.16;
     let ndv = clamp(abs(dot(n_world, v_dir)), 0.0, 1.0);
     let silhouette = (1.0 - smoothstep(0.0, 0.30, ndv)) * 0.09;
-    let dn = length(fwidth(n_world));
     let cavity = 1.0 - clamp((dn - 0.04) * 0.45, 0.0, 0.26);
 
     let shade = base_grad
@@ -203,13 +202,18 @@ fn matcap_cad_clay(n_world: vec3<f32>, v_dir: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_surface(in: SurfOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     var n = normalize(in.world_normal);
+    // Compute derivative in uniform control flow before discarding hidden patches.
+    let dn = length(fwidth(n));
+    if (in.style_flag & 0x80000000u) != 0u {
+        discard;
+    }
     if !front_facing {
         n = -n;
     }
     let v = normalize(frame.camera_eye_rel.xyz - in.world_pos);
     let mode = u32(round(frame.params.x));
 
-    var col = matcap_cad_clay(n, v);
+    var col = matcap_cad_clay(n, v, dn);
     var alpha = 1.0;
 
     if mode == 1u {
@@ -227,11 +231,12 @@ fn fs_surface(in: SurfOut, @builtin(front_facing) front_facing: bool) -> @locati
 
     // FaceStyle SSBO rules (conflict red #EF233C > rule match #004AFD > hover #FEC40B)
     let fresnel_sel = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 2.2);
-    if in.style_flag == 2u {
+    let style = in.style_flag & 0x7fffffffu;
+    if style == 2u {
         let crimson = vec3<f32>(0.86, 0.018, 0.045); // linear #EF233C overlap conflict
         col = mix(col, crimson, 0.48 + 0.36 * fresnel_sel);
         alpha = max(alpha, 0.68);
-    } else if in.style_flag == 1u || frame.selection.x == (in.face_group + 1u) {
+    } else if style == 1u || frame.selection.x == (in.face_group + 1u) {
         let eblue = vec3<f32>(0.0, 0.068, 0.985); // linear #004AFD
         col = mix(col, eblue, 0.34 + 0.42 * fresnel_sel);
         if mode == 1u {
@@ -247,6 +252,9 @@ fn fs_surface(in: SurfOut, @builtin(front_facing) front_facing: bool) -> @locati
 
 @fragment
 fn fs_pick(in: SurfOut) -> @location(0) u32 {
+    if (in.style_flag & 0x80000000u) != 0u {
+        discard;
+    }
     return in.face_group + 1u;
 }
 

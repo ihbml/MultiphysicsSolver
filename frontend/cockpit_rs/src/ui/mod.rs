@@ -14,6 +14,7 @@ pub mod post_engineering_drawer;
 pub mod post_viz_cards;
 pub mod solve_drawer;
 pub mod theme;
+pub mod toasts;
 pub mod top_bar;
 pub mod viewcube;
 pub mod viewport_chrome;

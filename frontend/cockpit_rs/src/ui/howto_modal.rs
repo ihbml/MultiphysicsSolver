@@ -4,8 +4,8 @@ use egui::{Align2, Color32, CornerRadius, RichText, Stroke};
 
 use crate::state::{CockpitState, WorkspaceTab};
 use crate::ui::theme::{
-    matte_toggle, ACID_LIME, ACTIVE_BORDER, AMBER_GOLD, CARBON, ELECTRIC_BLUE, ELECTRIC_BLUE_TINT,
-    ELECTRIC_VIOLET, ELEVATED, EMERALD_OK, HAIRLINE, ROSE_RED, TEXT_MUTED, TEXT_PRIMARY,
+    current_tokens, matte_toggle, ACID_LIME, AMBER_GOLD, ELECTRIC_BLUE, ELECTRIC_BLUE_TINT,
+    ELECTRIC_VIOLET, EMERALD_OK, ROSE_RED,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,19 +39,22 @@ pub fn draw_howto_modal(ctx: &egui::Context, state: &mut CockpitState) {
     let mut active_tab = ctx.data_mut(|d| *d.get_temp_mut_or(tab_id, HowToTab::Workflow));
     let mut open = state.howto_open;
     let mut close_clicked = false;
+    let t = current_tokens(ctx);
 
-    egui::Window::new("CFDSolver — How-To & Workflow Guide (F1)")
+    let win_resp = egui::Window::new("CFDSolver - How-To & Workflow Guide (F1)")
         .open(&mut open)
+        .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .default_width(660.0)
         .min_width(520.0)
-        .default_height(460.0)
+        .default_height(510.0)
+        .min_height(430.0)
         .collapsible(false)
         .resizable(true)
         .frame(
             egui::Frame::new()
-                .fill(CARBON)
-                .stroke(Stroke::new(1.0_f32, ACTIVE_BORDER))
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0_f32, t.active_border))
                 .corner_radius(CornerRadius::same(2))
                 .inner_margin(egui::Margin::same(12)),
         )
@@ -65,9 +68,10 @@ pub fn draw_howto_modal(ctx: &egui::Context, state: &mut CockpitState) {
             });
             ui.separator();
 
+            let scroll_max_h = (ui.available_height() - 40.0).max(210.0);
             egui::ScrollArea::vertical()
                 .id_salt("howto_modal_scroll")
-                .max_height(360.0)
+                .max_height(scroll_max_h)
                 .show(ui, |ui| match active_tab {
                     HowToTab::Workflow => draw_workflow_tab(ui, state, &mut close_clicked),
                     HowToTab::Shortcuts => draw_shortcuts_tab(ui),
@@ -80,7 +84,7 @@ pub fn draw_howto_modal(ctx: &egui::Context, state: &mut CockpitState) {
                 ui.label(
                     RichText::new("Tip: Right-click any patch, physics block, or viewport space for context actions.")
                         .size(10.0)
-                        .color(TEXT_MUTED),
+                        .color(t.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Close (Esc)").clicked() {
@@ -89,12 +93,16 @@ pub fn draw_howto_modal(ctx: &egui::Context, state: &mut CockpitState) {
                 });
             });
         });
+    if let Some(ir) = win_resp {
+        ctx.move_to_top(ir.response.layer_id);
+    }
 
     ctx.data_mut(|d| d.insert_temp(tab_id, active_tab));
     state.howto_open = open && !close_clicked;
 }
 
 fn draw_workflow_tab(ui: &mut egui::Ui, state: &mut CockpitState, close_clicked: &mut bool) {
+    let t = current_tokens(ui.ctx());
     let steps: [(&str, &str, &str, Color32, WorkspaceTab); 6] = [
         (
             "01",
@@ -113,7 +121,7 @@ fn draw_workflow_tab(ui: &mut egui::Ui, state: &mut CockpitState, close_clicked:
         (
             "03",
             "Physics & Ansys Constants",
-            "Configure k-ω SST / k-ε constants, thermal Wall BCs, Shell Conduction, Radiation, and Coupling Graph.",
+            "Configure k-omega SST / k-epsilon constants, thermal Wall BCs, Shell Conduction, Radiation, and Coupling Graph.",
             AMBER_GOLD,
             WorkspaceTab::Physics,
         ),
@@ -134,7 +142,7 @@ fn draw_workflow_tab(ui: &mut egui::Ui, state: &mut CockpitState, close_clicked:
         (
             "06",
             "Compare & Pareto",
-            "Compare A/B designs with Wipe/Split mode, zero-locked ΔT diverging scale, and Pareto KPI ledger.",
+            "Compare A/B designs with Wipe/Split mode, zero-locked dT diverging scale, and Pareto KPI ledger.",
             EMERALD_OK,
             WorkspaceTab::Compare,
         ),
@@ -142,8 +150,8 @@ fn draw_workflow_tab(ui: &mut egui::Ui, state: &mut CockpitState, close_clicked:
 
     for (num, title, desc, accent, tab) in steps {
         egui::Frame::new()
-            .fill(ELEVATED)
-            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .fill(t.elevated)
+            .stroke(Stroke::new(1.0_f32, t.hairline))
             .corner_radius(CornerRadius::same(2))
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
@@ -156,8 +164,8 @@ fn draw_workflow_tab(ui: &mut egui::Ui, state: &mut CockpitState, close_clicked:
                             .color(accent),
                     );
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(title).strong().size(11.5).color(TEXT_PRIMARY));
-                        ui.label(RichText::new(desc).size(10.5).color(TEXT_MUTED));
+                        ui.label(RichText::new(title).strong().size(11.5).color(t.text_primary));
+                        ui.label(RichText::new(desc).size(10.5).color(t.text_muted));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("Jump ->").clicked() {
@@ -175,7 +183,7 @@ fn draw_workflow_tab(ui: &mut egui::Ui, state: &mut CockpitState, close_clicked:
         ui.label(
             RichText::new("Quick Config:")
                 .size(10.5)
-                .color(TEXT_MUTED),
+                .color(t.text_muted),
         );
         if ui.small_button("Viscous Constants...").clicked() {
             state.config_modal_module_id = Some("Viscous".into());
@@ -189,7 +197,14 @@ fn draw_workflow_tab(ui: &mut egui::Ui, state: &mut CockpitState, close_clicked:
 }
 
 fn draw_shortcuts_tab(ui: &mut egui::Ui) {
+    let t = current_tokens(ui.ctx());
     let rows = [
+        ("Alt+1 .. Alt+6", "Switch workspace (CAD, Meshing, Physics, Solve, Post, Compare)"),
+        ("H", "Home view (ISO + Fit)"),
+        ("G", "Toggle CAD floor grid"),
+        ("X", "Toggle X-Ray / Shaded + Edges"),
+        ("Space (Post)", "Play / Pause animation"),
+        ("Drag P1 / Pts (Post)", "Drag section plane handle or spline control points"),
         ("Left-Click (Viewport)", "Select CAD patch and synthesize candidate spatial rule"),
         (
             "Right-Click",
@@ -197,7 +212,7 @@ fn draw_shortcuts_tab(ui: &mut egui::Ui) {
         ),
         ("Right-Drag / Shift+Drag", "Pan camera in target plane"),
         ("Left-Drag / Middle-Drag", "Orbit camera around double-precision target"),
-        ("Mouse Wheel", "Logarithmic zoom (5 m -> 1 µm, Reverse-Z)"),
+        ("Mouse Wheel", "Logarithmic zoom (5 m -> 1 um, Reverse-Z)"),
         ("F", "Fit camera smoothly to geometry AABB"),
         ("Tab", "Toggle radial Pie Menu"),
         ("Ctrl+K", "Open Command Palette / Add Physics Block"),
@@ -212,8 +227,8 @@ fn draw_shortcuts_tab(ui: &mut egui::Ui) {
         .striped(true)
         .spacing([18.0, 6.0])
         .show(ui, |ui| {
-            ui.label(RichText::new("Input").strong().size(11.0).color(TEXT_MUTED));
-            ui.label(RichText::new("Action").strong().size(11.0).color(TEXT_MUTED));
+            ui.label(RichText::new("Input").strong().size(11.0).color(t.text_muted));
+            ui.label(RichText::new("Action").strong().size(11.0).color(t.text_muted));
             ui.end_row();
 
             for (key, desc) in rows {
@@ -223,13 +238,14 @@ fn draw_shortcuts_tab(ui: &mut egui::Ui) {
                         .size(10.5)
                         .color(ELECTRIC_BLUE_TINT),
                 );
-                ui.label(RichText::new(desc).size(10.5).color(TEXT_PRIMARY));
+                ui.label(RichText::new(desc).size(10.5).color(t.text_primary));
                 ui.end_row();
             }
         });
 }
 
 fn draw_panels_tab(ui: &mut egui::Ui) {
+    let t = current_tokens(ui.ctx());
     let panels = [
         (
             "Simulation Setup (Block Stack)",
@@ -247,35 +263,36 @@ fn draw_panels_tab(ui: &mut egui::Ui) {
             "Drawer in Physics mode showing coupled domains, CHT interface contact resistance, validation checks, and live sync from active blocks and rule overlaps.",
         ),
         (
-            "Post · Unlit Oklab LUTs + SI Field Calculator",
+            "Post | Unlit Oklab LUTs + SI Field Calculator",
             ROSE_RED,
             "Perceptually uniform unlit scientific shading with discrete bands, iso-lines, interactive section planes, line probes, and SI-consistent derived field expressions.",
         ),
         (
-            "Compare · A/B Wipe & Pareto Front",
+            "Compare | A/B Wipe & Pareto Front",
             EMERALD_OK,
-            "Side-by-side Split or Wipe comparison between Run A and Run B with a zero-locked diverging ΔT field and interactive Pareto KPI design ledger.",
+            "Side-by-side Split or Wipe comparison between Run A and Run B with a zero-locked diverging dT field and interactive Pareto KPI design ledger.",
         ),
     ];
 
     for (title, accent, body) in panels {
         egui::Frame::new()
-            .fill(ELEVATED)
-            .stroke(Stroke::new(1.0_f32, HAIRLINE))
+            .fill(t.elevated)
+            .stroke(Stroke::new(1.0_f32, t.hairline))
             .corner_radius(CornerRadius::same(2))
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.label(RichText::new(title).strong().size(11.5).color(accent));
-                ui.label(RichText::new(body).size(10.5).color(TEXT_PRIMARY));
+                ui.label(RichText::new(body).size(10.5).color(t.text_primary));
             });
         ui.add_space(4.0);
     }
 }
 
 fn draw_ansys_map_tab(ui: &mut egui::Ui) {
+    let t = current_tokens(ui.ctx());
     let mappings = [
         (
-            "Viscous Model (k-ω SST / k-ε)",
+            "Viscous Model (k-omega SST / k-epsilon)",
             "Viscous",
             "Right-click patch/block -> Turbulence Constants",
         ),
@@ -355,31 +372,31 @@ fn draw_ansys_map_tab(ui: &mut egui::Ui) {
                 RichText::new("Ansys Fluent Dialog")
                     .strong()
                     .size(10.5)
-                    .color(TEXT_MUTED),
+                    .color(t.text_muted),
             );
             ui.label(
                 RichText::new("CFDSolver Module")
                     .strong()
                     .size(10.5)
-                    .color(TEXT_MUTED),
+                    .color(t.text_muted),
             );
             ui.label(
                 RichText::new("Access Path")
                     .strong()
                     .size(10.5)
-                    .color(TEXT_MUTED),
+                    .color(t.text_muted),
             );
             ui.end_row();
 
             for (ansys, module, path) in mappings {
-                ui.label(RichText::new(ansys).size(10.0).color(TEXT_PRIMARY));
+                ui.label(RichText::new(ansys).size(10.0).color(t.text_primary));
                 ui.label(
                     RichText::new(module)
                         .monospace()
                         .size(10.0)
                         .color(AMBER_GOLD),
                 );
-                ui.label(RichText::new(path).size(10.0).color(TEXT_MUTED));
+                ui.label(RichText::new(path).size(10.0).color(t.text_muted));
                 ui.end_row();
             }
         });

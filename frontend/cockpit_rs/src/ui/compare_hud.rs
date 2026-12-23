@@ -36,8 +36,9 @@ const PRESET_PTOTAL: &str = "p + 0.5 * rho * dot(U, U)";
 const PRESET_QDYN: &str = "0.5 * rho * dot(U, U)";
 const PRESET_BAD: &str = "p + 0.5 * dot(U, U)";
 
-/// Draws all Compare-workspace viewport overlays: KPI delta pill, zero-centered ΔT legend,
-/// interactive A/B Wipe divider + handle pill, Pareto front plot card, and radial Pie Menu.
+/// Draws all Compare-workspace viewport overlays: KPI delta pill, zero-centered dT legend,
+/// interactive A/B Wipe divider + handle pill, and Pareto front plot card.
+/// Note: `draw_radial_pie_menu` is called globally by `app.rs` across all workspaces.
 pub fn draw_compare_overlays(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitState) {
     draw_kpi_delta_pill(ui, vp_rect, state);
     draw_delta_t_legend(ui, vp_rect, state);
@@ -45,9 +46,6 @@ pub fn draw_compare_overlays(ui: &mut egui::Ui, vp_rect: Rect, state: &mut Cockp
         draw_wipe_divider(ui, vp_rect, state);
     }
     draw_pareto_front_card(ui, vp_rect, &state.compare);
-    if state.compare.pie_menu_open {
-        draw_radial_pie_menu(ui, vp_rect, state);
-    }
 }
 
 /// Top-left monospace KPI delta pill paired with compact `Pie Menu (Tab)` and `LIC` toggles.
@@ -100,6 +98,18 @@ fn draw_kpi_delta_pill(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitStat
                                     state.compare.show_surface_lic = !state.compare.show_surface_lic;
                                     state.viewport_dirty = true;
                                 }
+                                let mode_lbl = if state.compare.mode == CompareMode::Split { "Split" } else { "Wipe" };
+                                if matte_toggle(ui, state.compare.mode == CompareMode::Split, mode_lbl)
+                                    .on_hover_text("Toggle Compare mode: Wipe | Split")
+                                    .clicked()
+                                {
+                                    state.compare.mode = if state.compare.mode == CompareMode::Split {
+                                        CompareMode::Wipe
+                                    } else {
+                                        CompareMode::Split
+                                    };
+                                    state.viewport_dirty = true;
+                                }
                                 if state.zen_mode && matte_toggle(ui, false, "Panels").clicked() {
                                     state.zen_mode = false;
                                     state.viewport_dirty = true;
@@ -116,6 +126,27 @@ fn draw_kpi_delta_pill(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitStat
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0_f32;
+                            let n_runs = state.compare.runs.len();
+                            if n_runs > 1 {
+                                if ui.small_button("<").on_hover_text("Previous Run A").clicked() {
+                                    state.compare.run_a_idx = (state.compare.run_a_idx + n_runs - 1) % n_runs;
+                                    state.viewport_dirty = true;
+                                }
+                                ui.label(RichText::new("A").monospace().size(9.5_f32).color(ELECTRIC_BLUE_TINT));
+                                if ui.small_button(">").on_hover_text("Next Run A").clicked() {
+                                    state.compare.run_a_idx = (state.compare.run_a_idx + 1) % n_runs;
+                                    state.viewport_dirty = true;
+                                }
+                                if ui.small_button("<").on_hover_text("Previous Run B").clicked() {
+                                    state.compare.run_b_idx = (state.compare.run_b_idx + n_runs - 1) % n_runs;
+                                    state.viewport_dirty = true;
+                                }
+                                ui.label(RichText::new("B").monospace().size(9.5_f32).color(ACID_LIME));
+                                if ui.small_button(">").on_hover_text("Next Run B").clicked() {
+                                    state.compare.run_b_idx = (state.compare.run_b_idx + 1) % n_runs;
+                                    state.viewport_dirty = true;
+                                }
+                            }
                             if ui.add(egui::Button::new(RichText::new("Run A...").size(9.5_f32).color(TEXT_PRIMARY)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2))).clicked() {
                                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     state.backend.push_action(BackendAction::SetCompareRun { slot_b: false, case_dir: dir });
@@ -340,7 +371,8 @@ fn draw_pareto_front_card(ui: &mut egui::Ui, vp_rect: Rect, compare: &CompareSta
 }
 
 /// 6-sector matte radial Pie Menu centered inside `vp_rect` (or at `state.compare.pie_center`).
-fn draw_radial_pie_menu(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitState) {
+/// Invoked globally by `app.rs` across all workspaces when `Tab` is pressed.
+pub fn draw_radial_pie_menu(ui: &mut egui::Ui, vp_rect: Rect, state: &mut CockpitState) {
     let pad = PIE_OUTER_R + 14.0_f32;
     let raw_c = if state.compare.pie_center[0] > 1.0_f32 && state.compare.pie_center[1] > 1.0_f32 {
         Pos2::new(state.compare.pie_center[0], state.compare.pie_center[1])

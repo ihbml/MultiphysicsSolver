@@ -91,6 +91,13 @@ fn cube_faces() -> [CubeFace; 6] {
     ]
 }
 
+pub const FACE_LABEL_MIN_NZ: f32 = 0.24_f32;
+
+/// Returns whether a ViewCube face label should be drawn for camera-space normal `nz`.
+pub fn should_draw_face_label(nz: f32) -> bool {
+    nz >= FACE_LABEL_MIN_NZ
+}
+
 /// Tests if point `p` lies inside a convex quad `q` (either CW or CCW winding).
 pub fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
     let mut pos_sign = false;
@@ -112,8 +119,8 @@ pub fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
 }
 
 pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Option<ViewCubeAction> {
-    let center = Pos2::new(vp_rect.right() - 56.0_f32, vp_rect.top() + 56.0_f32);
-    let scale = 23.0_f32;
+    let center = Pos2::new(vp_rect.right() - 58.0_f32, vp_rect.top() + 58.0_f32);
+    let scale = 24.5_f32;
     let view = camera.view_matrix_relative(DVec3::ZERO);
     let painter = ui.painter_at(vp_rect);
     let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -121,18 +128,18 @@ pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Opti
     // Subtle matte backdrop ring
     painter.circle_filled(
         center,
-        42.0_f32,
+        45.0_f32,
         Color32::from_rgba_unmultiplied(17, 18, 23, 145),
     );
     painter.circle_stroke(
         center,
-        42.0_f32,
+        45.0_f32,
         Stroke::new(1.0_f32, HAIRLINE.gamma_multiply(0.8_f32)),
     );
 
     // Home button (vector house icon) tucked beside top-left of ViewCube
     let home_rect = Rect::from_center_size(
-        Pos2::new(center.x - 40.0_f32, center.y - 31.0_f32),
+        Pos2::new(center.x - 44.0_f32, center.y - 34.0_f32),
         egui::vec2(22.0_f32, 22.0_f32),
     );
     let home_resp = ui
@@ -184,6 +191,7 @@ pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Opti
         quad: [Pos2; 4],
         center: Pos2,
         depth_z: f32,
+        nz: f32,
         shade: f32,
     }
     let project = |p: Vec3| -> (Pos2, f32) {
@@ -198,7 +206,8 @@ pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Opti
     let mut visible: Vec<ProjectedFace> = Vec::with_capacity(4);
     for f in cube_faces() {
         let nv = view.transform_vector3(f.normal);
-        if nv.z <= 0.04_f32 {
+        let nz = nv.normalize_or(Vec3::Z).z;
+        if nz <= 0.04_f32 {
             continue;
         }
         let mut quad = [Pos2::ZERO; 4];
@@ -219,6 +228,7 @@ pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Opti
             quad,
             center: Pos2::new(c.x * 0.25_f32, c.y * 0.25_f32),
             depth_z: z_sum * 0.25_f32,
+            nz,
             shade,
         });
     }
@@ -253,35 +263,40 @@ pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Opti
             fill,
             Stroke::new(1.0_f32, stroke),
         ));
-        painter.text(
-            f.center,
-            egui::Align2::CENTER_CENTER,
-            f.label,
-            FontId::monospace(8.0_f32),
-            if is_hov { Color32::WHITE } else { TEXT_PRIMARY },
-        );
+        if should_draw_face_label(f.nz) {
+            painter.text(
+                f.center,
+                egui::Align2::CENTER_CENTER,
+                f.label,
+                FontId::monospace(8.0_f32),
+                if is_hov { Color32::WHITE } else { TEXT_PRIMARY },
+            );
+        }
     }
 
-    // RGB triad axis stubs anchored at corner (-1, -1, -1)
-    let (origin_pt, _) = project(Vec3::new(-1.05, -1.05, -1.05));
+    // Screen-anchored mini RGB triad at bottom-left corner of ViewCube — zero face-label overlap!
+    let origin_pt = Pos2::new(center.x - 36.0_f32, center.y + 34.0_f32);
+    painter.circle_filled(origin_pt, 2.0_f32, Color32::from_rgb(0x9A, 0xA3, 0xB4));
     for (dir, lbl, col) in [
         (Vec3::X, "X", Color32::from_rgb(239, 68, 68)),
         (Vec3::Y, "Y", Color32::from_rgb(34, 197, 94)),
         (Vec3::Z, "Z", Color32::from_rgb(59, 130, 246)),
     ] {
-        let (tip, _) = project(Vec3::new(-1.05, -1.05, -1.05) + dir * 0.72);
-        painter.line_segment([origin_pt, tip], Stroke::new(1.4_f32, col));
+        let v = view.transform_vector3(dir);
+        let tip = Pos2::new(origin_pt.x + v.x * 15.0_f32, origin_pt.y - v.y * 15.0_f32);
+        let lbl_pt = Pos2::new(origin_pt.x + v.x * 22.0_f32, origin_pt.y - v.y * 22.0_f32);
+        painter.line_segment([origin_pt, tip], Stroke::new(1.5_f32, col));
         painter.text(
-            tip,
+            lbl_pt,
             egui::Align2::CENTER_CENTER,
             lbl,
-            FontId::monospace(8.0_f32),
+            FontId::monospace(8.5_f32),
             col,
         );
     }
 
     // Click handling across the cube area
-    let cube_hit = Rect::from_center_size(center, egui::vec2(76.0_f32, 76.0_f32));
+    let cube_hit = Rect::from_center_size(center, egui::vec2(86.0_f32, 86.0_f32));
     let resp = ui.interact(cube_hit, ui.id().with("viewcube_body"), egui::Sense::click());
     if resp.clicked() {
         if let Some(i) = hovered_idx {
@@ -306,5 +321,13 @@ mod tests {
         assert!(point_in_quad(Pos2::new(5.0, 5.0), &q));
         assert!(!point_in_quad(Pos2::new(15.0, 5.0), &q));
         assert_eq!(cube_faces().len(), 6);
+    }
+
+    #[test]
+    fn viewcube_face_label_foreshortening_threshold() {
+        assert!(!should_draw_face_label(0.0_f32));
+        assert!(!should_draw_face_label(FACE_LABEL_MIN_NZ - 0.001_f32));
+        assert!(should_draw_face_label(FACE_LABEL_MIN_NZ));
+        assert!(should_draw_face_label(0.85_f32));
     }
 }

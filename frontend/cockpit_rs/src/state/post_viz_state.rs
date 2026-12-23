@@ -236,48 +236,64 @@ pub struct PostVizState {
 impl PostVizState {
     /// Initializes 3D post-visualization state sized to the given SI bounding box.
     pub fn from_surface_bounds(aabb_min: [f64; 3], aabb_max: [f64; 3]) -> Self {
+        let span_axis = crate::state::post_state::detect_dominant_axis(aabb_min, aabb_max);
         let hx = (aabb_max[0] - aabb_min[0]).abs();
         let hy = (aabb_max[1] - aabb_min[1]).abs();
-        let y_mid = if hy > 1.0e-6_f64 {
+        let y_mid = if span_axis == 1 && hy > 1.0e-6_f64 {
             (hy * (0.008_f64 / 0.14_f64)) as f32
         } else {
-            0.008_f32
+            0.0_f32
         };
         let x_off = if hx > 1.0e-6_f64 { (hx * 0.05_f64) as f32 } else { 0.0_f32 };
+        let (p1_yaw, p1_pitch, p1_origin) = match span_axis {
+            0 => (90.0_f32, 0.0_f32, [0.0_f32, 0.0_f32, 0.0_f32]),
+            2 => (0.0_f32, 0.0_f32, [0.0_f32, 0.0_f32, 0.0_f32]),
+            _ => (0.0_f32, 90.0_f32, [0.0_f32, y_mid, 0.0_f32]),
+        };
 
         let mut p1 = ExtraSlicePlane {
             enabled: false,
             label: "P1 Span".into(),
-            origin: [0.0_f32, y_mid, 0.0_f32],
+            origin: p1_origin,
             normal: [0.0_f32, 1.0_f32, 0.0_f32],
-            yaw_deg: 0.0_f32,
-            pitch_deg: 90.0_f32,
+            yaw_deg: p1_yaw,
+            pitch_deg: p1_pitch,
             clip_surface: false,
             opacity: 0.85_f32,
             show_contours: true,
         };
         p1.update_normal_from_angles();
 
+        let (p2_yaw, p2_pitch, p2_origin) = if span_axis == 2 {
+            (90.0_f32, 0.0_f32, [0.0_f32, 0.0_f32, 0.0_f32])
+        } else {
+            (90.0_f32, 0.0_f32, [x_off, 0.0_f32, 0.0_f32])
+        };
         let mut p2 = ExtraSlicePlane {
             enabled: false,
             label: "P2 Chord".into(),
-            origin: [x_off, 0.0_f32, 0.0_f32],
+            origin: p2_origin,
             normal: [1.0_f32, 0.0_f32, 0.0_f32],
-            yaw_deg: 90.0_f32,
-            pitch_deg: 0.0_f32,
+            yaw_deg: p2_yaw,
+            pitch_deg: p2_pitch,
             clip_surface: false,
             opacity: 0.78_f32,
             show_contours: true,
         };
         p2.update_normal_from_angles();
 
+        let (p3_yaw, p3_pitch) = if span_axis == 2 {
+            (0.0_f32, 90.0_f32)
+        } else {
+            (0.0_f32, 0.0_f32)
+        };
         let mut p3 = ExtraSlicePlane {
             enabled: false,
             label: "P3 Pitch".into(),
             origin: [0.0_f32, 0.0_f32, 0.0_f32],
             normal: [0.0_f32, 0.0_f32, 1.0_f32],
-            yaw_deg: 0.0_f32,
-            pitch_deg: 0.0_f32,
+            yaw_deg: p3_yaw,
+            pitch_deg: p3_pitch,
             clip_surface: false,
             opacity: 0.72_f32,
             show_contours: true,

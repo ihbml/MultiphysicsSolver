@@ -145,6 +145,26 @@ pub fn dispatch_backend_actions(
     for action in actions {
         match action {
             BackendAction::ResetAllDefaults => state.reset_all_to_defaults(),
+            BackendAction::ReconnectBackend => {
+                // Actual IPC respawn handled in CfdCockpitApp::handle_special_backend_actions.
+                state.last_status_msg = "Reconnecting to backend.ipc.service...".into();
+            }
+            BackendAction::CancelActiveJob => {
+                if let Some(job_id) = state.backend.active_solver_job_id.take() {
+                    if let Some(ipc) = ipc {
+                        let _ = ipc.request_job_cancel(&job_id);
+                    }
+                    state.solve.running = false;
+                    state.solve.paused = false;
+                    state.last_status_msg = format!("Cancelled solver job {job_id}");
+                } else if let Some(job_id) = state.backend.active_opt_job_id.take() {
+                    if let Some(ipc) = ipc {
+                        let _ = ipc.request_job_cancel(&job_id);
+                    }
+                    state.backend.opt_status_summary = format!("Cancelled {job_id}");
+                    state.last_status_msg = format!("Cancelled optimization job {job_id}");
+                }
+            }
             BackendAction::OpenCaseDir(dir) => {
                 let loaded = load_case_polymesh(&dir, state, camera);
                 state.backend.active_case_dir = Some(dir.clone());

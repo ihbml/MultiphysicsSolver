@@ -46,6 +46,7 @@ pub struct ProjectIntent {
     pub mesh: Option<ProjectMeshConfig>,
     pub refinement_zones: Vec<ProjectRefinementZone>,
     pub field_presets: Vec<ProjectFieldPreset>,
+    pub ui_theme: Option<String>,
 }
 
 impl ProjectIntent {
@@ -56,6 +57,9 @@ impl ProjectIntent {
         out.push_str(&format!("geometry_name = \"{}\"\n", escape_toml_str(&self.geometry_name)));
         out.push_str(&format!("import_unit = \"{}\"\n", escape_toml_str(&self.import_unit)));
         out.push_str(&format!("schema_version = {}\n", self.schema_version));
+        if let Some(ref th) = self.ui_theme {
+            out.push_str(&format!("ui_theme = \"{}\"\n", escape_toml_str(th)));
+        }
 
         out.push_str("\n[materials]\n");
         out.push_str(&format!("fluid_material = \"{}\"\n", escape_toml_str(&self.fluid_material)));
@@ -151,6 +155,7 @@ impl ProjectIntent {
                     "geometry_name" => set_once(&mut p.geometry_name, parse_toml_str(val, line_no)?, section, key, line_no)?,
                     "import_unit" => set_once(&mut p.import_unit, parse_toml_str(val, line_no)?, section, key, line_no)?,
                     "schema_version" => set_once(&mut p.schema_version, parse_u32(val, line_no)?, section, key, line_no)?,
+                    "ui_theme" => set_once(&mut p.ui_theme, parse_toml_str(val, line_no)?, section, key, line_no)?,
                     _ => return Err(format!("line {line_no}: unknown key '{key}' in [project]")),
                 },
                 Section::Materials => match key {
@@ -318,6 +323,7 @@ struct PendingProject {
     schema_version: Option<u32>,
     geometry_name: Option<String>,
     import_unit: Option<String>,
+    ui_theme: Option<String>,
     fluid_material: Option<String>,
     solid_material: Option<String>,
     active_modules: Vec<(String, String)>,
@@ -349,6 +355,7 @@ impl PendingProject {
             mesh,
             refinement_zones: self.refinement_zones,
             field_presets: self.field_presets,
+            ui_theme: self.ui_theme,
         })
     }
 }
@@ -564,6 +571,7 @@ mod tests {
             mesh: None,
             refinement_zones: Vec::new(),
             field_presets: Vec::new(),
+            ui_theme: None,
         };
         let t1 = intent.to_toml_string();
         let parsed = ProjectIntent::from_toml_string(&t1).expect("valid TOML");
@@ -615,6 +623,7 @@ mod tests {
                 },
             ],
             field_presets: Vec::new(),
+            ui_theme: None,
         };
         let toml_v2 = v2.to_toml_string();
         assert!(toml_v2.find("[domain]").unwrap() < toml_v2.find("[mesh]").unwrap());
@@ -673,6 +682,7 @@ spatial_rules_count = 0\n";
                 log_scale: false,
                 zero_lock: false,
             }],
+            ui_theme: Some("t4".to_string()),
         };
         let toml_v3 = v3.to_toml_string();
         assert!(toml_v3.contains("[[field_presets]]"));

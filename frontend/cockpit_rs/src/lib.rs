@@ -2,6 +2,7 @@ pub mod app;
 pub mod app_backend;
 pub mod app_backend_payloads;
 pub mod app_post_viz;
+pub mod app_ux;
 pub mod calc;
 pub mod io;
 pub mod ipc;

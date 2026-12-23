@@ -13,6 +13,7 @@ pub const FACE_STYLE_DEFAULT: u32 = 0;
 pub const FACE_STYLE_ACTIVE_RULE: u32 = 1; // #004AFD Electric Blue
 pub const FACE_STYLE_OVERLAP: u32 = 2; // #EF233C Crimson Red
 pub const FACE_STYLE_CHT_THERMAL: u32 = 3; // #FEC40B Amber Gold
+pub const FACE_STYLE_HIDDEN_BIT: u32 = 0x8000_0000;
 
 mod vec2_serde {
     use glam::Vec2;
@@ -554,6 +555,17 @@ impl SpatialRuleStore {
     pub fn group_has_conflict(&self, group: u32) -> bool {
         self.overlaps.iter().any(|o| o.face_group == group)
     }
+
+    pub fn apply_hidden_patch_mask(&mut self, hidden_groups: &[u32]) {
+        for style in &mut self.face_styles {
+            *style &= !FACE_STYLE_HIDDEN_BIT;
+        }
+        for (idx, sample) in self.face_samples.iter().enumerate() {
+            if hidden_groups.contains(&sample.group) && idx < self.face_styles.len() {
+                self.face_styles[idx] |= FACE_STYLE_HIDDEN_BIT;
+            }
+        }
+    }
 }
 
 /// Extracts per-triangle `FaceSample`s and per-patch `PatchMetrics` from
@@ -681,5 +693,52 @@ mod tests {
         store.remove_rule(&probe_id);
         assert!(store.overlaps.is_empty());
         assert!(!store.face_styles.contains(&FACE_STYLE_OVERLAP));
+    }
+
+    #[test]
+    fn apply_hidden_patch_mask_sets_and_clears_bit_preserving_styles() {
+        let blade = build_demo_turbine_blade();
+        let mut store = SpatialRuleStore::from_surface(&blade);
+        assert!(store.face_styles.len() >= 4);
+        let probe_id = store.add_demo_overlap_conflict().expect("demo overlap conflict");
+        let conflict_group = store.overlaps[0].face_group;
+        let cht_idx = store.face_styles.iter().position(|&s| s == FACE_STYLE_CHT_THERMAL);
+        let overlap_idx = store.face_styles.iter().position(|&s| s == FACE_STYLE_OVERLAP);
+        assert!(overlap_idx.is_some());
+        let active_idx = store
+            .face_styles
+            .iter()
+            .position(|&s| s == FACE_STYLE_DEFAULT)
+            .expect("default face style");
+        let active_group = store.face_samples[active_idx].group;
+        let mut hidden = vec![conflict_group];
+        if let Some(ci) = cht_idx {
+            hidden.push(store.face_samples[ci].group);
+        }
+        store.face_styles[active_idx] = FACE_STYLE_ACTIVE_RULE;
+        hidden.push(active_group);
+
+        store.apply_hidden_patch_mask(&hidden);
+        assert_eq!(store.face_styles[active_idx] & FACE_STYLE_HIDDEN_BIT, FACE_STYLE_HIDDEN_BIT);
+        assert_eq!(store.face_styles[active_idx] & !FACE_STYLE_HIDDEN_BIT, FACE_STYLE_ACTIVE_RULE);
+        if let Some(oi) = overlap_idx {
+            assert_eq!(store.face_styles[oi] & FACE_STYLE_HIDDEN_BIT, FACE_STYLE_HIDDEN_BIT);
+            assert_eq!(store.face_styles[oi] & !FACE_STYLE_HIDDEN_BIT, FACE_STYLE_OVERLAP);
+        }
+        if let Some(ci) = cht_idx {
+            assert_eq!(store.face_styles[ci] & FACE_STYLE_HIDDEN_BIT, FACE_STYLE_HIDDEN_BIT);
+            assert_eq!(store.face_styles[ci] & !FACE_STYLE_HIDDEN_BIT, FACE_STYLE_CHT_THERMAL);
+        }
+
+        store.apply_hidden_patch_mask(&[]);
+        assert!(store.face_styles.iter().all(|&s| (s & FACE_STYLE_HIDDEN_BIT) == 0));
+        assert_eq!(store.face_styles[active_idx], FACE_STYLE_ACTIVE_RULE);
+        if let Some(oi) = overlap_idx {
+            assert_eq!(store.face_styles[oi], FACE_STYLE_OVERLAP);
+        }
+        if let Some(ci) = cht_idx {
+            assert_eq!(store.face_styles[ci], FACE_STYLE_CHT_THERMAL);
+        }
+        store.remove_rule(&probe_id);
     }
 }

@@ -43,6 +43,7 @@ struct SciOut {
     @location(2) smooth_val: f32,
     @location(3) @interpolate(flat) flat_val: f32,
     @location(4) bary: vec3<f32>,
+    @location(5) @interpolate(flat) style_flag: u32,
 };
 
 @vertex
@@ -66,6 +67,7 @@ fn vs_sci(@builtin(vertex_index) vid: u32) -> SciOut {
     out.smooth_val = vert_scalar[v_idx];
     out.flat_val = cell_scalar[tri_id];
     out.bary = bary;
+    out.style_flag = face_style[tri_id];
     return out;
 }
 
@@ -172,6 +174,10 @@ fn fs_sci(in: SciOut, @builtin(front_facing) front_facing: bool) -> @location(0)
     let fw_q = max(fwidth(q), 1.0e-4);
     let d_bary = min(min(in.bary.x, in.bary.y), in.bary.z);
     let fw_bary = max(fwidth(d_bary), 1.0e-5);
+
+    if (in.style_flag & 0x80000000u) != 0u {
+        discard;
+    }
 
     if clip_on {
         let d = dot(in.world_pos - sci.plane_origin.xyz, sci.plane_normal.xyz);

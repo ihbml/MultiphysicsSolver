@@ -77,6 +77,25 @@ impl ScalarFieldId {
     }
 }
 
+/// Returns the dominant bounding-box axis index (`0=X`, `1=Y`, `2=Z`),
+/// defaulting to `1` (`Y`) when all spans are degenerate (`< 1e-9`).
+pub fn detect_dominant_axis(aabb_min: [f64; 3], aabb_max: [f64; 3]) -> usize {
+    let sx = (aabb_max[0] - aabb_min[0]).abs();
+    let sy = (aabb_max[1] - aabb_min[1]).abs();
+    let sz = (aabb_max[2] - aabb_min[2]).abs();
+    let max_s = sx.max(sy).max(sz);
+    if !max_s.is_finite() || max_s < 1.0e-9_f64 {
+        return 1;
+    }
+    if sx >= sy && sx >= sz {
+        0
+    } else if sy >= sz {
+        1
+    } else {
+        2
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SectionPlaneState {
     pub enabled: bool,
@@ -111,9 +130,10 @@ impl LineProbeState {
         self.tw = Vec::with_capacity(n); self.yplus = Vec::with_capacity(n);
         self.uplus = Vec::with_capacity(n);
 
-        let hy = (surf.aabb_max[1] - surf.aabb_min[1]).abs().max(1.0e-6_f64);
-        let y_mid_rel = 0.5_f64 * (f64::from(self.point_a[1]) + f64::from(self.point_b[1]));
-        let s_probe = (y_mid_rel / hy + 0.5_f64).clamp(0.0_f64, 1.0_f64);
+        let span_axis = detect_dominant_axis(surf.aabb_min, surf.aabb_max);
+        let h_span = (surf.aabb_max[span_axis] - surf.aabb_min[span_axis]).abs().max(1.0e-6_f64);
+        let span_mid_rel = 0.5_f64 * (f64::from(self.point_a[span_axis]) + f64::from(self.point_b[span_axis]));
+        let s_probe = (span_mid_rel / h_span + 0.5_f64).clamp(0.0_f64, 1.0_f64);
         let span_bias = 2.0_f64 * s_probe - 1.0_f64;
         let denom = (n - 1) as f64;
 
@@ -203,15 +223,34 @@ pub struct PostState {
 impl PostState {
     /// Creates post-processing state with plane/probe coords relative to `render_origin`.
     pub fn from_surface(surf: &SurfaceRenderData) -> Self {
-        let hx = (surf.aabb_max[0] - surf.aabb_min[0]).abs();
+        let span_axis = detect_dominant_axis(surf.aabb_min, surf.aabb_max);
+        let mut normal = [0.0_f32; 3];
+        normal[span_axis] = 1.0_f32;
+        let chord_axis = if span_axis == 1 {
+            0
+        } else if span_axis == 0 {
+            1
+        } else {
+            let sx = (surf.aabb_max[0] - surf.aabb_min[0]).abs();
+            let sy = (surf.aabb_max[1] - surf.aabb_min[1]).abs();
+            if sy > sx { 1 } else { 0 }
+        };
         let hy = (surf.aabb_max[1] - surf.aabb_min[1]).abs();
-        let y_mid = if hy > 1.0e-6_f64 { (hy * (0.008_f64 / 0.14_f64)) as f32 } else { 0.008_f32 };
-        let half_x = if hx > 1.0e-6_f64 { (hx * 0.72_f64) as f32 } else { 0.045_f32 };
+        let h_chord = (surf.aabb_max[chord_axis] - surf.aabb_min[chord_axis]).abs();
+        let half_chord = if h_chord > 1.0e-6_f64 { (h_chord * 0.72_f64) as f32 } else { 0.045_f32 };
+        let mut origin = [0.0_f32; 3];
+        if span_axis == 1 {
+            origin[1] = if hy > 1.0e-6_f64 { (hy * (0.008_f64 / 0.14_f64)) as f32 } else { 0.008_f32 };
+        }
+        let mut point_a = origin;
+        let mut point_b = origin;
+        point_a[chord_axis] = -half_chord;
+        point_b[chord_axis] = half_chord;
 
         let mut line_probe = LineProbeState {
             enabled: false,
-            point_a: [-half_x, y_mid, 0.0_f32],
-            point_b: [half_x, y_mid, 0.0_f32],
+            point_a,
+            point_b,
             n_samples: 64,
             hovered_sample: None,
             xc: Vec::new(), cp: Vec::new(), tw: Vec::new(),
@@ -225,8 +264,8 @@ impl PostState {
             flat_per_cell: false, inject_demo_nan: false, auto_range: true,
             min_val: 0.0_f32, max_val: 1.0_f32,
             section_plane: SectionPlaneState {
-                enabled: false, origin: [0.0_f32, y_mid, 0.0_f32],
-                normal: [0.0_f32, 1.0_f32, 0.0_f32], cap_hatched: true, amber_rim: true,
+                enabled: false, origin,
+                normal, cap_hatched: true, amber_rim: true,
             },
             line_probe, vertex_scalars: Vec::new(), cell_scalars: Vec::new(),
             cell_vectors: Vec::new(), show_velocity_vectors: false,
@@ -637,5 +676,14 @@ mod tests {
         post.apply_look_preset(PresentationLookPreset::MeshWallQa, &surf);
         assert_eq!(post.active_field, ScalarFieldId::Skewness);
         assert!(post.flat_per_cell && !post.viz.any_3d_active());
+    }
+
+    #[test]
+    fn detect_dominant_axis_handles_y_span_z_span_and_degenerate() {
+        let surf = build_demo_turbine_blade();
+        assert_eq!(detect_dominant_axis(surf.aabb_min, surf.aabb_max), 1);
+        assert_eq!(detect_dominant_axis([0.0, 0.0, 0.0], [0.123, 0.129, 0.410]), 2);
+        assert_eq!(detect_dominant_axis([0.0, 0.0, 0.0], [0.5, 0.1, 0.2]), 0);
+        assert_eq!(detect_dominant_axis([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]), 1);
     }
 }

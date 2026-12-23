@@ -12,6 +12,10 @@ use crate::app_post_viz::{
     handle_post_export_actions, handle_post_viewport_pick, save_color_image_png,
     sync_primary_plane_to_viz, tick_post_animation,
 };
+use crate::app_ux::{
+    draw_and_handle_post_gizmos, handle_extended_shortcuts, push_status_toast_if_changed,
+    update_cursor_world_coords, ViewportUxState,
+};
 use crate::ipc::IpcClient;
 use crate::render::{CameraPreset, CameraState, ViewportRenderer};
 use crate::state::backend_session::BackendAction;
@@ -21,7 +25,7 @@ use crate::state::{BackendStatus, CockpitState, OverlayMode, WorkspaceTab};
 use crate::ui::{
     bc_hud::draw_bc_hud_overlays,
     block_stack::draw_block_stack,
-    compare_hud::draw_compare_overlays,
+    compare_hud::{draw_compare_overlays, draw_radial_pie_menu},
     context_menu::{draw_viewport_context_menu, ViewportContextMenu},
     howto_modal::draw_howto_modal,
     material_editor_modal::draw_material_editor_modal,
@@ -32,7 +36,8 @@ use crate::ui::{
     solve_drawer::{
         draw_defect_cell_callout, draw_solve_monitor_drawer, draw_solve_right_inspector,
     },
-    theme::apply_cockpit_theme,
+    theme::{apply_cockpit_theme, CockpitThemeId},
+    toasts::{draw_modal_scrim, draw_toast_stack, prune_expired_toasts},
     top_bar::draw_top_bar,
     viewcube::{draw_viewcube, ViewCubeAction},
     viewport_chrome::{
@@ -55,6 +60,7 @@ pub struct LaunchConfig {
     pub post_mode: Option<String>,
     pub export_report_path: Option<PathBuf>,
     pub initial_cad_path: Option<PathBuf>,
+    pub initial_theme: Option<CockpitThemeId>,
 }
 
 pub struct CfdCockpitApp {
@@ -72,15 +78,17 @@ pub struct CfdCockpitApp {
     screenshot_requested: bool,
     frame_counter: u32,
     viewport_ctx_menu: ViewportContextMenu,
+    ux: ViewportUxState,
+    last_toast_msg: String,
     startup_instant: std::time::Instant,
     last_frame_instant: std::time::Instant,
 }
 
 impl CfdCockpitApp {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: LaunchConfig) -> Self {
-        apply_cockpit_theme(&cc.egui_ctx);
-
         let mut state = CockpitState::default();
+        if let Some(th) = cfg.initial_theme { state.ui_theme = th; }
+        apply_cockpit_theme(&cc.egui_ctx, state.ui_theme);
         if let Some(t) = cfg.initial_tab { state.set_tab(t); }
         if let Some(s) = cfg.initial_shading { state.shading = s; }
         if let Some(o) = cfg.initial_overlays { state.overlay_mode = o; }
@@ -173,6 +181,8 @@ impl CfdCockpitApp {
             screenshot_requested: false,
             frame_counter: 0,
             viewport_ctx_menu: ViewportContextMenu::default(),
+            ux: ViewportUxState::default(),
+            last_toast_msg: String::new(),
             startup_instant: std::time::Instant::now(),
             last_frame_instant: std::time::Instant::now(),
         }
@@ -288,6 +298,10 @@ impl CfdCockpitApp {
             crate::state::backend_session::RefinementZoneSpec { target_patch: z.target_patch, level: z.level, radius_m: z.radius_m, size_m: z.size_m }
         }).collect();
         apply_project_field_presets(&mut self.state, intent.field_presets);
+        if let Some(th) = intent.ui_theme.as_deref().and_then(CockpitThemeId::from_id_str) {
+            self.state.ui_theme = th;
+            self.state.theme_dirty = true;
+        }
         self.state.sync_graph();
         self.state.previz_dirty = true;
         self.state.viewport_dirty = true;
@@ -340,6 +354,7 @@ impl CfdCockpitApp {
                 crate::io::ProjectRefinementZone { target_patch: z.target_patch.clone(), level: z.level, radius_m: z.radius_m, size_m: z.size_m }
             }).collect(),
             field_presets: collect_project_field_presets(&self.state),
+            ui_theme: Some(self.state.ui_theme.id_str().to_string()),
         };
         match intent.save_to_path(&path) {
             Ok(()) => {
@@ -366,38 +381,28 @@ impl CfdCockpitApp {
         }
     }
 
+    fn reconnect_ipc(&mut self) {
+        match IpcClient::spawn_default() {
+            Ok(client) => {
+                let _ = client.request_hello();
+                let _ = client.request_schema();
+                let _ = client.request_materials_list();
+                let _ = client.request_physics_capabilities();
+                let _ = client.request_optimization_capabilities();
+                self.ipc = Some(client);
+                self.state.backend_status = BackendStatus::Connecting;
+                self.state.last_status_msg = "Reconnecting to backend.ipc.service...".into();
+            }
+            Err(err) => {
+                self.ipc = None;
+                self.state.backend_status = BackendStatus::Error(err.clone());
+                self.state.last_status_msg = format!("Reconnect failed: {err}");
+            }
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        ctx.input(|i| {
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::K) {
-                self.state.command_palette_open = !self.state.command_palette_open;
-                self.state.command_palette_query.clear();
-            }
-            if i.modifiers.shift && i.key_pressed(egui::Key::Space) {
-                self.state.zen_mode = !self.state.zen_mode;
-                self.state.viewport_dirty = true;
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) {
-                if i.modifiers.shift {
-                    self.state.redo();
-                } else {
-                    self.state.undo();
-                }
-            }
-            if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
-                self.state.redo();
-            }
-            if !i.modifiers.any() && i.key_pressed(egui::Key::F) && !ctx.wants_keyboard_input() {
-                self.camera
-                    .fit_aabb(self.state.surface.aabb_min, self.state.surface.aabb_max);
-                self.state.viewport_dirty = true;
-            }
-            if i.key_pressed(egui::Key::F1) {
-                self.state.howto_open = !self.state.howto_open;
-            }
-            if !i.modifiers.any() && i.key_pressed(egui::Key::Tab) && !ctx.wants_keyboard_input() {
-                self.state.compare.pie_menu_open = !self.state.compare.pie_menu_open;
-            }
-        });
+        handle_extended_shortcuts(ctx, &mut self.state, &mut self.camera);
     }
 }
 
@@ -407,11 +412,20 @@ impl eframe::App for CfdCockpitApp {
         let now = std::time::Instant::now();
         let dt_s = now.duration_since(self.last_frame_instant).as_secs_f32();
         self.last_frame_instant = now;
+        if self.state.theme_dirty {
+            apply_cockpit_theme(ctx, self.state.ui_theme);
+            self.state.theme_dirty = false;
+            self.state.viewport_dirty = true;
+        }
         self.poll_ipc();
         self.poll_shm();
         self.handle_shortcuts(ctx);
         if tick_post_animation(&mut self.state, &mut self.camera, dt_s) {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        push_status_toast_if_changed(&mut self.last_toast_msg, &mut self.state);
+        if prune_expired_toasts(&mut self.state.toasts, now) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(180));
         }
         let _ = &self.post_mode_init;
 
@@ -491,6 +505,8 @@ impl eframe::App for CfdCockpitApp {
         if top_actions.export_report_html_clicked { self.state.post.pending_export = Some(PostExportKind::ReportHtml); }
         if top_actions.export_probe_csv_clicked { self.state.post.pending_export = Some(PostExportKind::ProbeCsv); }
         if top_actions.reset_all_clicked { self.state.backend.push_action(BackendAction::ResetAllDefaults); }
+        if top_actions.reconnect_clicked { self.reconnect_ipc(); }
+        if top_actions.cancel_job_clicked { self.state.backend.push_action(BackendAction::CancelActiveJob); }
         if top_actions.run_solver_clicked {
             self.state.set_tab(WorkspaceTab::Solve);
             self.state.backend.push_action(BackendAction::StartSolver);
@@ -517,7 +533,6 @@ impl eframe::App for CfdCockpitApp {
         } else if self.state.tab == WorkspaceTab::Solve {
             draw_solve_monitor_drawer(ctx, &mut self.state);
         }
-        draw_command_palette(ctx, &mut self.state);
         let ctx_act = draw_viewport_context_menu(ctx, &mut self.state, &mut self.viewport_ctx_menu);
         if let Some(p) = ctx_act.preset {
             self.camera.apply_preset(p);
@@ -531,9 +546,6 @@ impl eframe::App for CfdCockpitApp {
         if ctx_act.import_cad_clicked {
             self.trigger_import_dialog();
         }
-        draw_module_config_modal(ctx, &mut self.state);
-        draw_material_editor_modal(ctx, &mut self.state);
-        draw_howto_modal(ctx, &mut self.state);
         dispatch_backend_actions(&mut self.state, self.ipc.as_ref(), &mut self.camera);
 
         // Central 3D Viewport Panel
@@ -577,6 +589,7 @@ impl eframe::App for CfdCockpitApp {
                         self.state.viewport_dirty = true;
                     }
                     if self.state.face_style_dirty {
+                        self.state.apply_patch_visibility_to_styles();
                         vp.update_face_styles(&rs.queue, &self.state.spatial_rules.face_styles);
                         self.state.face_style_dirty = false;
                         self.state.viewport_dirty = true;
@@ -650,6 +663,7 @@ impl eframe::App for CfdCockpitApp {
                             self.state.show_open_edge_warnings,
                             self.state.show_flow_arrows,
                             self.state.gizmos.show_any,
+                            self.state.tab == WorkspaceTab::Post,
                             self.state.selected_patch,
                             self.state.hovered_patch,
                         );
@@ -663,22 +677,37 @@ impl eframe::App for CfdCockpitApp {
                     .sense(egui::Sense::click_and_drag());
                     let resp = ui.add(img);
                     let vp_rect = resp.rect;
+                    let render_origin = vp.render_origin();
+                    let vol_grid_opt = vp.volume_grid().cloned();
+                    let gizmo_dragging = draw_and_handle_post_gizmos(
+                        &mut self.ux, ui, vp_rect, &self.camera, render_origin,
+                        vol_grid_opt.as_ref(), &mut self.state,
+                    );
 
-                    // Camera interaction (Orbit = Left/Middle drag, Pan = Right or Shift+drag, Dolly = Wheel)
-                    if resp.dragged_by(egui::PointerButton::Secondary)
-                        || (resp.dragged_by(egui::PointerButton::Primary)
-                            && ctx.input(|i| i.modifiers.shift))
-                    {
-                        let d = resp.drag_delta();
-                        self.camera.pan(Vec2::new(d.x, d.y));
-                        self.state.viewport_dirty = true;
-                    } else if resp.dragged_by(egui::PointerButton::Primary)
-                        || resp.dragged_by(egui::PointerButton::Middle)
-                    {
-                        let d = resp.drag_delta();
-                        self.camera.orbit(Vec2::new(d.x, d.y));
-                        self.state.viewport_dirty = true;
+                    // Camera interaction (locked while dragging a 3D plane/spline handle)
+                    let mut cam_dragging = false;
+                    if !gizmo_dragging {
+                        if resp.dragged_by(egui::PointerButton::Secondary)
+                            || (resp.dragged_by(egui::PointerButton::Primary)
+                                && ctx.input(|i| i.modifiers.shift))
+                        {
+                            let d = resp.drag_delta();
+                            self.camera.pan(Vec2::new(d.x, d.y));
+                            self.state.viewport_dirty = true;
+                            cam_dragging = true;
+                        } else if resp.dragged_by(egui::PointerButton::Primary)
+                            || resp.dragged_by(egui::PointerButton::Middle)
+                        {
+                            let d = resp.drag_delta();
+                            self.camera.orbit(Vec2::new(d.x, d.y));
+                            self.state.viewport_dirty = true;
+                            cam_dragging = true;
+                        }
                     }
+                    update_cursor_world_coords(
+                        &mut self.ux, ui, vp_rect, &self.camera, render_origin,
+                        cam_dragging, &mut self.state,
+                    );
 
                     if resp.hovered() {
                         let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
@@ -718,7 +747,6 @@ impl eframe::App for CfdCockpitApp {
                     }
 
                     // Contextual 3D overlays: BC HUD (CAD/Physics), Defect Cell (Solve), Legend (Post), ViewCube + Home
-                    let render_origin = vp.render_origin();
                     if self.state.tab == WorkspaceTab::Physics {
                         draw_bc_hud_overlays(
                             ui,
@@ -752,6 +780,9 @@ impl eframe::App for CfdCockpitApp {
                     } else if self.state.tab == WorkspaceTab::Compare {
                         draw_compare_overlays(ui, vp_rect, &mut self.state);
                     }
+                    if self.state.compare.pie_menu_open {
+                        draw_radial_pie_menu(ui, vp_rect, &mut self.state);
+                    }
 
                     if let Some(action) = draw_viewcube(ui, vp_rect, &self.camera) {
                         match action {
@@ -775,5 +806,17 @@ impl eframe::App for CfdCockpitApp {
                     handle_post_export_actions(&mut self.state, Some(vp), Some(rs));
                 }
             });
+
+        // Draw scrim + foreground modals + toasts AFTER CentralPanel so scrim never dims modals
+        let modal_open = self.state.howto_open
+            || self.state.config_modal_module_id.is_some()
+            || self.state.backend.material_editor_open
+            || self.state.command_palette_open;
+        draw_modal_scrim(ctx, modal_open);
+        draw_command_palette(ctx, &mut self.state);
+        draw_module_config_modal(ctx, &mut self.state);
+        draw_material_editor_modal(ctx, &mut self.state);
+        draw_howto_modal(ctx, &mut self.state);
+        draw_toast_stack(ctx, &mut self.state.toasts);
     }
 }
