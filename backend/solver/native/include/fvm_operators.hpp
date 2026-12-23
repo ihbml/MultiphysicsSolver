@@ -239,6 +239,389 @@ inline std::vector<Vec3> compute_gradients_wls(
     return grad;
 }
 
+// Precomputed cell-centered WLS geometric weight stencil L_{i,k} = G_i^{-1} (w_k * delta_{i,k}).
+// Reusing this cache avoids 3x3 Gram matrix assembly/inversion and BC patch lookups per outer iter.
+struct WlsStencilCache {
+    int64_t n_cells = 0;
+    std::vector<int64_t> row_offsets;   // size n_cells + 1
+    std::vector<double> wx;
+    std::vector<double> wy;
+    std::vector<double> wz;
+    std::vector<int64_t> nbr_cell;      // >= 0 for internal cell, -1 for static Dirichlet face
+    std::vector<int64_t> face_id;       // originating face index metadata
+    std::vector<double> dirichlet_val;  // static Dirichlet value when nbr_cell == -1
+    std::vector<uint8_t> entry_kind;    // static_cast<uint8_t>(ScalarBcKind)
+    std::vector<uint8_t> cell_active;   // 1 if active, 0 if skipped by active_region filter
+};
+
+template <typename BcEval>
+inline WlsStencilCache build_wls_stencil_cache(
+    const FvmMeshLayout& mesh,
+    BcEval&& bc_eval,
+    const int32_t* cell_region = nullptr,
+    int32_t active_region = -1,
+    ScalarBcKind interface_bc = ScalarBcKind::empty,
+    double interface_val = 0.0
+) {
+    WlsStencilCache cache;
+    const int64_t n_cells = mesh.n_cells;
+    cache.n_cells = n_cells;
+    cache.row_offsets.assign(static_cast<size_t>(n_cells) + 1, 0);
+    cache.cell_active.assign(static_cast<size_t>(n_cells), 0);
+    if (n_cells <= 0) return cache;
+
+    std::vector<int64_t> counts(static_cast<size_t>(n_cells), 0);
+    std::atomic<bool> failed{false};
+
+    // Pass 1: count contributing (internal / Dirichlet) entries per active cell.
+    // Neumann/symmetry entries have dv = 0 so they enter only the Gram matrix G_i.
+    #pragma omp parallel for schedule(static) if (n_cells > 2048)
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            if (active_region >= 0 && cell_region && cell_region[si] != active_region) {
+                continue;
+            }
+            cache.cell_active[si] = 1;
+            const Vec3 xi = mesh.cell(i);
+            int64_t cnt = 0;
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t p = mesh.faces.owner[sf];
+                const int64_t n = mesh.faces.neighbor[sf];
+                const int64_t other = (p == i) ? n : p;
+                Vec3 delta{};
+                bool active_dv = false;
+                if (other >= 0) {
+                    const bool cross_region = cell_region && (
+                        (active_region >= 0 && cell_region[static_cast<size_t>(other)] != active_region) ||
+                        (active_region == -2 && cell_region[static_cast<size_t>(other)] != cell_region[si])
+                    );
+                    if (cross_region) {
+                        if (interface_bc == ScalarBcKind::dirichlet) {
+                            delta = mesh.fcenter(f) - xi;
+                            active_dv = true;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        delta = mesh.cell(other) - xi;
+                        active_dv = true;
+                    }
+                } else {
+                    double bc_val = 0.0;
+                    const ScalarBcKind kind = bc_eval(f, 0.0, bc_val);
+                    if (kind == ScalarBcKind::dirichlet) {
+                        delta = mesh.fcenter(f) - xi;
+                        active_dv = true;
+                    } else {
+                        continue;
+                    }
+                }
+                if (active_dv && norm2(delta) > 1e-30) {
+                    ++cnt;
+                }
+            }
+            counts[si] = cnt;
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) {
+        throw std::runtime_error("build_wls_stencil_cache (pass 1) failed in OpenMP region");
+    }
+
+    for (int64_t i = 0; i < n_cells; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        cache.row_offsets[si + 1] = cache.row_offsets[si] + counts[si];
+    }
+    const size_t total = static_cast<size_t>(cache.row_offsets[static_cast<size_t>(n_cells)]);
+    cache.wx.resize(total);
+    cache.wy.resize(total);
+    cache.wz.resize(total);
+    cache.nbr_cell.resize(total);
+    cache.face_id.resize(total);
+    cache.dirichlet_val.resize(total);
+    cache.entry_kind.resize(total);
+
+    // Pass 2: assemble cell Gram matrix G_i (including Neumann/symmetry reflections) and invert per entry.
+    failed.store(false, std::memory_order_relaxed);
+    #pragma omp parallel for schedule(static) if (n_cells > 2048)
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            if (!cache.cell_active[si]) continue;
+
+            const Vec3 xi = mesh.cell(i);
+            double a[3][3]{};
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t p = mesh.faces.owner[sf];
+                const int64_t n = mesh.faces.neighbor[sf];
+                const int64_t other = (p == i) ? n : p;
+                Vec3 delta{};
+                if (other >= 0) {
+                    const bool cross_region = cell_region && (
+                        (active_region >= 0 && cell_region[static_cast<size_t>(other)] != active_region) ||
+                        (active_region == -2 && cell_region[static_cast<size_t>(other)] != cell_region[si])
+                    );
+                    if (cross_region) {
+                        if (interface_bc == ScalarBcKind::dirichlet) {
+                            delta = mesh.fcenter(f) - xi;
+                        } else if (interface_bc == ScalarBcKind::symmetry || interface_bc == ScalarBcKind::neumann_zero) {
+                            const Vec3 s = mesh.farea(f);
+                            const double s2 = std::max(norm2(s), 1e-30);
+                            const Vec3 df = mesh.fcenter(f) - xi;
+                            delta = s * (2.0 * dot(df, s) / s2);
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        delta = mesh.cell(other) - xi;
+                    }
+                } else {
+                    double bc_val = 0.0;
+                    const ScalarBcKind kind = bc_eval(f, 0.0, bc_val);
+                    if (kind == ScalarBcKind::dirichlet) {
+                        delta = mesh.fcenter(f) - xi;
+                    } else if (kind == ScalarBcKind::symmetry || kind == ScalarBcKind::neumann_zero) {
+                        const Vec3 s = mesh.farea(f);
+                        const double s2 = std::max(norm2(s), 1e-30);
+                        const Vec3 df = mesh.fcenter(f) - xi;
+                        delta = s * (2.0 * dot(df, s) / s2);
+                    } else {
+                        continue;
+                    }
+                }
+                const double d2 = norm2(delta);
+                if (d2 <= 1e-30) continue;
+                const double w = 1.0 / d2;
+                const double d[3]{delta.x, delta.y, delta.z};
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c) {
+                        a[r][c] += w * d[r] * d[c];
+                    }
+                }
+            }
+
+            int64_t pos = cache.row_offsets[si];
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t p = mesh.faces.owner[sf];
+                const int64_t n = mesh.faces.neighbor[sf];
+                const int64_t other = (p == i) ? n : p;
+                Vec3 delta{};
+                int64_t nb_id = -1;
+                double d_val = 0.0;
+                ScalarBcKind kind = ScalarBcKind::internal;
+                if (other >= 0) {
+                    const bool cross_region = cell_region && (
+                        (active_region >= 0 && cell_region[static_cast<size_t>(other)] != active_region) ||
+                        (active_region == -2 && cell_region[static_cast<size_t>(other)] != cell_region[si])
+                    );
+                    if (cross_region) {
+                        if (interface_bc == ScalarBcKind::dirichlet) {
+                            delta = mesh.fcenter(f) - xi;
+                            nb_id = -1;
+                            d_val = interface_val;
+                            kind = ScalarBcKind::dirichlet;
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        delta = mesh.cell(other) - xi;
+                        nb_id = other;
+                        kind = ScalarBcKind::internal;
+                    }
+                } else {
+                    double bc_val = 0.0;
+                    const ScalarBcKind bkind = bc_eval(f, 0.0, bc_val);
+                    if (bkind == ScalarBcKind::dirichlet) {
+                        delta = mesh.fcenter(f) - xi;
+                        nb_id = -1;
+                        d_val = bc_val;
+                        kind = ScalarBcKind::dirichlet;
+                    } else {
+                        continue;
+                    }
+                }
+                const double d2 = norm2(delta);
+                if (d2 <= 1e-30) continue;
+                const double w = 1.0 / d2;
+                double a_tmp[3][3]{
+                    {a[0][0], a[0][1], a[0][2]},
+                    {a[1][0], a[1][1], a[1][2]},
+                    {a[2][0], a[2][1], a[2][2]}
+                };
+                double rhs[3]{w * delta.x, w * delta.y, w * delta.z};
+                const Vec3 l_ik = solve_3x3_regularized(a_tmp, rhs);
+                const size_t spos = static_cast<size_t>(pos++);
+                cache.wx[spos] = l_ik.x;
+                cache.wy[spos] = l_ik.y;
+                cache.wz[spos] = l_ik.z;
+                cache.nbr_cell[spos] = nb_id;
+                cache.face_id[spos] = f;
+                cache.dirichlet_val[spos] = d_val;
+                cache.entry_kind[spos] = static_cast<uint8_t>(kind);
+            }
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) {
+        throw std::runtime_error("build_wls_stencil_cache (pass 2) failed in OpenMP region");
+    }
+    return cache;
+}
+
+// Zero-allocation cached WLS gradient evaluation into caller-owned grad_out.
+inline void compute_gradients_wls_cached(
+    const WlsStencilCache& cache,
+    const std::vector<double>& field,
+    std::vector<Vec3>& grad_out
+) {
+    const int64_t n_cells = cache.n_cells;
+    if (static_cast<int64_t>(grad_out.size()) != n_cells) {
+        grad_out.resize(static_cast<size_t>(n_cells));
+    }
+    if (n_cells <= 0) return;
+
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (n_cells > 2048)
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            if (!cache.cell_active[si]) {
+                grad_out[si] = Vec3{};
+                continue;
+            }
+            const double phi_i = field[si];
+            double gx = 0.0, gy = 0.0, gz = 0.0;
+            const int64_t r0 = cache.row_offsets[si];
+            const int64_t r1 = cache.row_offsets[si + 1];
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t nb = cache.nbr_cell[sk];
+                const double dv = ((nb >= 0) ? field[static_cast<size_t>(nb)] : cache.dirichlet_val[sk]) - phi_i;
+                gx += cache.wx[sk] * dv;
+                gy += cache.wy[sk] * dv;
+                gz += cache.wz[sk] * dv;
+            }
+            grad_out[si] = Vec3{gx, gy, gz};
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) {
+        throw std::runtime_error("compute_gradients_wls_cached failed in OpenMP region");
+    }
+}
+
+// Smooth C^1 Venkatakrishnan (1995) limiter kernel:
+// phi(y) = (y^2 + 2y + eps^2) / (y^2 + y + 2 + eps^2).
+inline double venkatakrishnan_phi(double y, double eps2) noexcept {
+    if (y <= 0.0) return 0.0;
+    const double y2 = y * y;
+    return (y2 + 2.0 * y + eps2) / (y2 + y + 2.0 + eps2);
+}
+
+inline void compute_venkatakrishnan_limiters(
+    const FvmMeshLayout& mesh,
+    const std::vector<double>& field,
+    const std::vector<Vec3>& grad,
+    std::vector<double>& limiter_out,
+    const int32_t* cell_region = nullptr,
+    int32_t active_region = -1,
+    double k_venkat = 5.0
+) {
+    const int64_t n_cells = mesh.n_cells;
+    if (static_cast<int64_t>(limiter_out.size()) != n_cells) {
+        limiter_out.resize(static_cast<size_t>(n_cells));
+    }
+    if (n_cells <= 0) return;
+
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (n_cells > 2048)
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            if (active_region >= 0 && cell_region && cell_region[si] != active_region) {
+                limiter_out[si] = 1.0;
+                continue;
+            }
+            const double phi_i = field[si];
+            double phi_min = phi_i;
+            double phi_max = phi_i;
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t p = mesh.faces.owner[sf];
+                const int64_t n = mesh.faces.neighbor[sf];
+                const int64_t other = (p == i) ? n : p;
+                if (other < 0) continue;
+                const size_t so = static_cast<size_t>(other);
+                if (cell_region && (
+                    (active_region >= 0 && cell_region[so] != active_region) ||
+                    (active_region == -2 && cell_region[so] != cell_region[si])
+                )) {
+                    continue;
+                }
+                const double pv = field[so];
+                phi_min = std::min(phi_min, pv);
+                phi_max = std::max(phi_max, pv);
+            }
+
+            const double field_scale = std::max({std::abs(phi_i), phi_max - phi_min, 1e-12});
+            const double h_i = std::cbrt(std::max(mesh.volume[si], 1e-30));
+            const double eps_abs = k_venkat * std::pow(h_i, 1.5);
+            const double eps2_abs = eps_abs * eps_abs;
+            const Vec3 xi = mesh.cell(i);
+            const Vec3 gi = grad[si];
+            double psi = 1.0;
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t p = mesh.faces.owner[sf];
+                const int64_t n = mesh.faces.neighbor[sf];
+                const int64_t other = (p == i) ? n : p;
+                if (other < 0) continue;
+                const size_t so = static_cast<size_t>(other);
+                if (cell_region && (
+                    (active_region >= 0 && cell_region[so] != active_region) ||
+                    (active_region == -2 && cell_region[so] != cell_region[si])
+                )) {
+                    continue;
+                }
+                const double df = dot(gi, mesh.fcenter(f) - xi);
+                if (std::abs(df) <= 1e-15 * field_scale) continue;
+                const double dm = (df > 0.0) ? (phi_max - phi_i) : (phi_min - phi_i);
+                const double y = dm / df;
+                const double eps2 = eps2_abs / (df * df);
+                psi = std::min(psi, venkatakrishnan_phi(y, eps2));
+            }
+            limiter_out[si] = std::clamp(psi, 0.0, 1.0);
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) {
+        throw std::runtime_error("compute_venkatakrishnan_limiters failed in OpenMP region");
+    }
+}
+
 template <typename BcFaceVal>
 inline std::vector<Vec3> compute_gradients_gg(
     const FvmMeshLayout& mesh,

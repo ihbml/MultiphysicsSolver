@@ -12,6 +12,134 @@ namespace cfd_solver {
 
 namespace {
 
+// Potential-flow Hybrid Laplace Initialization: solve lap(Phi) = 0 with
+// Neumann inflow flux u_in . n and Dirichlet outlet Phi = 0, then set u^(0) = grad(Phi).
+// Only invoked for exact zero cold-start open-duct domains; falls back silently to zero.
+inline void try_hybrid_laplace_init(
+    const FvmMeshLayout& mesh,
+    const linear::SparsityMap& sparsity,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const PressureAnchorState& pa,
+    const ops::WlsStencilCache& wls_p,
+    std::vector<Vec3>& gp_buf,
+    std::vector<double>& ux,
+    std::vector<double>& uy,
+    std::vector<double>& uz
+) {
+    bool has_inlet_vel = false;
+    bool has_outlet_p = false;
+    bool all_outlets_zero_p = true;
+    double u_in_max = 0.0;
+    for (const auto& bc : pm.patches) {
+        if (bc.num_faces <= 0) continue;
+        if (bc.bc_type == BC_INLET_VELOCITY) {
+            const double um = norm(Vec3{bc.u_val[0], bc.u_val[1], bc.u_val[2]});
+            if (um > 0.0 && std::isfinite(um)) {
+                has_inlet_vel = true;
+                u_in_max = std::max(u_in_max, um);
+            }
+        } else if (bc.bc_type == BC_OUTLET_PRESSURE) {
+            has_outlet_p = true;
+            if (bc.p_val != 0.0) all_outlets_zero_p = false;
+        }
+    }
+    if (!has_inlet_vel || !has_outlet_p || !(u_in_max > 0.0)) return;
+
+    try {
+        const int64_t n_cells = mesh.n_cells;
+        linear::CSR<double> a_lap = sparsity.create_zero_matrix();
+        std::vector<double> b_lap(static_cast<size_t>(n_cells), 0.0);
+
+        for (int64_t i = 0; i < n_cells; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            const int dpos = sparsity.diag_pos[si];
+            if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
+                a_lap.val[static_cast<size_t>(dpos)] = 1.0;
+                continue;
+            }
+            double diag = 0.0;
+            double rhs = 0.0;
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const double sign = static_cast<double>(mesh.cell_faces.signs[sk]);
+                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                const int64_t other = (pn == i) ? nb : pn;
+                const double alpha_f = mesh.faces.alpha[sf];
+                if (other >= 0) {
+                    if (region[static_cast<size_t>(other)] != 0) continue;
+                    diag += alpha_f;
+                    a_lap.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] -= alpha_f;
+                } else {
+                    const int32_t pi = mesh.faces.patch_idx[sf];
+                    if (pi < 0) continue;
+                    const auto& bc = pm.patches[static_cast<size_t>(pi)];
+                    if (bc.bc_type == BC_OUTLET_PRESSURE) {
+                        diag += alpha_f;
+                    } else if (bc.bc_type == BC_INLET_VELOCITY) {
+                        const Vec3 u_in{bc.u_val[0], bc.u_val[1], bc.u_val[2]};
+                        const Vec3 s_out = mesh.farea(f) * sign;
+                        // div(grad(Phi)) = 0 => sum_{int/out} alpha_f (Phi_i - Phi_n) = sum_{in} u_in . s_out
+                        rhs += dot(u_in, s_out);
+                    }
+                }
+            }
+            if (diag <= 1e-30) {
+                a_lap.val[static_cast<size_t>(dpos)] = 1.0;
+                b_lap[si] = 0.0;
+            } else {
+                a_lap.val[static_cast<size_t>(dpos)] = diag;
+                b_lap[si] = rhs;
+            }
+        }
+
+        const linear::AMG amg_lap(a_lap);
+        const auto rep = linear::solve_fgmres_amg(a_lap, b_lap, amg_lap, 1e-4, 30, 15, 0.0);
+        if (!rep.converged || !is_all_finite(rep.x)) return;
+
+        if (all_outlets_zero_p) {
+            ops::compute_gradients_wls_cached(wls_p, rep.x, gp_buf);
+        } else {
+            gp_buf = ops::compute_gradients_wls(mesh, rep.x, [&](int64_t f, double pv, double& ov) {
+                const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+                if (pi < 0) return ops::ScalarBcKind::internal;
+                const auto& bc = pm.patches[static_cast<size_t>(pi)];
+                if (bc.bc_type == BC_OUTLET_PRESSURE) {
+                    ov = 0.0;
+                    return ops::ScalarBcKind::dirichlet;
+                }
+                if (bc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+                if (bc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+                ov = pv;
+                return ops::ScalarBcKind::neumann_zero;
+            }, region.data(), 0, ops::ScalarBcKind::neumann_zero);
+        }
+
+        const double max_allowed = 50.0 * u_in_max;
+        for (int64_t i = 0; i < n_cells; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (region[si] != 0) continue;
+            const Vec3 g = gp_buf[si];
+            if (!std::isfinite(g.x) || !std::isfinite(g.y) || !std::isfinite(g.z) || norm(g) > max_allowed) {
+                return;
+            }
+        }
+        for (int64_t i = 0; i < n_cells; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (region[si] != 0) continue;
+            ux[si] = gp_buf[si].x;
+            uy[si] = gp_buf[si].y;
+            uz[si] = gp_buf[si].z;
+        }
+    } catch (...) {
+        // Silent fallback to zero initialization
+    }
+}
+
 template <int B>
 int32_t run_coupled_impl_b(
     int64_t n_cells,
@@ -68,17 +196,22 @@ int32_t run_coupled_impl_b(
         Vec3{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]}
     );
 
-    std::vector<double> ux(static_cast<size_t>(n_cells), 0.0);
-    std::vector<double> uy(static_cast<size_t>(n_cells), 0.0);
-    std::vector<double> uz(static_cast<size_t>(n_cells), 0.0);
-    std::vector<double> p(static_cast<size_t>(n_cells), 0.0);
-    std::vector<double> temp(static_cast<size_t>(n_cells), cfg.t_ref);
+    const size_t nc = static_cast<size_t>(n_cells);
+    std::vector<double> ux(nc, 0.0);
+    std::vector<double> uy(nc, 0.0);
+    std::vector<double> uz(nc, 0.0);
+    std::vector<double> p(nc, 0.0);
+    std::vector<double> temp(nc, cfg.t_ref);
+    double max_abs_u_io = 0.0;
     for (int64_t i = 0; i < n_cells; ++i) {
         const size_t si = static_cast<size_t>(i);
         const bool fl = (region[si] == 0);
         ux[si] = fl ? u_io[3 * i + 0] : 0.0;
         uy[si] = fl ? u_io[3 * i + 1] : 0.0;
         uz[si] = fl ? u_io[3 * i + 2] : 0.0;
+        if (fl) {
+            max_abs_u_io = std::max({max_abs_u_io, std::abs(ux[si]), std::abs(uy[si]), std::abs(uz[si])});
+        }
         p[si] = fl ? p_io[i] : 0.0;
         if constexpr (B == 5) {
             if (t_io) temp[si] = t_io[i];
@@ -86,8 +219,17 @@ int32_t run_coupled_impl_b(
     }
     if (pa.any_anchor) project_component_zero_mean(p, mesh.volume, pa);
 
+    // Build reusable assembly workspace & cached WLS stencils once per solve
+    CoupledAssemblyWorkspace<B> ws;
+    init_coupled_workspace<B>(mesh, sparsity, pm, region, cfg, ws);
+
+    // Hybrid Laplace potential-flow initialization for zero cold-start open-duct flows only
+    if (has_fluid_cells && max_abs_u_io == 0.0) {
+        try_hybrid_laplace_init(mesh, sparsity, pm, region, pa, ws.wls_p, ws.gp, ux, uy, uz);
+    }
+
     // Initial momentum diagonal mobility estimate for consistent Rhie-Chow startup
-    std::vector<double> d_mob(static_cast<size_t>(n_cells), 0.0);
+    std::vector<double> d_mob(nc, 0.0);
     for (int64_t i = 0; i < n_cells; ++i) {
         const size_t si = static_cast<size_t>(i);
         if (region[si] != 0) continue;
@@ -99,8 +241,12 @@ int32_t run_coupled_impl_b(
         }
         d_mob[si] = mesh.volume[si] / std::max(a_est, 1e-12);
     }
+    const std::vector<double>* temp_ptr = (B == 5) ? &temp : nullptr;
     std::vector<double> face_mass(static_cast<size_t>(n_faces), 0.0);
-    update_coupled_face_mass(mesh, pm, region, cfg, ux, uy, uz, p, d_mob, face_mass);
+    update_coupled_face_mass(
+        mesh, pm, region, cfg, ux, uy, uz, p, d_mob, face_mass,
+        ws.wls_p, ws.gp, &ws.wls_u, &ws.gux, &ws.guy, &ws.guz, temp_ptr
+    );
 
     const int max_iters = std::max(1, cfg.max_iters);
     const double tol_rel = (cfg.tol_rel > 0.0) ? cfg.tol_rel : 1e-6;
@@ -119,90 +265,109 @@ int32_t run_coupled_impl_b(
     double res_u = 0.0, res_p = 0.0, res_t = 0.0, max_cont_err = 0.0, mass_imb = 0.0;
     double res0_norm = -1.0, res_prev = 0.0;
     bool rolled_back_once = false;
-    std::vector<double> ux_good = ux, uy_good = uy, uz_good = uz, p_good = p, t_good = temp, fm_good = face_mass;
+    bool has_ho_good = false;
     const double cfl_max = 1e6;
 
-    for (int outer = 0; outer < max_iters; ++outer) {
-        const std::vector<double> ux_prev = ux, uy_prev = uy, uz_prev = uz, p_prev = p, t_prev = temp;
+    // Pre-allocate all outer-loop scratch/snapshot buffers once (zero per-iter heap realloc)
+    std::vector<double> ux_prev(nc), uy_prev(nc), uz_prev(nc), p_prev(nc), t_prev(nc);
+    std::vector<double> ux_good = ux, uy_good = uy, uz_good = uz, p_good = p, t_good = temp;
+    std::vector<double> fm_good = face_mass, d_mob_good = d_mob;
+    std::vector<double> ho_good(nc * 3, 0.0);
+    std::vector<double> ux_t(nc), uy_t(nc), uz_t(nc), p_t(nc), t_t(nc);
+    std::vector<double> dx(nc * B, 0.0);
 
-        CoupledAssemblyResult<B> sys;
+    for (int outer = 0; outer < max_iters; ++outer) {
+        std::copy(ux.begin(), ux.end(), ux_prev.begin());
+        std::copy(uy.begin(), uy.end(), uy_prev.begin());
+        std::copy(uz.begin(), uz.end(), uz_prev.begin());
+        std::copy(p.begin(), p.end(), p_prev.begin());
+        std::copy(temp.begin(), temp.end(), t_prev.begin());
+
         assemble_coupled_defect_system<B>(
             mesh, sparsity, pm, region, kappa_cell, cfg,
-            ux, uy, uz, p, temp, face_mass, d_mob, cfl_pseudo, pa, sys
+            ux, uy, uz, p, temp, face_mass, d_mob, cfl_pseudo, pa, ws, outer, true
         );
-        d_mob = sys.d_mob;
+        std::copy(ws.d_mob.begin(), ws.d_mob.end(), d_mob.begin());
+
         if (res0_norm < 0.0) {
-            if (!std::isfinite(sys.steady_res_norm)) {
+            if (!std::isfinite(ws.steady_res_norm)) {
                 throw std::domain_error("Non-finite initial steady residual in COUPLED solver");
             }
-            res0_norm = std::max(sys.steady_res_norm, 1e-30);
+            res0_norm = std::max(ws.steady_res_norm, 1e-30);
             res_prev = res0_norm;
-        } else if (!rolled_back_once && outer >= 1 && (!std::isfinite(sys.steady_res_norm) || sys.steady_res_norm > 2.5 * res_prev)) {
+        } else if (!rolled_back_once && outer >= 1 && (!std::isfinite(ws.steady_res_norm) || ws.steady_res_norm > 2.5 * res_prev)) {
             // Real state rollback: restore last accepted state, damp pseudo-CFL, and re-assemble
-            ux = ux_good;
-            uy = uy_good;
-            uz = uz_good;
-            p = p_good;
-            temp = t_good;
-            face_mass = fm_good;
+            std::copy(ux_good.begin(), ux_good.end(), ux.begin());
+            std::copy(uy_good.begin(), uy_good.end(), uy.begin());
+            std::copy(uz_good.begin(), uz_good.end(), uz.begin());
+            std::copy(p_good.begin(), p_good.end(), p.begin());
+            std::copy(t_good.begin(), t_good.end(), temp.begin());
+            std::copy(fm_good.begin(), fm_good.end(), face_mass.begin());
+            std::copy(d_mob_good.begin(), d_mob_good.end(), d_mob.begin());
+            std::copy(ho_good.begin(), ho_good.end(), ws.ho_corr_prev.begin());
+            ws.has_ho_prev = has_ho_good;
             cfl_pseudo = std::max(0.5, cfl_pseudo * 0.25);
             rolled_back_once = true;
             --outer;
             continue;
         }
         rolled_back_once = false;
-        ux_good = ux;
-        uy_good = uy;
-        uz_good = uz;
-        p_good = p;
-        t_good = temp;
-        fm_good = face_mass;
+        std::copy(ux.begin(), ux.end(), ux_good.begin());
+        std::copy(uy.begin(), uy.end(), uy_good.begin());
+        std::copy(uz.begin(), uz.end(), uz_good.begin());
+        std::copy(p.begin(), p.end(), p_good.begin());
+        std::copy(temp.begin(), temp.end(), t_good.begin());
+        std::copy(face_mass.begin(), face_mass.end(), fm_good.begin());
+        std::copy(d_mob.begin(), d_mob.end(), d_mob_good.begin());
+        std::copy(ws.ho_corr_prev.begin(), ws.ho_corr_prev.end(), ho_good.begin());
+        has_ho_good = ws.has_ho_prev;
+
+        // Eisenstat-Walker adaptive Krylov tolerance
+        const double rel_steady = ws.steady_res_norm / std::max(res0_norm, 1e-30);
+        const double lin_tol_k = (rel_steady < 1e-3)
+            ? lin_tol
+            : std::clamp(0.1 * rel_steady, lin_tol, 1e-2);
 
         // Choose block preconditioner
-        std::vector<double> dx(static_cast<size_t>(n_cells) * B, 0.0);
+        std::fill(dx.begin(), dx.end(), 0.0);
         auto matvec = [&](const std::vector<double>& v, std::vector<double>& av) {
-            sys.bsr.multiply_into(v, av);
+            ws.bsr.multiply_into(v, av);
         };
 
         auto run_krylov = [&](auto&& pre_fn) {
             if (cfg.linear_solver == LINEAR_GCRO_DR) {
                 const int k_rec = std::clamp(cfg.gcro_dr_k > 0 ? cfg.gcro_dr_k : 8, 1, 16);
                 const auto rep = linear::solve_gcro_dr(
-                    static_cast<int>(n_cells) * B, sys.rhs_defect, dx, matvec, pre_fn,
-                    gcro_state, k_rec, lin_tol, 150, 30
+                    static_cast<int>(n_cells) * B, ws.rhs_defect, dx, matvec, pre_fn,
+                    gcro_state, k_rec, lin_tol_k, 150, 30
                 );
                 total_linear_iters += rep.iterations;
             } else {
                 const auto rep = linear::solve_fgmres_generic(
-                    static_cast<int>(n_cells) * B, sys.rhs_defect, dx, matvec, pre_fn,
-                    lin_tol, 150, 30
+                    static_cast<int>(n_cells) * B, ws.rhs_defect, dx, matvec, pre_fn,
+                    lin_tol_k, 150, 30
                 );
                 total_linear_iters += rep.iterations;
             }
         };
 
         if (cfg.preconditioner_mode == PRECOND_BLOCK_JACOBI) {
-            const linear::BlockJacobiSmoother<B> bj(sys.bsr);
-            run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { bj.apply_sweeps(sys.bsr, r, z, 2, 0.85); });
+            const linear::BlockJacobiSmoother<B> bj(ws.bsr);
+            run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { bj.apply_sweeps(ws.bsr, r, z, 2, 0.85); });
         } else if (cfg.preconditioner_mode == PRECOND_PCD_SCHUR || cfg.linear_solver == LINEAR_BLOCK_PCD_FGMRES) {
             const linear::BlockTriangularPCD<B> pcd(
-                sys.bsr, mesh, sparsity, region, face_mass, sys.dtau_cell, pm,
+                ws.bsr, mesh, sparsity, region, face_mass, ws.dtau_cell, pm,
                 cfg.rho, cfg.mu, pa
             );
             run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { pcd.apply(r, z); });
         } else {
-            const linear::TwoStageCPR<B> cpr(sys.bsr, region);
+            const linear::TwoStageCPR<B> cpr(ws.bsr, region);
             run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { cpr.apply(r, z); });
         }
 
         // Apply update with simple damped check against divergence
         double relax = 1.0;
         for (int ls = 0; ls < 3; ++ls) {
-            std::vector<double> ux_t(static_cast<size_t>(n_cells));
-            std::vector<double> uy_t(static_cast<size_t>(n_cells));
-            std::vector<double> uz_t(static_cast<size_t>(n_cells));
-            std::vector<double> p_t(static_cast<size_t>(n_cells));
-            std::vector<double> t_t(static_cast<size_t>(n_cells));
             bool all_finite = true;
             for (int64_t i = 0; i < n_cells; ++i) {
                 const size_t si = static_cast<size_t>(i);
@@ -223,17 +388,18 @@ int32_t run_coupled_impl_b(
                 } else {
                     t_t[si] = temp[si];
                 }
-                if (!std::isfinite(ux_t[si]) || !std::isfinite(p_t[si]) || !std::isfinite(t_t[si])) {
+                if (!std::isfinite(ux_t[si]) || !std::isfinite(uy_t[si]) || !std::isfinite(uz_t[si]) ||
+                    !std::isfinite(p_t[si]) || !std::isfinite(t_t[si])) {
                     all_finite = false;
                     break;
                 }
             }
             if (all_finite) {
-                ux = std::move(ux_t);
-                uy = std::move(uy_t);
-                uz = std::move(uz_t);
-                p = std::move(p_t);
-                temp = std::move(t_t);
+                ux.swap(ux_t);
+                uy.swap(uy_t);
+                uz.swap(uz_t);
+                p.swap(p_t);
+                temp.swap(t_t);
                 break;
             }
             relax *= 0.5;
@@ -241,16 +407,19 @@ int32_t run_coupled_impl_b(
         }
 
         if (pa.any_anchor) project_component_zero_mean(p, mesh.volume, pa);
-        update_coupled_face_mass(mesh, pm, region, cfg, ux, uy, uz, p, d_mob, face_mass);
+        update_coupled_face_mass(
+            mesh, pm, region, cfg, ux, uy, uz, p, d_mob, face_mass,
+            ws.wls_p, ws.gp, &ws.wls_u, &ws.gux, &ws.guy, &ws.guz, temp_ptr
+        );
 
         // SER pseudo-CFL evolution
-        if (std::isfinite(sys.steady_res_norm) && sys.steady_res_norm < 0.9 * res_prev) {
-            const double ratio = res_prev / std::max(sys.steady_res_norm, 1e-30);
+        if (std::isfinite(ws.steady_res_norm) && ws.steady_res_norm < 0.9 * res_prev) {
+            const double ratio = res_prev / std::max(ws.steady_res_norm, 1e-30);
             cfl_pseudo = std::clamp(cfl_pseudo * std::min(ratio, 4.0), 1.0, cfl_max);
-        } else if (!std::isfinite(sys.steady_res_norm) || sys.steady_res_norm > 1.25 * res_prev) {
+        } else if (!std::isfinite(ws.steady_res_norm) || ws.steady_res_norm > 1.25 * res_prev) {
             cfl_pseudo = std::max(1.0, cfl_pseudo * 0.5);
         }
-        res_prev = sys.steady_res_norm;
+        res_prev = ws.steady_res_norm;
 
         const OuterResidualStats stats = compute_outer_residuals(
             mesh, region, has_fluid_cells, cfg.rho, tol_rel,
