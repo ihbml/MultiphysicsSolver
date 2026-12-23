@@ -58,6 +58,8 @@ class CADGeometryEngine:
         weld_tolerance: float = 1e-7,
         allow_cad_fallback: bool = True,
         prt_mode: str = "native_jt",
+        prt_source: str = "auto",
+        body_index: Optional[int] = None,
     ) -> CADGeometryEngine:
         """Load and parse any supported CAD geometry format (.stp, .stl, .obj, .prt).
 
@@ -87,7 +89,7 @@ class CADGeometryEngine:
         if ext == ".prt" and prt_mode != "nx_brep":
             try:
                 prt_parser = PRTParser()
-                self.current_mesh = prt_parser.parse(path, source="auto")
+                self.current_mesh = prt_parser.parse(path, source=prt_source, body_index=body_index)
                 self.audit_report = None
                 return self
             except Exception as ex:

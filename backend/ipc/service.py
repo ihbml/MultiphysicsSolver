@@ -94,6 +94,13 @@ from .frontend_v03_handlers import (
 )
 from .multiphysics_ipc import get_physics_capabilities, run_multiphysics_job
 from .optimization_ipc import get_optimization_capabilities, run_optimization_job
+from .post3d_handlers import (
+    run_post_isosurface,
+    run_post_streamlines,
+    run_post_transient_manifest,
+    run_post_volume_grid,
+    run_post_wall_or_spline_probe,
+)
 from .results_compare_handlers import (
     compute_case_kpis,
     compute_diff_fields,
@@ -367,6 +374,12 @@ class IPCService:
             "materials.upsert": self.endpoint_materials_upsert,
             "expressions.validate": self.endpoint_expressions_validate,
             "post.insitu_slice": self.endpoint_post_insitu_slice,
+            "post.volume_grid": self.endpoint_post_volume_grid,
+            "post.isosurface": self.endpoint_post_isosurface,
+            "post.streamlines": self.endpoint_post_streamlines,
+            "post.wall_probe": self.endpoint_post_wall_probe,
+            "post.spline_probe": self.endpoint_post_spline_probe,
+            "post.transient_manifest": self.endpoint_post_transient_manifest,
             "case.validate": self.endpoint_case_validate,
             "case.generate": self.endpoint_case_generate,
             "solver.start": self.endpoint_solver_start,
@@ -489,6 +502,12 @@ class IPCService:
                 "autosave_retention",
                 "setup_export_import",
                 "ip_kdtree_warmstart",
+                "post_volume_grid_cfdvol01",
+                "post_isosurface",
+                "post_streamlines",
+                "post_wall_spline_probe",
+                "post_transient_manifest",
+                "nx_prt_multibody_si",
             ],
             "feature_support_matrix": get_feature_support_matrix(),
             "supported_formats": ["step", "stp", "stl", "obj", "prt", "mphys", "polyMesh", "openfoam"],
@@ -518,12 +537,16 @@ class IPCService:
         if not file_path:
             raise ValueError("Missing mandatory 'file_path'")
 
+        explicit_scale = params.get("scale_factor") is not None
+        explicit_unit = params.get("source_unit") is not None
         source_unit = params.get("source_unit", "mm")
         scale_factor = (
             float(params["scale_factor"])
-            if params.get("scale_factor") is not None
+            if explicit_scale
             else (0.001 if str(source_unit).lower() == "mm" else 1.0)
         )
+        prt_source = str(params.get("prt_source", "auto"))
+        body_index = int(params["body_index"]) if params.get("body_index") is not None else None
         chordal_tol = float(params.get("chordal_tolerance_m", 0.0001))
         angular_tol = float(params.get("angular_deflection_deg", 10.0))
         is_async = bool(params.get("async", False))
@@ -539,9 +562,19 @@ class IPCService:
                 p,
                 deflection=chordal_tol,
                 angular_tolerance=np.radians(angular_tol),
+                prt_source=prt_source,
+                body_index=body_index,
             )
-            if abs(scale_factor - 1.0) > 1e-12:
-                engine.scale(scale_factor=scale_factor, verify_invariants=False)
+            eff_scale = scale_factor
+            if (
+                not explicit_scale
+                and not explicit_unit
+                and engine.current_mesh is not None
+                and str(engine.current_mesh.metadata.get("units", "")).lower() == "m"
+            ):
+                eff_scale = 1.0
+            if abs(eff_scale - 1.0) > 1e-12:
+                engine.scale(scale_factor=eff_scale, verify_invariants=False)
             audit = engine.audit()
             mesh = engine.current_mesh
             if mesh is None:
@@ -580,6 +613,7 @@ class IPCService:
             resp: Dict[str, Any] = {
                 "geometry_id": geo_id,
                 "geometry_revision": rev,
+                "units": str(mesh.metadata.get("units", "m")),
                 "bounding_box": {
                     "min": [float(v) for v in audit.bounding_box.min_pt],
                     "max": [float(v) for v in audit.bounding_box.max_pt],
@@ -596,6 +630,9 @@ class IPCService:
                 "binary_descriptor": descriptor.to_dict(),
                 "binary_buffer_bytes": len(buf),
             }
+            if "bodies" in mesh.metadata:
+                resp["bodies"] = mesh.metadata["bodies"]
+                resp["jt_source"] = mesh.metadata.get("jt_source")
 
             if output_buffer_path:
                 resp["binary_buffer_path"] = _atomic_write_bytes(str(output_buffer_path), buf)
@@ -879,6 +916,36 @@ class IPCService:
         if not isinstance(params, dict):
             raise ValueError("post.insitu_slice parameters must be an object")
         return run_insitu_slice_endpoint(params, self._mesh_cache)
+
+    def endpoint_post_volume_grid(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("post.volume_grid parameters must be an object")
+        return run_post_volume_grid(params)
+
+    def endpoint_post_isosurface(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("post.isosurface parameters must be an object")
+        return run_post_isosurface(params)
+
+    def endpoint_post_streamlines(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("post.streamlines parameters must be an object")
+        return run_post_streamlines(params)
+
+    def endpoint_post_wall_probe(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("post.wall_probe parameters must be an object")
+        return run_post_wall_or_spline_probe(params, is_spline=False)
+
+    def endpoint_post_spline_probe(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("post.spline_probe parameters must be an object")
+        return run_post_wall_or_spline_probe(params, is_spline=True)
+
+    def endpoint_post_transient_manifest(self, params: Any) -> Dict[str, Any]:
+        if not isinstance(params, dict):
+            raise ValueError("post.transient_manifest parameters must be an object")
+        return run_post_transient_manifest(params)
 
     # -------------------------------------------------------------------------
     # 8. case.validate
