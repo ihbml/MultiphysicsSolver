@@ -18,54 +18,134 @@ namespace cfd_solver::linear {
 
 // Two-Stage CPR (Constrained Pressure Residual, Snippet 30):
 // Stage 1: Quasi-IMPES scalar pressure restriction + FP32-AMG V-cycle.
-// Stage 2: Exact BSR defect update + damped cell-local B x B Block-Jacobi smoothing.
+// Stage 2: Exact BSR defect update + damped symmetric forward+backward Block-GS smoothing.
 template <int B>
 class TwoStageCPR {
+    struct Workspace {
+        AMGWorkspace amg_p;
+        std::vector<double> rp;
+        std::vector<double> dp;
+        std::vector<double> zp;
+        std::vector<double> azp;
+        std::vector<double> r_corr;
+        std::vector<double> z_loc;
+
+        void ensure_size(int n, int dof) {
+            const size_t sn = static_cast<size_t>(n);
+            const size_t sd = static_cast<size_t>(dof);
+            if (rp.size() != sn) rp.resize(sn);
+            if (dp.size() != sn) dp.resize(sn);
+            if (zp.size() != sd) zp.resize(sd);
+            if (azp.size() != sd) azp.resize(sd);
+            if (r_corr.size() != sd) r_corr.resize(sd);
+            if (z_loc.size() != sd) z_loc.resize(sd);
+        }
+    };
+
     const BSR<B>* bsr_ = nullptr;
     const std::vector<int32_t>* region_ = nullptr;
     int n_ = 0;
     std::vector<double> wu_, wv_, ww_;
     AMG amg_p_;
-    BlockJacobiSmoother<B> bj_;
+    BlockGaussSeidelSmoother<B> bgs_;
+    mutable Workspace wk_;
 
 public:
     TwoStageCPR() = default;
 
     TwoStageCPR(const BSR<B>& bsr, const std::vector<int32_t>& region)
-        : bsr_(&bsr), region_(&region), n_(bsr.n), bj_(bsr) {
+        : bsr_(&bsr), region_(&region), n_(bsr.n), bgs_(bsr) {
         const CSR<double> app = bsr.extract_quasi_impes_pressure_csr(wu_, wv_, ww_);
         amg_p_ = AMG(app);
+        wk_.ensure_size(n_, n_ * B);
+        amg_p_.prepare_workspace(wk_.amg_p);
     }
 
     void apply(const std::vector<double>& r, std::vector<double>& z) const {
         const int dof = n_ * B;
-        z.assign(static_cast<size_t>(dof), 0.0);
+        const size_t sdof = static_cast<size_t>(dof);
+        if (z.size() != sdof) z.resize(sdof);
+        wk_.ensure_size(n_, dof);
 
-        std::vector<double> rp(static_cast<size_t>(n_), 0.0);
+        std::atomic<bool> failed_r{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
         for (int i = 0; i < n_; ++i) {
-            if ((*region_)[static_cast<size_t>(i)] != 0) continue;
-            const size_t base = static_cast<size_t>(i) * B;
-            const size_t si = static_cast<size_t>(i);
-            rp[si] = r[base + 3] + wu_[si] * r[base + 0] + wv_[si] * r[base + 1] + ww_[si] * r[base + 2];
+            if (failed_r.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                if ((*region_)[si] != 0) {
+                    wk_.rp[si] = 0.0;
+                } else {
+                    const size_t base = si * static_cast<size_t>(B);
+                    wk_.rp[si] = r[base + 3] + wu_[si] * r[base + 0] + wv_[si] * r[base + 1] + ww_[si] * r[base + 2];
+                }
+            } catch (...) {
+                failed_r.store(true, std::memory_order_relaxed);
+            }
         }
-        const std::vector<double> dp = amg_p_.apply_fp32(rp, 1);
+        if (failed_r.load()) {
+            throw std::runtime_error("TwoStageCPR::apply restriction failed in OpenMP region");
+        }
 
-        std::vector<double> zp(static_cast<size_t>(dof), 0.0);
+        amg_p_.apply_fp32_into(wk_.rp, wk_.dp, wk_.amg_p, 1);
+
+        std::atomic<bool> failed_p{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
         for (int i = 0; i < n_; ++i) {
-            if ((*region_)[static_cast<size_t>(i)] != 0) continue;
-            zp[static_cast<size_t>(i) * B + 3] = dp[static_cast<size_t>(i)];
+            if (failed_p.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                const size_t base = si * static_cast<size_t>(B);
+                for (int c = 0; c < B; ++c) wk_.zp[base + static_cast<size_t>(c)] = 0.0;
+                if ((*region_)[si] == 0) {
+                    wk_.zp[base + 3] = wk_.dp[si];
+                }
+            } catch (...) {
+                failed_p.store(true, std::memory_order_relaxed);
+            }
         }
-        std::vector<double> azp;
-        bsr_->multiply_into(zp, azp);
+        if (failed_p.load()) {
+            throw std::runtime_error("TwoStageCPR::apply prolongation failed in OpenMP region");
+        }
 
-        std::vector<double> r_corr(static_cast<size_t>(dof), 0.0);
-        for (int i = 0; i < dof; ++i) {
-            r_corr[static_cast<size_t>(i)] = r[static_cast<size_t>(i)] - azp[static_cast<size_t>(i)];
+        bsr_->multiply_into(wk_.zp, wk_.azp);
+
+        std::atomic<bool> failed_c{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
+        for (int i = 0; i < n_; ++i) {
+            if (failed_c.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t base = static_cast<size_t>(i) * static_cast<size_t>(B);
+                for (int c = 0; c < B; ++c) {
+                    const size_t idx = base + static_cast<size_t>(c);
+                    wk_.r_corr[idx] = r[idx] - wk_.azp[idx];
+                }
+            } catch (...) {
+                failed_c.store(true, std::memory_order_relaxed);
+            }
         }
-        std::vector<double> z_loc;
-        bj_.apply_sweeps(*bsr_, r_corr, z_loc, 2, 0.85);
-        for (int i = 0; i < dof; ++i) {
-            z[static_cast<size_t>(i)] = zp[static_cast<size_t>(i)] + z_loc[static_cast<size_t>(i)];
+        if (failed_c.load()) {
+            throw std::runtime_error("TwoStageCPR::apply defect update failed in OpenMP region");
+        }
+
+        bgs_.apply_sweeps(*bsr_, wk_.r_corr, wk_.z_loc, 1, 0.9);
+
+        std::atomic<bool> failed_u{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
+        for (int i = 0; i < n_; ++i) {
+            if (failed_u.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t base = static_cast<size_t>(i) * static_cast<size_t>(B);
+                for (int c = 0; c < B; ++c) {
+                    const size_t idx = base + static_cast<size_t>(c);
+                    z[idx] = wk_.zp[idx] + wk_.z_loc[idx];
+                }
+            } catch (...) {
+                failed_u.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed_u.load()) {
+            throw std::runtime_error("TwoStageCPR::apply combine failed in OpenMP region");
         }
     }
 };
@@ -74,6 +154,35 @@ public:
 // Schur Preconditioner (Snippet 22) with Backward Block Gauss-Seidel momentum solves.
 template <int B>
 class BlockTriangularPCD {
+    struct Workspace {
+        AMGWorkspace amg_ap, amg_fx, amg_fy, amg_fz, amg_ft;
+        std::vector<double> rp_visc, rp_mass, rp_conv_only, rp_inert_rhs, dp_inert, dp;
+        std::vector<double> rhs_t, ut, btx, bty, btz;
+        std::vector<double> rhs_x, rhs_y, rhs_z;
+        std::vector<double> gpx, gpy, gpz;
+        std::vector<double> ux, uy, uz;
+        std::vector<double> rhs_y1, rhs_x1, rhs_z1;
+        std::vector<double> c_yz, c_xy, c_xz, c_yx, c_zx, c_zy;
+
+        void ensure_size(int n, bool has_coriolis) {
+            const size_t sn = static_cast<size_t>(n);
+            auto fit = [sn](std::vector<double>& v) {
+                if (v.size() != sn) v.resize(sn);
+            };
+            fit(rp_visc); fit(rp_mass); fit(rp_conv_only); fit(rp_inert_rhs); fit(dp_inert); fit(dp);
+            if constexpr (B == 5) {
+                fit(rhs_t); fit(ut); fit(btx); fit(bty); fit(btz);
+            }
+            fit(rhs_x); fit(rhs_y); fit(rhs_z);
+            fit(gpx); fit(gpy); fit(gpz);
+            fit(ux); fit(uy); fit(uz);
+            if (has_coriolis) {
+                fit(rhs_y1); fit(rhs_x1); fit(rhs_z1);
+                fit(c_yz); fit(c_xy); fit(c_xz); fit(c_yx); fit(c_zx); fit(c_zy);
+            }
+        }
+    };
+
     const BSR<B>* bsr_ = nullptr;
     const FvmMeshLayout* mesh_ = nullptr;
     const std::vector<int32_t>* region_ = nullptr;
@@ -91,6 +200,7 @@ class BlockTriangularPCD {
     CSR<double> coriolis_xy_, coriolis_xz_, coriolis_yz_;
     CSR<double> coriolis_yx_, coriolis_zx_, coriolis_zy_;
     bool has_coriolis_ = false;
+    mutable Workspace wk_;
 
 public:
     BlockTriangularPCD() = default;
@@ -177,109 +287,219 @@ public:
             np_op_.val[static_cast<size_t>(sp.diag_pos[si])] = diag_np;
         }
         amg_ap_ = AMG(ap_lap);
+
+        wk_.ensure_size(n_, has_coriolis_);
+        amg_ap_.prepare_workspace(wk_.amg_ap);
+        amg_fx_.prepare_workspace(wk_.amg_fx);
+        amg_fy_.prepare_workspace(wk_.amg_fy);
+        amg_fz_.prepare_workspace(wk_.amg_fz);
+        if constexpr (B == 5) {
+            amg_ft_.prepare_workspace(wk_.amg_ft);
+        }
     }
 
     void apply(const std::vector<double>& r, std::vector<double>& z) const {
-        const int dof = n_ * B;
-        z.assign(static_cast<size_t>(dof), 0.0);
+        const size_t sdof = static_cast<size_t>(n_) * static_cast<size_t>(B);
+        if (z.size() != sdof) z.resize(sdof);
+        wk_.ensure_size(n_, has_coriolis_);
+        const double inv_rho = 1.0 / std::max(rho_, 1e-30);
 
-        std::vector<double> rp_visc(static_cast<size_t>(n_), 0.0);
-        std::vector<double> rp_mass(static_cast<size_t>(n_), 0.0);
+        std::atomic<bool> failed_1{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
         for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            if ((*region_)[si] != 0) continue;
-            const double vol = std::max(mesh_->volume[si], 1e-30);
-            const double zp_i = r[si * B + 3] / std::max(rho_, 1e-30);
-            rp_visc[si] = (mu_ / vol) * zp_i;
-            rp_mass[si] = zp_i / vol;
+            if (failed_1.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                if ((*region_)[si] != 0) {
+                    wk_.rp_visc[si] = 0.0;
+                    wk_.rp_mass[si] = 0.0;
+                } else {
+                    const double vol = std::max(mesh_->volume[si], 1e-30);
+                    const double zp_i = r[si * static_cast<size_t>(B) + 3] * inv_rho;
+                    wk_.rp_visc[si] = (mu_ / vol) * zp_i;
+                    wk_.rp_mass[si] = zp_i / vol;
+                }
+            } catch (...) {
+                failed_1.store(true, std::memory_order_relaxed);
+            }
         }
-        const std::vector<double> rp_conv_only = np_op_.multiply(rp_mass);
-        std::vector<double> rp_inert_rhs(static_cast<size_t>(n_), 0.0);
-        for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            if ((*region_)[si] != 0) continue;
-            const double zp_i = r[si * B + 3] / std::max(rho_, 1e-30);
-            const double inv_dtau = (dtau_[si] < 1e20) ? (1.0 / std::max(dtau_[si], 1e-30)) : 0.0;
-            rp_inert_rhs[si] = rp_conv_only[si] + inv_dtau * zp_i;
-        }
-        const std::vector<double> dp_inert = amg_ap_.apply_fp32(rp_inert_rhs, 1);
-        std::vector<double> dp(static_cast<size_t>(n_), 0.0);
-        for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            dp[si] = ((*region_)[si] == 0) ? -(dp_inert[si] + rp_visc[si]) : 0.0;
+        if (failed_1.load()) {
+            throw std::runtime_error("BlockTriangularPCD::apply pressure prep failed in OpenMP region");
         }
 
-        std::vector<double> ut;
+        np_op_.multiply_into(wk_.rp_mass, wk_.rp_conv_only);
+
+        std::atomic<bool> failed_2{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
+        for (int i = 0; i < n_; ++i) {
+            if (failed_2.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                if ((*region_)[si] != 0) {
+                    wk_.rp_inert_rhs[si] = 0.0;
+                } else {
+                    const double zp_i = r[si * static_cast<size_t>(B) + 3] * inv_rho;
+                    const double inv_dtau = (dtau_[si] < 1e20) ? (1.0 / std::max(dtau_[si], 1e-30)) : 0.0;
+                    wk_.rp_inert_rhs[si] = wk_.rp_conv_only[si] + inv_dtau * zp_i;
+                }
+            } catch (...) {
+                failed_2.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed_2.load()) {
+            throw std::runtime_error("BlockTriangularPCD::apply pressure rhs failed in OpenMP region");
+        }
+
+        amg_ap_.apply_fp32_into(wk_.rp_inert_rhs, wk_.dp_inert, wk_.amg_ap, 1);
+
+        std::atomic<bool> failed_3{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
+        for (int i = 0; i < n_; ++i) {
+            if (failed_3.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                wk_.dp[si] = ((*region_)[si] == 0) ? -(wk_.dp_inert[si] + wk_.rp_visc[si]) : 0.0;
+                if constexpr (B == 5) {
+                    wk_.rhs_t[si] = r[si * static_cast<size_t>(B) + 4];
+                }
+            } catch (...) {
+                failed_3.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed_3.load()) {
+            throw std::runtime_error("BlockTriangularPCD::apply pressure update failed in OpenMP region");
+        }
+
         if constexpr (B == 5) {
-            std::vector<double> rhs_t(static_cast<size_t>(n_), 0.0);
-            for (int i = 0; i < n_; ++i) rhs_t[static_cast<size_t>(i)] = r[static_cast<size_t>(i) * B + 4];
-            ut = amg_ft_.apply_fp32(rhs_t, 1);
+            amg_ft_.apply_fp32_into(wk_.rhs_t, wk_.ut, wk_.amg_ft, 1);
         }
 
         // Backward Block Gauss-Seidel on [w -> v -> u] after subtracting B^T * dp (+ A^{uT} * ut for 5x5)
-        std::vector<double> rhs_x(static_cast<size_t>(n_), 0.0);
-        std::vector<double> rhs_y(static_cast<size_t>(n_), 0.0);
-        std::vector<double> rhs_z(static_cast<size_t>(n_), 0.0);
-        const std::vector<double> gpx = block_col_p_[0].multiply(dp);
-        const std::vector<double> gpy = block_col_p_[1].multiply(dp);
-        const std::vector<double> gpz = block_col_p_[2].multiply(dp);
-        for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            rhs_x[si] = r[si * B + 0] - gpx[si];
-            rhs_y[si] = r[si * B + 1] - gpy[si];
-            rhs_z[si] = r[si * B + 2] - gpz[si];
-        }
+        block_col_p_[0].multiply_into(wk_.dp, wk_.gpx);
+        block_col_p_[1].multiply_into(wk_.dp, wk_.gpy);
+        block_col_p_[2].multiply_into(wk_.dp, wk_.gpz);
         if constexpr (B == 5) {
-            const std::vector<double> btx = block_col_t_[0].multiply(ut);
-            const std::vector<double> bty = block_col_t_[1].multiply(ut);
-            const std::vector<double> btz = block_col_t_[2].multiply(ut);
-            for (int i = 0; i < n_; ++i) {
-                const size_t si = static_cast<size_t>(i);
-                rhs_x[si] -= btx[si];
-                rhs_y[si] -= bty[si];
-                rhs_z[si] -= btz[si];
-            }
+            block_col_t_[0].multiply_into(wk_.ut, wk_.btx);
+            block_col_t_[1].multiply_into(wk_.ut, wk_.bty);
+            block_col_t_[2].multiply_into(wk_.ut, wk_.btz);
         }
 
-        std::vector<double> uz = amg_fz_.apply_fp32(rhs_z, 1);
-        std::vector<double> rhs_y1 = rhs_y;
-        if (has_coriolis_) {
-            const std::vector<double> c_yz = coriolis_yz_.multiply(uz);
-            for (int i = 0; i < n_; ++i) rhs_y1[static_cast<size_t>(i)] -= c_yz[static_cast<size_t>(i)];
-        }
-        std::vector<double> uy = amg_fy_.apply_fp32(rhs_y1, 1);
-        std::vector<double> rhs_x1 = rhs_x;
-        if (has_coriolis_) {
-            const std::vector<double> c_xy = coriolis_xy_.multiply(uy);
-            const std::vector<double> c_xz = coriolis_xz_.multiply(uz);
-            for (int i = 0; i < n_; ++i) {
-                const size_t si = static_cast<size_t>(i);
-                rhs_x1[si] -= (c_xy[si] + c_xz[si]);
-            }
-        }
-        std::vector<double> ux = amg_fx_.apply_fp32(rhs_x1, 1);
-        if (has_coriolis_) {
-            // Symmetric forward pass for lower-triangular Coriolis coupling (yx, zx, zy)
-            const std::vector<double> c_yx = coriolis_yx_.multiply(ux);
-            const std::vector<double> c_yz = coriolis_yz_.multiply(uz);
-            for (int i = 0; i < n_; ++i) rhs_y1[static_cast<size_t>(i)] = rhs_y[static_cast<size_t>(i)] - c_yx[static_cast<size_t>(i)] - c_yz[static_cast<size_t>(i)];
-            uy = amg_fy_.apply_fp32(rhs_y1, 1);
-            const std::vector<double> c_zx = coriolis_zx_.multiply(ux);
-            const std::vector<double> c_zy = coriolis_zy_.multiply(uy);
-            std::vector<double> rhs_z1(static_cast<size_t>(n_), 0.0);
-            for (int i = 0; i < n_; ++i) rhs_z1[static_cast<size_t>(i)] = rhs_z[static_cast<size_t>(i)] - c_zx[static_cast<size_t>(i)] - c_zy[static_cast<size_t>(i)];
-            uz = amg_fz_.apply_fp32(rhs_z1, 1);
-        }
-
+        std::atomic<bool> failed_4{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
         for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            z[si * B + 0] = ux[si];
-            z[si * B + 1] = uy[si];
-            z[si * B + 2] = uz[si];
-            z[si * B + 3] = dp[si];
-            if constexpr (B == 5) {
-                z[si * B + 4] = ut[si];
+            if (failed_4.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                const size_t base = si * static_cast<size_t>(B);
+                double rx = r[base + 0] - wk_.gpx[si];
+                double ry = r[base + 1] - wk_.gpy[si];
+                double rz = r[base + 2] - wk_.gpz[si];
+                if constexpr (B == 5) {
+                    rx -= wk_.btx[si];
+                    ry -= wk_.bty[si];
+                    rz -= wk_.btz[si];
+                }
+                wk_.rhs_x[si] = rx;
+                wk_.rhs_y[si] = ry;
+                wk_.rhs_z[si] = rz;
+            } catch (...) {
+                failed_4.store(true, std::memory_order_relaxed);
             }
+        }
+        if (failed_4.load()) {
+            throw std::runtime_error("BlockTriangularPCD::apply momentum rhs failed in OpenMP region");
+        }
+
+        amg_fz_.apply_fp32_into(wk_.rhs_z, wk_.uz, wk_.amg_fz, 1);
+        if (has_coriolis_) {
+            coriolis_yz_.multiply_into(wk_.uz, wk_.c_yz);
+            std::atomic<bool> failed_cy{false};
+            #pragma omp parallel for schedule(static) if (n_ > 4096)
+            for (int i = 0; i < n_; ++i) {
+                if (failed_cy.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.rhs_y1[si] = wk_.rhs_y[si] - wk_.c_yz[si];
+                } catch (...) {
+                    failed_cy.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_cy.load()) throw std::runtime_error("BlockTriangularPCD::apply coriolis yz failed");
+            amg_fy_.apply_fp32_into(wk_.rhs_y1, wk_.uy, wk_.amg_fy, 1);
+
+            coriolis_xy_.multiply_into(wk_.uy, wk_.c_xy);
+            coriolis_xz_.multiply_into(wk_.uz, wk_.c_xz);
+            std::atomic<bool> failed_cx{false};
+            #pragma omp parallel for schedule(static) if (n_ > 4096)
+            for (int i = 0; i < n_; ++i) {
+                if (failed_cx.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.rhs_x1[si] = wk_.rhs_x[si] - (wk_.c_xy[si] + wk_.c_xz[si]);
+                } catch (...) {
+                    failed_cx.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_cx.load()) throw std::runtime_error("BlockTriangularPCD::apply coriolis x failed");
+            amg_fx_.apply_fp32_into(wk_.rhs_x1, wk_.ux, wk_.amg_fx, 1);
+
+            // Symmetric forward pass for lower-triangular Coriolis coupling (yx, zx, zy)
+            coriolis_yx_.multiply_into(wk_.ux, wk_.c_yx);
+            coriolis_yz_.multiply_into(wk_.uz, wk_.c_yz);
+            std::atomic<bool> failed_cy2{false};
+            #pragma omp parallel for schedule(static) if (n_ > 4096)
+            for (int i = 0; i < n_; ++i) {
+                if (failed_cy2.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.rhs_y1[si] = wk_.rhs_y[si] - wk_.c_yx[si] - wk_.c_yz[si];
+                } catch (...) {
+                    failed_cy2.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_cy2.load()) throw std::runtime_error("BlockTriangularPCD::apply coriolis fwd y failed");
+            amg_fy_.apply_fp32_into(wk_.rhs_y1, wk_.uy, wk_.amg_fy, 1);
+
+            coriolis_zx_.multiply_into(wk_.ux, wk_.c_zx);
+            coriolis_zy_.multiply_into(wk_.uy, wk_.c_zy);
+            std::atomic<bool> failed_cz2{false};
+            #pragma omp parallel for schedule(static) if (n_ > 4096)
+            for (int i = 0; i < n_; ++i) {
+                if (failed_cz2.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.rhs_z1[si] = wk_.rhs_z[si] - wk_.c_zx[si] - wk_.c_zy[si];
+                } catch (...) {
+                    failed_cz2.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_cz2.load()) throw std::runtime_error("BlockTriangularPCD::apply coriolis fwd z failed");
+            amg_fz_.apply_fp32_into(wk_.rhs_z1, wk_.uz, wk_.amg_fz, 1);
+        } else {
+            amg_fy_.apply_fp32_into(wk_.rhs_y, wk_.uy, wk_.amg_fy, 1);
+            amg_fx_.apply_fp32_into(wk_.rhs_x, wk_.ux, wk_.amg_fx, 1);
+        }
+
+        std::atomic<bool> failed_out{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
+        for (int i = 0; i < n_; ++i) {
+            if (failed_out.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                const size_t base = si * static_cast<size_t>(B);
+                z[base + 0] = wk_.ux[si];
+                z[base + 1] = wk_.uy[si];
+                z[base + 2] = wk_.uz[si];
+                z[base + 3] = wk_.dp[si];
+                if constexpr (B == 5) {
+                    z[base + 4] = wk_.ut[si];
+                }
+            } catch (...) {
+                failed_out.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed_out.load()) {
+            throw std::runtime_error("BlockTriangularPCD::apply scatter failed in OpenMP region");
         }
     }
 };
@@ -287,6 +507,27 @@ public:
 // Reuses the segregated 2.5A momentum + Rhie-Chow pressure AMG solve as a right
 // preconditioner P_SIMPLE^{-1} inside outer Matrix-Free JFNK FGMRES.
 class SimpleRightPreconditioner {
+    struct Workspace {
+        AMGWorkspace amg_u, amg_p;
+        std::vector<double> rx, ry, rz, rp;
+        std::vector<double> ux, uy, uz;
+        std::vector<double> dx, dy, dz;
+        std::vector<double> p_rhs, dp;
+        std::vector<double> gpx, gpy, gpz;
+
+        void ensure_size(int n) {
+            const size_t sn = static_cast<size_t>(n);
+            auto fit = [sn](std::vector<double>& v) {
+                if (v.size() != sn) v.resize(sn);
+            };
+            fit(rx); fit(ry); fit(rz); fit(rp);
+            fit(ux); fit(uy); fit(uz);
+            fit(dx); fit(dy); fit(dz);
+            fit(p_rhs); fit(dp);
+            fit(gpx); fit(gpy); fit(gpz);
+        }
+    };
+
     const FvmMeshLayout* mesh_ = nullptr;
     const std::vector<int32_t>* region_ = nullptr;
     int n_ = 0;
@@ -299,6 +540,7 @@ class SimpleRightPreconditioner {
     AMG amg_u_;
     AMG amg_p_;
     std::vector<double> a_diag_;
+    mutable Workspace wk_;
 
 public:
     SimpleRightPreconditioner() = default;
@@ -364,51 +606,95 @@ public:
             ap_mat.val[static_cast<size_t>(sp.diag_pos[si])] = std::max(diag_sum, 1e-24);
         }
         amg_p_ = AMG(ap_mat);
+
+        wk_.ensure_size(n_);
+        amg_u_.prepare_workspace(wk_.amg_u);
+        amg_p_.prepare_workspace(wk_.amg_p);
     }
 
     void apply(const std::vector<double>& r, std::vector<double>& z) const {
-        z.assign(static_cast<size_t>(n_) * 4, 0.0);
-        std::vector<double> rx(static_cast<size_t>(n_)), ry(static_cast<size_t>(n_)), rz(static_cast<size_t>(n_));
-        std::vector<double> rp(static_cast<size_t>(n_));
-        for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            rx[si] = r[si * 4 + 0];
-            ry[si] = r[si * 4 + 1];
-            rz[si] = r[si * 4 + 2];
-            rp[si] = r[si * 4 + 3];
-        }
-        // Step 1: Momentum predictor u* = F^{-1} r_u
-        std::vector<double> ux = amg_u_.apply_fp32(rx, 1);
-        std::vector<double> uy = amg_u_.apply_fp32(ry, 1);
-        std::vector<double> uz = amg_u_.apply_fp32(rz, 1);
+        const size_t sdof = static_cast<size_t>(n_) * 4;
+        if (z.size() != sdof) z.resize(sdof);
+        wk_.ensure_size(n_);
 
-        // Step 2: Pressure correction A_p * dp = A^{pu} * u* - r_p
-        const std::vector<double> dx = div_u_x_.multiply(ux);
-        const std::vector<double> dy = div_u_y_.multiply(uy);
-        const std::vector<double> dz = div_u_z_.multiply(uz);
-        std::vector<double> p_rhs(static_cast<size_t>(n_), 0.0);
+        std::atomic<bool> failed_1{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
         for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            if ((*region_)[si] != 0 || (pa_.any_anchor && pa_.is_anchor[si] != 0)) {
-                p_rhs[si] = 0.0;
-            } else {
-                p_rhs[si] = (dx[si] + dy[si] + dz[si]) - rp[si];
+            if (failed_1.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                wk_.rx[si] = r[si * 4 + 0];
+                wk_.ry[si] = r[si * 4 + 1];
+                wk_.rz[si] = r[si * 4 + 2];
+                wk_.rp[si] = r[si * 4 + 3];
+            } catch (...) {
+                failed_1.store(true, std::memory_order_relaxed);
             }
         }
-        const std::vector<double> dp = amg_p_.apply_fp32(p_rhs, 1);
+        if (failed_1.load()) {
+            throw std::runtime_error("SimpleRightPreconditioner::apply unpack failed in OpenMP region");
+        }
+
+        // Step 1: Momentum predictor u* = F^{-1} r_u
+        amg_u_.apply_fp32_into(wk_.rx, wk_.ux, wk_.amg_u, 1);
+        amg_u_.apply_fp32_into(wk_.ry, wk_.uy, wk_.amg_u, 1);
+        amg_u_.apply_fp32_into(wk_.rz, wk_.uz, wk_.amg_u, 1);
+
+        // Step 2: Pressure correction A_p * dp = A^{pu} * u* - r_p
+        div_u_x_.multiply_into(wk_.ux, wk_.dx);
+        div_u_y_.multiply_into(wk_.uy, wk_.dy);
+        div_u_z_.multiply_into(wk_.uz, wk_.dz);
+
+        std::atomic<bool> failed_2{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
+        for (int i = 0; i < n_; ++i) {
+            if (failed_2.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                if ((*region_)[si] != 0 || (pa_.any_anchor && pa_.is_anchor[si] != 0)) {
+                    wk_.p_rhs[si] = 0.0;
+                } else {
+                    wk_.p_rhs[si] = (wk_.dx[si] + wk_.dy[si] + wk_.dz[si]) - wk_.rp[si];
+                }
+            } catch (...) {
+                failed_2.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed_2.load()) {
+            throw std::runtime_error("SimpleRightPreconditioner::apply p_rhs failed in OpenMP region");
+        }
+
+        amg_p_.apply_fp32_into(wk_.p_rhs, wk_.dp, wk_.amg_p, 1);
 
         // Step 3: Explicit velocity correction u = u* - D^{-1} A^{up} dp
-        const std::vector<double> gpx = grad_p_x_.multiply(dp);
-        const std::vector<double> gpy = grad_p_y_.multiply(dp);
-        const std::vector<double> gpz = grad_p_z_.multiply(dp);
+        grad_p_x_.multiply_into(wk_.dp, wk_.gpx);
+        grad_p_y_.multiply_into(wk_.dp, wk_.gpy);
+        grad_p_z_.multiply_into(wk_.dp, wk_.gpz);
+
+        std::atomic<bool> failed_3{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
         for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            if ((*region_)[si] != 0) continue;
-            const double inv_a = 1.0 / a_diag_[si];
-            z[si * 4 + 0] = ux[si] - inv_a * gpx[si];
-            z[si * 4 + 1] = uy[si] - inv_a * gpy[si];
-            z[si * 4 + 2] = uz[si] - inv_a * gpz[si];
-            z[si * 4 + 3] = dp[si];
+            if (failed_3.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                if ((*region_)[si] != 0) {
+                    z[si * 4 + 0] = 0.0;
+                    z[si * 4 + 1] = 0.0;
+                    z[si * 4 + 2] = 0.0;
+                    z[si * 4 + 3] = 0.0;
+                } else {
+                    const double inv_a = 1.0 / a_diag_[si];
+                    z[si * 4 + 0] = wk_.ux[si] - inv_a * wk_.gpx[si];
+                    z[si * 4 + 1] = wk_.uy[si] - inv_a * wk_.gpy[si];
+                    z[si * 4 + 2] = wk_.uz[si] - inv_a * wk_.gpz[si];
+                    z[si * 4 + 3] = wk_.dp[si];
+                }
+            } catch (...) {
+                failed_3.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed_3.load()) {
+            throw std::runtime_error("SimpleRightPreconditioner::apply scatter failed in OpenMP region");
         }
     }
 };

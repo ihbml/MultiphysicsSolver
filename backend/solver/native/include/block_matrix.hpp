@@ -138,12 +138,31 @@ struct BSR {
 
     int dof_size() const noexcept { return n * B; }
 
+    void set_zero_values() {
+        const int64_t nnz = static_cast<int64_t>(val.size());
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (nnz > 4096)
+        for (int64_t k = 0; k < nnz; ++k) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                val[static_cast<size_t>(k)].set_zero();
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) {
+            throw std::runtime_error("BSR::set_zero_values failed in OpenMP region");
+        }
+    }
+
     void multiply_into(const std::vector<double>& x, std::vector<double>& y) const {
         const size_t expected = static_cast<size_t>(n) * static_cast<size_t>(B);
         if (x.size() < expected) {
             throw std::invalid_argument("BSR multiply vector too small");
         }
-        y.assign(expected, 0.0);
+        if (y.size() != expected) {
+            y.resize(expected);
+        }
         std::atomic<bool> failed{false};
 
         #pragma omp parallel for schedule(static) if (n > 1024)
@@ -296,7 +315,8 @@ public:
     }
 
     void apply(const std::vector<double>& r, std::vector<double>& z) const {
-        z.resize(static_cast<size_t>(n_) * B);
+        const size_t dof = static_cast<size_t>(n_) * static_cast<size_t>(B);
+        if (z.size() != dof) z.resize(dof);
         std::atomic<bool> failed{false};
         #pragma omp parallel for schedule(static) if (n_ > 1024)
         for (int i = 0; i < n_; ++i) {
@@ -321,12 +341,20 @@ public:
         }
     }
 
-    void apply_sweeps(const BSR<B>& a, const std::vector<double>& r, std::vector<double>& z, int sweeps = 2, double omega = 0.85) const {
+    void apply_sweeps(
+        const BSR<B>& a,
+        const std::vector<double>& r,
+        std::vector<double>& z,
+        int sweeps,
+        double omega,
+        std::vector<double>& ax_wk
+    ) const {
         apply(r, z);
         if (sweeps <= 1) return;
-        std::vector<double> az;
+        const size_t dof = static_cast<size_t>(n_) * static_cast<size_t>(B);
+        if (ax_wk.size() != dof) ax_wk.resize(dof);
         for (int sw = 1; sw < sweeps; ++sw) {
-            a.multiply_into(z, az);
+            a.multiply_into(z, ax_wk);
             std::atomic<bool> failed{false};
             #pragma omp parallel for schedule(static) if (n_ > 1024)
             for (int i = 0; i < n_; ++i) {
@@ -336,7 +364,7 @@ public:
                     const size_t base = static_cast<size_t>(i) * B;
                     double def[B]{};
                     for (int row = 0; row < B; ++row) {
-                        def[row] = r[base + row] - az[base + row];
+                        def[row] = r[base + row] - ax_wk[base + row];
                     }
                     for (int row = 0; row < B; ++row) {
                         double dz = 0.0;
@@ -351,6 +379,101 @@ public:
                 throw std::runtime_error("BlockJacobiSmoother::apply_sweeps failed in OpenMP region");
             }
         }
+    }
+
+    void apply_sweeps(const BSR<B>& a, const std::vector<double>& r, std::vector<double>& z, int sweeps = 2, double omega = 0.85) const {
+        std::vector<double> ax_wk;
+        apply_sweeps(a, r, z, sweeps, omega, ax_wk);
+    }
+};
+
+template <int B>
+class BlockGaussSeidelSmoother {
+    int n_ = 0;
+    std::vector<BlockMat<B>> inv_diag_;
+
+    void relax_row(const BSR<B>& a, const std::vector<double>& r, std::vector<double>& z, int i, double omega) const noexcept {
+        const size_t si = static_cast<size_t>(i);
+        const size_t base = si * static_cast<size_t>(B);
+        double rhs_eff[B]{};
+        for (int row = 0; row < B; ++row) rhs_eff[row] = r[base + static_cast<size_t>(row)];
+
+        const int r0 = a.row[si];
+        const int r1 = a.row[si + 1];
+        for (int k = r0; k < r1; ++k) {
+            const int j = a.col[static_cast<size_t>(k)];
+            if (j == i) continue;
+            const BlockMat<B>& blk = a.val[static_cast<size_t>(k)];
+            const double* zj = &z[static_cast<size_t>(j) * static_cast<size_t>(B)];
+            for (int row = 0; row < B; ++row) {
+                double s = 0.0;
+                for (int col = 0; col < B; ++col) {
+                    s += blk.m[row][col] * zj[col];
+                }
+                rhs_eff[row] -= s;
+            }
+        }
+
+        const BlockMat<B>& inv = inv_diag_[si];
+        const double one_m_w = 1.0 - omega;
+        for (int row = 0; row < B; ++row) {
+            double gs_val = 0.0;
+            for (int col = 0; col < B; ++col) {
+                gs_val += inv.m[row][col] * rhs_eff[col];
+            }
+            z[base + static_cast<size_t>(row)] =
+                one_m_w * z[base + static_cast<size_t>(row)] + omega * gs_val;
+        }
+    }
+
+public:
+    BlockGaussSeidelSmoother() = default;
+
+    explicit BlockGaussSeidelSmoother(const BSR<B>& a) : n_(a.n), inv_diag_(static_cast<size_t>(a.n)) {
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (n_ > 1024)
+        for (int i = 0; i < n_; ++i) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                invert_small_block<B>(a.val[static_cast<size_t>(a.diag_pos[si])], inv_diag_[si]);
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) {
+            throw std::runtime_error("BlockGaussSeidelSmoother construction failed in OpenMP region");
+        }
+    }
+
+    // Deterministic damped symmetric forward+backward Block-GS sweeps with zero per-sweep heap allocations.
+    void apply_sweeps(
+        const BSR<B>& a,
+        const std::vector<double>& r,
+        std::vector<double>& z,
+        int sweeps = 1,
+        double omega = 0.9
+    ) const {
+        const size_t dof = static_cast<size_t>(n_) * static_cast<size_t>(B);
+        if (r.size() < dof) {
+            throw std::invalid_argument("BlockGaussSeidelSmoother rhs vector too small");
+        }
+        if (z.size() != dof) z.resize(dof);
+        std::fill(z.begin(), z.end(), 0.0);
+        if (sweeps <= 0 || n_ <= 0) return;
+
+        for (int sw = 0; sw < sweeps; ++sw) {
+            for (int i = 0; i < n_; ++i) {
+                relax_row(a, r, z, i, omega);
+            }
+            for (int i = n_ - 1; i >= 0; --i) {
+                relax_row(a, r, z, i, omega);
+            }
+        }
+    }
+
+    void apply(const BSR<B>& a, const std::vector<double>& r, std::vector<double>& z, double omega = 0.9) const {
+        apply_sweeps(a, r, z, 1, omega);
     }
 };
 
