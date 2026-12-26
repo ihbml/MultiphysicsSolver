@@ -550,4 +550,576 @@ public:
     }
 };
 
+// Difference-form symmetric M-matrix FP32-AMG (Anisotropic1Opus56High):
+// Stores (sigma_i, g_ij) with (S*x)_i = sigma_i * x_i + sum_j g_ij * (x_i - x_j)
+// so constant vectors evaluate bit-exactly in FP32 even at AR=100.
+// Uses Napov-Notay kappa_bar=8 double-pairwise aggregation, fixed-16-chunk l1-SGS,
+// and FCG(2) K-cycle with explicit r_inf scaling before FP32 cast.
+class DiffFormAMG {
+    static constexpr double kKappa = 8.0;
+    static constexpr int kChunks = 16;
+    static constexpr int kDenseMax = 256;
+    static constexpr int kMaxLevels = 16;
+
+    struct DiffCsr {
+        int n = 0;
+        std::vector<int> ptr, col;
+        std::vector<double> g, s;
+        double diag(int i) const noexcept {
+            double d = s[static_cast<size_t>(i)];
+            for (int k = ptr[static_cast<size_t>(i)]; k < ptr[static_cast<size_t>(i) + 1]; ++k) {
+                d += g[static_cast<size_t>(k)];
+            }
+            return d;
+        }
+    };
+
+    struct Level {
+        DiffCsr a;
+        std::vector<float> g, s, inv_d;
+        std::vector<int> agg, mem_ptr, mem, slot;
+        std::vector<int> ch_b;
+        int coarse_n = 0;
+        std::vector<double> chol;
+    };
+
+    struct LevelWorkspace {
+        std::vector<float> x, b, r, c, v, d, w;
+        std::vector<double> y_chol;
+    };
+
+    std::vector<Level> levels_;
+    double mat_scale_ = 1.0;
+
+    static double pair_quality(double g, double di, double dj, double si, double sj) noexcept {
+        const double t = ((si + sj) > 0.0) ? (si * sj / (si + sj)) : 0.0;
+        return 2.0 * (di * dj / std::max(di + dj, 1e-300)) / std::max(g + t, 1e-300);
+    }
+
+    static std::vector<int> make_chunks(int n) {
+        std::vector<int> b(kChunks + 1, 0);
+        for (int c = 0; c <= kChunks; ++c) {
+            b[static_cast<size_t>(c)] = static_cast<int>((static_cast<int64_t>(n) * c) / kChunks);
+        }
+        return b;
+    }
+
+    static double det_dot_f(const std::vector<int>& ch_b, const std::vector<float>& a, const std::vector<float>& b) noexcept {
+        double part[kChunks]{};
+        for (int c = 0; c < kChunks; ++c) {
+            double acc = 0.0;
+            const int lo = ch_b[static_cast<size_t>(c)];
+            const int hi = ch_b[static_cast<size_t>(c) + 1];
+            for (int i = lo; i < hi; ++i) {
+                acc += static_cast<double>(a[static_cast<size_t>(i)]) * static_cast<double>(b[static_cast<size_t>(i)]);
+            }
+            part[c] = acc;
+        }
+        double total = 0.0;
+        for (int c = 0; c < kChunks; ++c) total += part[c];
+        return total;
+    }
+
+    static void match_pass(const DiffCsr& a, double kappa, std::vector<int>& mate) {
+        const int n = a.n;
+        std::vector<double> d(static_cast<size_t>(n), 0.0);
+        std::vector<int> prop(static_cast<size_t>(n), -1);
+        for (int i = 0; i < n; ++i) d[static_cast<size_t>(i)] = a.diag(i);
+        struct MatchKey {
+            int64_t k0, k1, k2, k3;
+            bool operator<(const MatchKey& o) const noexcept {
+                if (k0 != o.k0) return k0 < o.k0;
+                if (k1 != o.k1) return k1 < o.k1;
+                if (k2 != o.k2) return k2 < o.k2;
+                return k3 < o.k3;
+            }
+        };
+        for (int round = 0; round < 16; ++round) {
+            for (int i = 0; i < n; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                prop[si] = -1;
+                if (mate[si] != -1) continue;
+                constexpr int64_t kInf = std::numeric_limits<int64_t>::max();
+                MatchKey best{kInf, kInf, kInf, kInf};
+                for (int k = a.ptr[si]; k < a.ptr[si + 1]; ++k) {
+                    const size_t sk = static_cast<size_t>(k);
+                    const int j = a.col[sk];
+                    const size_t sj = static_cast<size_t>(j);
+                    if (mate[sj] != -1 || !(a.g[sk] > 0.0)) continue;
+                    const double mu = pair_quality(a.g[sk], d[si], d[sj], a.s[si], a.s[sj]);
+                    if (!(mu <= kappa)) continue;
+                    const int ia = std::min(i, j), ib = std::max(i, j);
+                    const uint32_t h = (static_cast<uint32_t>(ia) * 73856093u) ^ (static_cast<uint32_t>(ib) * 19349663u);
+                    const MatchKey key{static_cast<int64_t>(std::llround(32.0 * mu)), static_cast<int64_t>(h), ia, ib};
+                    if (key < best) {
+                        best = key;
+                        prop[si] = j;
+                    }
+                }
+            }
+            int made = 0;
+            for (int i = 0; i < n; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                const int p = prop[si];
+                if (p >= 0 && prop[static_cast<size_t>(p)] == i) {
+                    mate[si] = p;
+                    ++made;
+                }
+            }
+            if (made == 0) break;
+        }
+    }
+
+    static bool aggregate_ok(const DiffCsr& a, const int* m, int n, double kappa) noexcept {
+        double z[4][4]{}, d[4]{}, sum = 0.0;
+        for (int ia = 0; ia < n; ++ia) {
+            const int ma = m[ia];
+            const size_t sma = static_cast<size_t>(ma);
+            d[ia] = a.diag(ma);
+            sum += d[ia];
+            z[ia][ia] += kappa * a.s[sma];
+            for (int k = a.ptr[sma]; k < a.ptr[sma + 1]; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                for (int ib = 0; ib < n; ++ib) {
+                    if (a.col[sk] == m[ib]) {
+                        z[ia][ia] += kappa * a.g[sk];
+                        z[ia][ib] -= kappa * a.g[sk];
+                    }
+                }
+            }
+        }
+        if (!(sum > 0.0)) return true;
+        for (int ia = 0; ia < n; ++ia) {
+            for (int ib = 0; ib < n; ++ib) {
+                z[ia][ib] -= 2.0 * ((ia == ib ? d[ia] : 0.0) - d[ia] * d[ib] / sum);
+            }
+        }
+        const double tol = 1e-10 * kappa * sum;
+        for (int p = 0; p < n; ++p) {
+            if (z[p][p] < -tol) return false;
+            if (z[p][p] <= tol) {
+                for (int q = p + 1; q < n; ++q) {
+                    if (std::abs(z[p][q]) > 1e4 * tol) return false;
+                }
+                continue;
+            }
+            for (int r = p + 1; r < n; ++r) {
+                for (int c = p + 1; c < n; ++c) z[r][c] -= z[r][p] * z[p][c] / z[p][p];
+            }
+        }
+        return true;
+    }
+
+    static void build_pattern(Level& f, int nc, DiffCsr& c) {
+        const DiffCsr& a = f.a;
+        f.mem_ptr.assign(static_cast<size_t>(nc) + 1, 0);
+        for (int ag : f.agg) {
+            if (ag >= 0) ++f.mem_ptr[static_cast<size_t>(ag) + 1];
+        }
+        for (int i = 0; i < nc; ++i) f.mem_ptr[static_cast<size_t>(i) + 1] += f.mem_ptr[static_cast<size_t>(i)];
+        f.mem.resize(static_cast<size_t>(f.mem_ptr[static_cast<size_t>(nc)]));
+        std::vector<int> at(f.mem_ptr.begin(), f.mem_ptr.end() - 1);
+        for (int i = 0; i < a.n; ++i) {
+            const int ag = f.agg[static_cast<size_t>(i)];
+            if (ag >= 0) f.mem[static_cast<size_t>(at[static_cast<size_t>(ag)]++)] = i;
+        }
+        f.slot.assign(a.col.size(), -1);
+        c = DiffCsr{};
+        c.n = nc;
+        c.ptr.assign(1, 0);
+        std::vector<int> mark(static_cast<size_t>(nc), -1);
+        for (int ci = 0; ci < nc; ++ci) {
+            const int start = static_cast<int>(c.col.size());
+            for (int k = f.mem_ptr[static_cast<size_t>(ci)]; k < f.mem_ptr[static_cast<size_t>(ci) + 1]; ++k) {
+                const int i = f.mem[static_cast<size_t>(k)];
+                for (int q = a.ptr[static_cast<size_t>(i)]; q < a.ptr[static_cast<size_t>(i) + 1]; ++q) {
+                    const size_t sq = static_cast<size_t>(q);
+                    const int cj = f.agg[static_cast<size_t>(a.col[sq])];
+                    if (cj < 0) {
+                        f.slot[sq] = -2;
+                        continue;
+                    }
+                    if (cj == ci) continue;
+                    if (mark[static_cast<size_t>(cj)] < start) {
+                        mark[static_cast<size_t>(cj)] = static_cast<int>(c.col.size());
+                        c.col.push_back(cj);
+                    }
+                    f.slot[sq] = mark[static_cast<size_t>(cj)];
+                }
+            }
+            c.ptr.push_back(static_cast<int>(c.col.size()));
+        }
+        c.g.assign(c.col.size(), 0.0);
+        c.s.assign(static_cast<size_t>(nc), 0.0);
+    }
+
+    static void galerkin(const Level& f, DiffCsr& c) {
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (c.n > 2048)
+        for (int ci = 0; ci < c.n; ++ci) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t sci = static_cast<size_t>(ci);
+                for (int k = c.ptr[sci]; k < c.ptr[sci + 1]; ++k) c.g[static_cast<size_t>(k)] = 0.0;
+                double s_acc = 0.0;
+                for (int k = f.mem_ptr[sci]; k < f.mem_ptr[sci + 1]; ++k) {
+                    const int i = f.mem[static_cast<size_t>(k)];
+                    const size_t si = static_cast<size_t>(i);
+                    s_acc += f.a.s[si];
+                    for (int q = f.a.ptr[si]; q < f.a.ptr[si + 1]; ++q) {
+                        const size_t sq = static_cast<size_t>(q);
+                        const int sl = f.slot[sq];
+                        if (sl >= 0) c.g[static_cast<size_t>(sl)] += f.a.g[sq];
+                        else if (sl == -2) s_acc += f.a.g[sq];
+                    }
+                }
+                c.s[sci] = s_acc;
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) throw std::runtime_error("DiffFormAMG::galerkin failed in OpenMP region");
+    }
+
+    static int aggregate_level(Level& f) {
+        const DiffCsr& a = f.a;
+        std::vector<int> mate(static_cast<size_t>(a.n), -1);
+        for (int i = 0; i < a.n; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            const double sum_g = a.diag(i) - a.s[si];
+            if (a.s[si] >= (2.0 / (kKappa - 2.0)) * sum_g) mate[si] = -2;
+        }
+        match_pass(a, kKappa, mate);
+
+        Level p;
+        p.a = a;
+        p.agg.assign(static_cast<size_t>(a.n), -1);
+        int np = 0;
+        for (int i = 0; i < a.n; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (mate[si] != -2 && p.agg[si] < 0) {
+                p.agg[si] = np;
+                if (mate[si] >= 0) p.agg[static_cast<size_t>(mate[si])] = np;
+                ++np;
+            }
+        }
+        if (np == 0) return 0;
+        DiffCsr c;
+        build_pattern(p, np, c);
+        galerkin(p, c);
+        std::vector<int> mate2(static_cast<size_t>(np), -1);
+        match_pass(c, kKappa, mate2);
+
+        f.agg.assign(static_cast<size_t>(a.n), -1);
+        int nc = 0;
+        for (int ia = 0; ia < np; ++ia) {
+            const int ib = mate2[static_cast<size_t>(ia)];
+            if (ib >= 0 && ib < ia) continue;
+            int m[4]{};
+            int cnt = 0;
+            for (int k = p.mem_ptr[static_cast<size_t>(ia)]; k < p.mem_ptr[static_cast<size_t>(ia) + 1]; ++k) {
+                m[cnt++] = p.mem[static_cast<size_t>(k)];
+            }
+            const int na = cnt;
+            if (ib >= 0) {
+                for (int k = p.mem_ptr[static_cast<size_t>(ib)]; k < p.mem_ptr[static_cast<size_t>(ib) + 1]; ++k) {
+                    m[cnt++] = p.mem[static_cast<size_t>(k)];
+                }
+            }
+            const bool merged = (ib < 0) || aggregate_ok(a, m, cnt, kKappa);
+            for (int q = 0; q < cnt; ++q) {
+                f.agg[static_cast<size_t>(m[q])] = nc + ((!merged && q >= na) ? 1 : 0);
+            }
+            nc += merged ? 1 : 2;
+        }
+        return nc;
+    }
+
+    static void factor_coarsest(Level& lev) {
+        const DiffCsr& a = lev.a;
+        const int n = a.n;
+        lev.coarse_n = n;
+        lev.chol.assign(static_cast<size_t>(n) * static_cast<size_t>(n), 0.0);
+        double slack = 0.0, trace = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            const double d = a.diag(i);
+            lev.chol[si * n + si] = (d > 0.0) ? d : 1.0;
+            slack += a.s[si];
+            trace += d;
+            for (int k = a.ptr[si]; k < a.ptr[si + 1]; ++k) {
+                lev.chol[si * n + static_cast<size_t>(a.col[static_cast<size_t>(k)])] -= a.g[static_cast<size_t>(k)];
+            }
+        }
+        if (slack <= 1e-13 * trace) lev.chol[0] *= 2.0;
+        const double diag_floor = 1e-14 * std::max(trace / std::max(n, 1), 1e-300);
+        for (int j = 0; j < n; ++j) {
+            double* lj = &lev.chol[static_cast<size_t>(j) * n];
+            double d = lj[j];
+            for (int k = 0; k < j; ++k) d -= lj[k] * lj[k];
+            lj[j] = std::sqrt(std::max(d, diag_floor));
+            const double inv_ljj = 1.0 / lj[j];
+            for (int i = j + 1; i < n; ++i) {
+                double* li = &lev.chol[static_cast<size_t>(i) * n];
+                double s = li[j];
+                for (int k = 0; k < j; ++k) s -= li[k] * lj[k];
+                li[j] = s * inv_ljj;
+            }
+        }
+    }
+
+    static void op_diff(const Level& lev, const float* b, const float* x, float* y) {
+        const int n = lev.a.n;
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (n > 2048)
+        for (int i = 0; i < n; ++i) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                double acc = static_cast<double>(lev.s[si]) * static_cast<double>(x[si]);
+                for (int k = lev.a.ptr[si]; k < lev.a.ptr[si + 1]; ++k) {
+                    const size_t sk = static_cast<size_t>(k);
+                    acc += static_cast<double>(lev.g[sk]) * (static_cast<double>(x[si]) - static_cast<double>(x[static_cast<size_t>(lev.a.col[sk])]));
+                }
+                y[si] = static_cast<float>(b ? (static_cast<double>(b[si]) - acc) : acc);
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) throw std::runtime_error("DiffFormAMG::op_diff failed in OpenMP region");
+    }
+
+    static void sweep_l1_sgs(const Level& lev, const float* b, float* x, const float* old, bool fwd) {
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (lev.a.n > 2048)
+        for (int c = 0; c < kChunks; ++c) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                const int lo = lev.ch_b[static_cast<size_t>(c)];
+                const int hi = lev.ch_b[static_cast<size_t>(c) + 1];
+                for (int t = lo; t < hi; ++t) {
+                    const int i = fwd ? t : (hi - 1 - (t - lo));
+                    const size_t si = static_cast<size_t>(i);
+                    double acc = static_cast<double>(b[si]) - static_cast<double>(lev.s[si]) * static_cast<double>(x[si]);
+                    for (int k = lev.a.ptr[si]; k < lev.a.ptr[si + 1]; ++k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        const int j = lev.a.col[sk];
+                        const float xj = (j >= lo && j < hi) ? x[static_cast<size_t>(j)] : (old ? old[static_cast<size_t>(j)] : 0.0f);
+                        acc -= static_cast<double>(lev.g[sk]) * (static_cast<double>(x[si]) - static_cast<double>(xj));
+                    }
+                    x[si] += static_cast<float>(acc * static_cast<double>(lev.inv_d[si]));
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) throw std::runtime_error("DiffFormAMG::sweep_l1_sgs failed in OpenMP region");
+    }
+
+    void solve_coarsest(const Level& lev, const float* b, float* x, std::vector<float>& r_wk, std::vector<double>& y_wk) const {
+        const int n = lev.a.n;
+        if (lev.coarse_n <= 0) {
+            std::fill_n(x, n, 0.0f);
+            for (int k = 0; k < 8; ++k) {
+                std::copy_n(x, n, r_wk.data());
+                sweep_l1_sgs(lev, b, x, r_wk.data(), true);
+                std::copy_n(x, n, r_wk.data());
+                sweep_l1_sgs(lev, b, x, r_wk.data(), false);
+            }
+            return;
+        }
+        for (int i = 0; i < n; ++i) {
+            double s = static_cast<double>(b[i]);
+            for (int k = 0; k < i; ++k) s -= lev.chol[static_cast<size_t>(i) * n + k] * y_wk[static_cast<size_t>(k)];
+            y_wk[static_cast<size_t>(i)] = s / lev.chol[static_cast<size_t>(i) * n + i];
+        }
+        for (int i = n - 1; i >= 0; --i) {
+            double s = y_wk[static_cast<size_t>(i)];
+            for (int k = i + 1; k < n; ++k) s -= lev.chol[static_cast<size_t>(k) * n + i] * y_wk[static_cast<size_t>(k)];
+            y_wk[static_cast<size_t>(i)] = s / lev.chol[static_cast<size_t>(i) * n + i];
+            x[i] = static_cast<float>(y_wk[static_cast<size_t>(i)]);
+        }
+    }
+
+    void cycle(int l, const float* b, float* x, std::vector<LevelWorkspace>& wks) const {
+        const Level& lev = levels_[static_cast<size_t>(l)];
+        LevelWorkspace& lw = wks[static_cast<size_t>(l)];
+        if (l + 1 == static_cast<int>(levels_.size())) {
+            solve_coarsest(lev, b, x, lw.r, lw.y_chol);
+            return;
+        }
+        const Level& c_lev = levels_[static_cast<size_t>(l + 1)];
+        LevelWorkspace& cw = wks[static_cast<size_t>(l + 1)];
+        std::fill_n(x, lev.a.n, 0.0f);
+        sweep_l1_sgs(lev, b, x, nullptr, true);
+        op_diff(lev, b, x, lw.r.data());
+        for (int ci = 0; ci < c_lev.a.n; ++ci) {
+            const size_t sci = static_cast<size_t>(ci);
+            double s = 0.0;
+            for (int k = lev.mem_ptr[sci]; k < lev.mem_ptr[sci + 1]; ++k) {
+                s += static_cast<double>(lw.r[static_cast<size_t>(lev.mem[static_cast<size_t>(k)])]);
+            }
+            cw.b[sci] = static_cast<float>(s);
+        }
+        kcycle(l + 1, wks);
+        for (int i = 0; i < lev.a.n; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (lev.agg[si] >= 0) x[si] += cw.x[static_cast<size_t>(lev.agg[si])];
+            lw.r[si] = x[si];
+        }
+        sweep_l1_sgs(lev, b, x, lw.r.data(), false);
+    }
+
+    void kcycle(int l, std::vector<LevelWorkspace>& wks) const {
+        const Level& lev = levels_[static_cast<size_t>(l)];
+        LevelWorkspace& lw = wks[static_cast<size_t>(l)];
+        if (l + 1 == static_cast<int>(levels_.size())) {
+            solve_coarsest(lev, lw.b.data(), lw.x.data(), lw.r, lw.y_chol);
+            return;
+        }
+        const int n = lev.a.n;
+        cycle(l, lw.b.data(), lw.c.data(), wks);
+        op_diff(lev, nullptr, lw.c.data(), lw.v.data());
+        const double rho1 = det_dot_f(lev.ch_b, lw.c, lw.v);
+        const double a1 = det_dot_f(lev.ch_b, lw.c, lw.b);
+        const double bb = det_dot_f(lev.ch_b, lw.b, lw.b);
+        if (!(rho1 > 0.0)) {
+            std::copy_n(lw.c.data(), n, lw.x.data());
+            return;
+        }
+        const double t1 = a1 / rho1;
+        for (int i = 0; i < n; ++i) lw.b[static_cast<size_t>(i)] = static_cast<float>(lw.b[static_cast<size_t>(i)] - t1 * lw.v[static_cast<size_t>(i)]);
+        double cc = t1, cd = 0.0;
+        if (det_dot_f(lev.ch_b, lw.b, lw.b) > 0.0625 * bb) {
+            cycle(l, lw.b.data(), lw.d.data(), wks);
+            op_diff(lev, nullptr, lw.d.data(), lw.w.data());
+            const double gam = det_dot_f(lev.ch_b, lw.d, lw.v);
+            const double bet = det_dot_f(lev.ch_b, lw.d, lw.w);
+            const double a2 = det_dot_f(lev.ch_b, lw.d, lw.b);
+            const double rho2 = bet - gam * gam / rho1;
+            if (rho2 > 1e-10 * bet) {
+                cc = t1 - gam * a2 / (rho1 * rho2);
+                cd = a2 / rho2;
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            lw.x[si] = static_cast<float>((cd != 0.0) ? (cc * lw.c[si] + cd * lw.d[si]) : (cc * lw.c[si]));
+        }
+    }
+
+public:
+    struct Workspace {
+        std::vector<LevelWorkspace> levels;
+    };
+
+    DiffFormAMG() = default;
+
+    // Build from symmetric off-diagonal CSR weights g_ij >= 0 and slack/anchor diagonal s_i >= 0.
+    DiffFormAMG(int n, std::vector<int> ptr, std::vector<int> col, std::vector<double> g, std::vector<double> s) {
+        if (n <= 0) return;
+        double max_d = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double d = s[static_cast<size_t>(i)];
+            for (int k = ptr[static_cast<size_t>(i)]; k < ptr[static_cast<size_t>(i) + 1]; ++k) d += g[static_cast<size_t>(k)];
+            max_d = std::max(max_d, d);
+        }
+        mat_scale_ = (max_d > 0.0) ? max_d : 1.0;
+        const double inv_s = 1.0 / mat_scale_;
+        for (double& v : g) v *= inv_s;
+        for (double& v : s) v *= inv_s;
+
+        levels_.reserve(kMaxLevels);
+        levels_.emplace_back();
+        levels_[0].a = DiffCsr{n, std::move(ptr), std::move(col), std::move(g), std::move(s)};
+        while (levels_.back().a.n > kDenseMax && static_cast<int>(levels_.size()) < kMaxLevels) {
+            Level& f = levels_.back();
+            const int nc = aggregate_level(f);
+            if (nc <= 0 || nc > static_cast<int>(0.75 * f.a.n)) {
+                f.agg.clear();
+                break;
+            }
+            levels_.emplace_back();
+            build_pattern(f, nc, levels_.back().a);
+            galerkin(f, levels_.back().a);
+        }
+        for (Level& lev : levels_) {
+            const int ln = lev.a.n;
+            lev.ch_b = make_chunks(ln);
+            lev.g.resize(lev.a.g.size());
+            lev.s.resize(static_cast<size_t>(ln));
+            lev.inv_d.resize(static_cast<size_t>(ln));
+            for (int c = 0; c < kChunks; ++c) {
+                const int lo = lev.ch_b[static_cast<size_t>(c)];
+                const int hi = lev.ch_b[static_cast<size_t>(c) + 1];
+                for (int i = lo; i < hi; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    double d = lev.a.s[si];
+                    for (int k = lev.a.ptr[si]; k < lev.a.ptr[si + 1]; ++k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        const int j = lev.a.col[sk];
+                        const bool off = (j < lo || j >= hi);
+                        d += lev.a.g[sk] * (off ? 2.0 : 1.0);
+                        lev.g[sk] = static_cast<float>(lev.a.g[sk]);
+                    }
+                    lev.s[si] = static_cast<float>(lev.a.s[si]);
+                    lev.inv_d[si] = (d > 0.0) ? static_cast<float>(1.0 / d) : 0.0f;
+                }
+            }
+        }
+        if (!levels_.empty() && levels_.back().a.n <= 1500) {
+            factor_coarsest(levels_.back());
+        }
+    }
+
+    bool empty() const noexcept { return levels_.empty(); }
+
+    void prepare_workspace(Workspace& wk) const {
+        if (wk.levels.size() == levels_.size() && !levels_.empty() &&
+            wk.levels[0].b.size() == static_cast<size_t>(levels_[0].a.n)) {
+            return;
+        }
+        wk.levels.resize(levels_.size());
+        for (size_t l = 0; l < levels_.size(); ++l) {
+            const size_t ln = static_cast<size_t>(levels_[l].a.n);
+            auto& lw = wk.levels[l];
+            lw.x.assign(ln, 0.0f);
+            lw.b.assign(ln, 0.0f);
+            lw.r.assign(ln, 0.0f);
+            lw.c.assign(ln, 0.0f);
+            lw.v.assign(ln, 0.0f);
+            lw.d.assign(ln, 0.0f);
+            lw.w.assign(ln, 0.0f);
+            lw.y_chol.assign(static_cast<size_t>(levels_[l].coarse_n), 0.0);
+        }
+    }
+
+    void apply_fp32_into(const std::vector<double>& r, std::vector<double>& out, Workspace& wk) const {
+        const size_t n = r.size();
+        if (out.size() != n) out.resize(n);
+        if (levels_.empty() || n == 0) {
+            std::fill(out.begin(), out.end(), 0.0);
+            return;
+        }
+        const double r_inf = tree_max_abs(r);
+        if (r_inf == 0.0) {
+            std::fill(out.begin(), out.end(), 0.0);
+            return;
+        }
+        prepare_workspace(wk);
+        const double inv_rinf = 1.0 / r_inf;
+        auto& b0 = wk.levels[0].b;
+        auto& x0 = wk.levels[0].x;
+        for (size_t i = 0; i < n; ++i) {
+            b0[i] = static_cast<float>(r[i] * inv_rinf);
+            x0[i] = 0.0f;
+        }
+        cycle(0, b0.data(), x0.data(), wk.levels);
+        const double factor = r_inf / mat_scale_;
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = static_cast<double>(x0[i]) * factor;
+        }
+    }
+};
+
 } // namespace cfd_solver::linear

@@ -337,6 +337,9 @@ int32_t run_coupled_impl_b(
         d_mob[si] = mesh.volume[si] / std::max(a_est, 1e-12);
     }
     std::vector<double> face_mass(static_cast<size_t>(n_faces), 0.0);
+    if (ws.has_aniso_faces) {
+        update_aniso_mobility<B>(mesh, pm, region, cfg, face_mass, ws, 0.1, 8);
+    }
     update_coupled_face_mass_wb<B>(
         mesh, pm, region, cfg, ux, uy, uz, p, temp, d_mob, face_mass, ws
     );
@@ -376,6 +379,9 @@ int32_t run_coupled_impl_b(
         std::copy(p.begin(), p.end(), p_prev.begin());
         std::copy(temp.begin(), temp.end(), t_prev.begin());
 
+        if (ws.has_aniso_faces) {
+            update_aniso_mobility<B>(mesh, pm, region, cfg, face_mass, ws, 0.1, 8);
+        }
         assemble_coupled_defect_system<B>(
             mesh, sparsity, pm, region, kappa_cell, cfg,
             ux, uy, uz, p, temp, face_mass, d_mob, cfl_pseudo, pa, ws, outer, true
@@ -456,8 +462,16 @@ int32_t run_coupled_impl_b(
             );
             run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { pcd.apply(r, z); });
         } else {
-            const linear::TwoStageCPR<B> cpr(ws.bsr, region);
-            run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { cpr.apply(r, z); });
+            if (ws.has_aniso_faces) {
+                const bool prefer_bilu0 = (n_cells <= 20000);
+                const linear::TwoStageCPR<B> cpr(
+                    ws.bsr, region, mesh, pm, pa, cfg.rho, ws.g_s_face, ws.aniso_lines, prefer_bilu0
+                );
+                run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { cpr.apply(r, z); });
+            } else {
+                const linear::TwoStageCPR<B> cpr(ws.bsr, region);
+                run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { cpr.apply(r, z); });
+            }
         }
 
         // Apply update with simple damped check against divergence

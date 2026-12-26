@@ -23,6 +23,7 @@ template <int B>
 class TwoStageCPR {
     struct Workspace {
         AMGWorkspace amg_p;
+        DiffFormAMG::Workspace diff_amg_p;
         std::vector<double> rp;
         std::vector<double> dp;
         std::vector<double> zp;
@@ -34,7 +35,7 @@ class TwoStageCPR {
             const size_t sn = static_cast<size_t>(n);
             const size_t sd = static_cast<size_t>(dof);
             if (rp.size() != sn) rp.resize(sn);
-            if (dp.size() != sn) dp.resize(sn);
+            if (dp.size() != sn) dp.resize(sd == 0 ? 0 : sn);
             if (zp.size() != sd) zp.resize(sd);
             if (azp.size() != sd) azp.resize(sd);
             if (r_corr.size() != sd) r_corr.resize(sd);
@@ -47,7 +48,13 @@ class TwoStageCPR {
     int n_ = 0;
     std::vector<double> wu_, wv_, ww_;
     AMG amg_p_;
+    DiffFormAMG diff_amg_p_;
     BlockGaussSeidelSmoother<B> bgs_;
+    LineSmoother<B> line_sm_;
+    BlockILU0Smoother<B> bilu0_;
+    bool use_aniso_diff_amg_ = false;
+    bool use_line_smoother_ = false;
+    bool use_bilu0_smoother_ = false;
     mutable Workspace wk_;
 
 public:
@@ -61,11 +68,134 @@ public:
         amg_p_.prepare_workspace(wk_.amg_p);
     }
 
+    // High-AR Two-Stage CPR (Anisotropic1Opus56High + Anisotropic2Fable52Max):
+    // Stage 1: Difference-form FP32-AMG on symmetric M-matrix g_s_face (Napov-Notay + FCG(2)).
+    // Stage 2: Zero-fill Block-ILU(0) (small/medium meshes) or contiguous LineSmoother<B>.
+    TwoStageCPR(
+        const BSR<B>& bsr,
+        const std::vector<int32_t>& region,
+        const FvmMeshLayout& mesh,
+        const PatchMap& pm,
+        const PressureAnchorState& pa,
+        double rho,
+        const std::vector<double>& g_s_face,
+        const AnisotropicLines& lines,
+        bool prefer_bilu0
+    ) : bsr_(&bsr), region_(&region), n_(bsr.n), use_aniso_diff_amg_(true) {
+        std::vector<int> ptr(static_cast<size_t>(n_) + 1, 0);
+        std::vector<int> col;
+        std::vector<double> g_off;
+        std::vector<double> s_diag(static_cast<size_t>(n_), 0.0);
+        col.reserve(bsr.col.size());
+        g_off.reserve(bsr.col.size());
+
+        double sum_diag = 0.0;
+        int cnt_diag = 0;
+        for (int i = 0; i < n_; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            ptr[si] = static_cast<int>(col.size());
+            if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
+                continue;
+            }
+            double d_tot = 0.0;
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t pn = mesh.faces.owner[sf];
+                const int64_t nb = mesh.faces.neighbor[sf];
+                const int64_t other = (pn == i) ? nb : pn;
+                const double gs = rho * std::max(g_s_face[sf], 0.0);
+                if (other >= 0) {
+                    const size_t so = static_cast<size_t>(other);
+                    if (region[so] != 0 || (pa.any_anchor && pa.is_anchor[so] != 0)) {
+                        if (pa.any_anchor && pa.is_anchor[so] != 0 && gs > 0.0) {
+                            s_diag[si] += gs;
+                            d_tot += gs;
+                        }
+                        continue;
+                    }
+                    if (gs > 0.0) {
+                        col.push_back(static_cast<int>(other));
+                        g_off.push_back(gs);
+                        d_tot += gs;
+                    }
+                } else {
+                    const int32_t pi = mesh.faces.patch_idx[sf];
+                    if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE && gs > 0.0) {
+                        s_diag[si] += gs;
+                        d_tot += gs;
+                    }
+                }
+            }
+            sum_diag += d_tot;
+            ++cnt_diag;
+        }
+        ptr[static_cast<size_t>(n_)] = static_cast<int>(col.size());
+        const double pin_s = (cnt_diag > 0 && sum_diag > 0.0) ? (sum_diag / cnt_diag) : 1.0;
+        for (int i = 0; i < n_; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
+                s_diag[si] = pin_s;
+            } else if (s_diag[si] == 0.0 && ptr[si] == ptr[si + 1]) {
+                s_diag[si] = pin_s;
+            }
+        }
+        diff_amg_p_ = DiffFormAMG(n_, std::move(ptr), std::move(col), std::move(g_off), std::move(s_diag));
+        if (prefer_bilu0) {
+            bilu0_ = BlockILU0Smoother<B>(bsr);
+            use_bilu0_smoother_ = true;
+        } else if (lines.max_line_len >= 2) {
+            line_sm_ = LineSmoother<B>(bsr, lines);
+            use_line_smoother_ = true;
+        } else {
+            bgs_ = BlockGaussSeidelSmoother<B>(bsr);
+        }
+        wk_.ensure_size(n_, n_ * B);
+        diff_amg_p_.prepare_workspace(wk_.diff_amg_p);
+    }
+
     void apply(const std::vector<double>& r, std::vector<double>& z) const {
         const int dof = n_ * B;
         const size_t sdof = static_cast<size_t>(dof);
         if (z.size() != sdof) z.resize(sdof);
         wk_.ensure_size(n_, dof);
+
+        if (use_aniso_diff_amg_ && use_line_smoother_) {
+            // Split-sweep CPR with contiguous LineSmoother + DiffFormAMG (Anisotropic1Opus56High#L825)
+            std::fill(z.begin(), z.end(), 0.0);
+            line_sm_.sweep(*bsr_, r, z, true, 1.0);
+            std::atomic<bool> failed_lr{false};
+            #pragma omp parallel for schedule(static) if (n_ > 4096)
+            for (int i = 0; i < n_; ++i) {
+                if (failed_lr.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    if ((*region_)[si] != 0) {
+                        wk_.rp[si] = 0.0;
+                        continue;
+                    }
+                    double s = r[si * static_cast<size_t>(B) + 3];
+                    for (int p = bsr_->row[si]; p < bsr_->row[si + 1]; ++p) {
+                        const BlockMat<B>& blk = bsr_->val[static_cast<size_t>(p)];
+                        const double* xj = &z[static_cast<size_t>(bsr_->col[static_cast<size_t>(p)]) * static_cast<size_t>(B)];
+                        for (int c = 0; c < B; ++c) s -= blk.m[3][c] * xj[c];
+                    }
+                    wk_.rp[si] = s;
+                } catch (...) {
+                    failed_lr.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_lr.load()) throw std::runtime_error("TwoStageCPR::apply line restrict failed");
+            diff_amg_p_.apply_fp32_into(wk_.rp, wk_.dp, wk_.diff_amg_p);
+            for (int i = 0; i < n_; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                if ((*region_)[si] == 0) z[si * static_cast<size_t>(B) + 3] += wk_.dp[si];
+            }
+            line_sm_.sweep(*bsr_, r, z, false, 1.0);
+            return;
+        }
 
         std::atomic<bool> failed_r{false};
         #pragma omp parallel for schedule(static) if (n_ > 4096)
@@ -77,7 +207,9 @@ public:
                     wk_.rp[si] = 0.0;
                 } else {
                     const size_t base = si * static_cast<size_t>(B);
-                    wk_.rp[si] = r[base + 3] + wu_[si] * r[base + 0] + wv_[si] * r[base + 1] + ww_[si] * r[base + 2];
+                    wk_.rp[si] = use_aniso_diff_amg_
+                        ? r[base + 3]
+                        : (r[base + 3] + wu_[si] * r[base + 0] + wv_[si] * r[base + 1] + ww_[si] * r[base + 2]);
                 }
             } catch (...) {
                 failed_r.store(true, std::memory_order_relaxed);
@@ -87,7 +219,11 @@ public:
             throw std::runtime_error("TwoStageCPR::apply restriction failed in OpenMP region");
         }
 
-        amg_p_.apply_fp32_into(wk_.rp, wk_.dp, wk_.amg_p, 1);
+        if (use_aniso_diff_amg_) {
+            diff_amg_p_.apply_fp32_into(wk_.rp, wk_.dp, wk_.diff_amg_p);
+        } else {
+            amg_p_.apply_fp32_into(wk_.rp, wk_.dp, wk_.amg_p, 1);
+        }
 
         std::atomic<bool> failed_p{false};
         #pragma omp parallel for schedule(static) if (n_ > 4096)
@@ -128,7 +264,11 @@ public:
             throw std::runtime_error("TwoStageCPR::apply defect update failed in OpenMP region");
         }
 
-        bgs_.apply_sweeps(*bsr_, wk_.r_corr, wk_.z_loc, 1, 0.9);
+        if (use_bilu0_smoother_) {
+            bilu0_.apply(wk_.r_corr, wk_.z_loc);
+        } else {
+            bgs_.apply_sweeps(*bsr_, wk_.r_corr, wk_.z_loc, 1, 0.9);
+        }
 
         std::atomic<bool> failed_u{false};
         #pragma omp parallel for schedule(static) if (n_ > 4096)

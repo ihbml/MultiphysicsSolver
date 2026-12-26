@@ -258,6 +258,7 @@ def _build_cases() -> List[Tuple[str, Callable[[], Dict[str, Any]]]]:
         ("cavity_4x4_re100", cavity),
         ("duct_4x4_channel", lambda: duct(32, 12, 4, None, True)),
         ("high_ar_duct_4x4", lambda: duct(40, 12, 2, 25.0, False)),
+        ("extreme_ar100_duct_4x4", lambda: duct(40, 12, 2, 100.0, False)),
         ("cht_5x5_heated", cht),
         ("buoyancy_5x5_pcd", lambda: buoyancy(SolverPreconditionerMode.PCD_SCHUR, SolverLinearMode.BLOCK_PCD_FGMRES)),
         ("buoyancy_5x5_cpr", lambda: buoyancy(SolverPreconditionerMode.CPR_2STAGE, SolverLinearMode.CPR_FGMRES)),

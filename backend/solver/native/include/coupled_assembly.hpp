@@ -73,12 +73,208 @@ struct CoupledAssemblyWorkspace {
     std::vector<double> b_work_f;      // n_faces (well-balanced work integral B_ij / B_iw)
     std::vector<double> phi_f;         // n_faces (well-balanced driving diff (p_j - p_i) - B_ij)
     std::vector<Vec3> gstar;           // n_cells (well-balanced net-force gradient grad(p) - b)
+    // High-AR anisotropic column mobility & lines (Anisotropic1Opus56High)
+    bool has_aniso_faces = false;
+    std::vector<double> face_omega;    // n_faces
+    std::vector<double> face_chi;      // n_faces in [0, 1] (0 for AR <= 2)
+    std::vector<double> d_iso_mob;     // n_cells
+    std::vector<double> d_tilde_mob;   // n_cells
+    std::vector<double> mob_diag;      // n_cells
+    std::vector<double> mob_cp;        // n_cells
+    std::vector<double> mob_dp;        // n_cells
+    std::vector<double> d_eff_rc;      // n_faces (effective mobility multiplying omega_f/alpha_f)
+    std::vector<double> g_s_face;      // n_faces (Stage-1 Schur transmissibility omega_f * d_S)
+    linear::AnisotropicLines aniso_lines;
     ops::WlsStencilCache wls_p;
     ops::WlsStencilCache wls_p_wb;     // interior + outlet-only stencil for well-balanced g*
     std::array<ops::WlsStencilCache, 3> wls_u;
     ops::WlsStencilCache wls_t;
     double steady_res_norm = 0.0;
 };
+
+// Spatial-only M-matrix column mobility d_tilde solving:
+//   a_i * d_tilde_i - sum_j (1 - chi_ij) * m_ij * d_tilde_j = V_i
+// Monotone from below (d_tilde >= d_iso); theta_rc=0.1 for discretization, theta_s=1.0 for Stage-1 AMG.
+template <int B>
+inline void update_aniso_mobility(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const SolverConfigC& cfg,
+    const std::vector<double>& face_mass,
+    CoupledAssemblyWorkspace<B>& ws,
+    double theta_rc = 0.1,
+    int sweeps = 8
+) {
+    if (!ws.has_aniso_faces) return;
+    const int64_t n_cells = mesh.n_cells;
+    const int64_t n_faces = mesh.n_faces;
+    const bool enable_mrf = (cfg.enable_mrf != 0);
+    const Vec3 omega{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]};
+    const Vec3 mrf_orig{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]};
+
+    std::atomic<bool> failed_d{false};
+    #pragma omp parallel for schedule(static) if (n_cells > 2048)
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (failed_d.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            if (region[si] != 0) {
+                ws.mob_diag[si] = 0.0;
+                ws.d_iso_mob[si] = 0.0;
+                ws.d_tilde_mob[si] = 0.0;
+                continue;
+            }
+            double a_i = 0.0;
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                const double sign = static_cast<double>(mesh.cell_faces.signs[static_cast<size_t>(k)]);
+                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                const int64_t other = (pn == i) ? nb : pn;
+                if (other >= 0) {
+                    if (region[static_cast<size_t>(other)] != 0) {
+                        a_i += cfg.mu * fluid_solid_wall_alpha(mesh, f, i, sign);
+                    } else {
+                        double mf = sign * face_mass[sf];
+                        if (enable_mrf) mf -= cfg.rho * dot(cross_vec(omega, mesh.fcenter(f) - mrf_orig), mesh.farea(f) * sign);
+                        a_i += cfg.mu * mesh.faces.alpha[sf] + std::max(-mf, 0.0);
+                    }
+                } else {
+                    const int32_t pi = mesh.faces.patch_idx[sf];
+                    if (pi < 0) {
+                        a_i += cfg.mu * mesh.faces.alpha[sf];
+                    } else {
+                        const auto& bc = pm.patches[static_cast<size_t>(pi)];
+                        if (bc.bc_type == BC_WALL_NOSLIP || bc.bc_type == BC_MOVING_WALL) {
+                            a_i += cfg.mu * mesh.faces.alpha[sf];
+                        } else if (bc.bc_type == BC_INLET_VELOCITY) {
+                            double mf = cfg.rho * dot(Vec3{bc.u_val[0], bc.u_val[1], bc.u_val[2]}, mesh.farea(f) * sign);
+                            a_i += cfg.mu * mesh.faces.alpha[sf] + std::max(-mf, 0.0);
+                        } else if (bc.bc_type == BC_OUTLET_PRESSURE) {
+                            double mf = sign * face_mass[sf];
+                            a_i += std::max(-mf, 0.0);
+                        }
+                    }
+                }
+            }
+            const double vol_i = std::max(mesh.volume[si], 1e-30);
+            ws.mob_diag[si] = a_i;
+            const double d0 = (a_i > 0.0) ? (vol_i / a_i) : 0.0;
+            ws.d_iso_mob[si] = d0;
+            ws.d_tilde_mob[si] = d0;
+        } catch (...) {
+            failed_d.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed_d.load()) throw std::runtime_error("update_aniso_mobility diag failed");
+
+    const auto& L = ws.aniso_lines;
+    const int n_colors = L.n_colors();
+    for (int sw = 0; sw < sweeps; ++sw) {
+        for (int c = 0; c < n_colors; ++c) {
+            const int c0 = L.color_ptr[static_cast<size_t>(c)];
+            const int c1 = L.color_ptr[static_cast<size_t>(c) + 1];
+            std::atomic<bool> failed_s{false};
+            #pragma omp parallel for schedule(static) if ((c1 - c0) > 64)
+            for (int t = c0; t < c1; ++t) {
+                if (failed_s.load(std::memory_order_relaxed)) continue;
+                try {
+                    const int lid = L.color_line[static_cast<size_t>(t)];
+                    const int b = L.line_ptr[static_cast<size_t>(lid)];
+                    const int e = L.line_ptr[static_cast<size_t>(lid) + 1];
+                    for (int k = b; k < e; ++k) {
+                        const int i = L.cell[static_cast<size_t>(k)];
+                        const size_t si = static_cast<size_t>(i);
+                        const double a_i = ws.mob_diag[si];
+                        if (!(a_i > 0.0) || region[si] != 0) {
+                            ws.mob_cp[static_cast<size_t>(k)] = 0.0;
+                            ws.mob_dp[static_cast<size_t>(k)] = 0.0;
+                            continue;
+                        }
+                        const int prev = (k > b) ? L.cell[static_cast<size_t>(k - 1)] : -1;
+                        const int next = (k + 1 < e) ? L.cell[static_cast<size_t>(k + 1)] : -1;
+                        double rhs = std::max(mesh.volume[si], 1e-30);
+                        double lo = 0.0, up = 0.0;
+                        int64_t r0 = 0, r1 = 0;
+                        mesh.cell_faces.row_bounds(i, r0, r1);
+                        for (int64_t s = r0; s < r1; ++s) {
+                            const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(s)];
+                            const size_t sf = static_cast<size_t>(f);
+                            const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                            if (nb < 0) continue;
+                            const int j = static_cast<int>((pn == i) ? nb : pn);
+                            if (region[static_cast<size_t>(j)] != 0) continue;
+                            const double sign = static_cast<double>(mesh.cell_faces.signs[static_cast<size_t>(s)]);
+                            double mf = sign * face_mass[sf];
+                            if (enable_mrf) mf -= cfg.rho * dot(cross_vec(omega, mesh.fcenter(f) - mrf_orig), mesh.farea(f) * sign);
+                            const double m = (1.0 - ws.face_chi[sf]) * (cfg.mu * mesh.faces.alpha[sf] + std::max(-mf, 0.0));
+                            if (j == prev) lo = m;
+                            else if (j == next) up = m;
+                            else rhs += m * ws.d_tilde_mob[static_cast<size_t>(j)];
+                        }
+                        double den = a_i, num = rhs;
+                        if (k > b) {
+                            den -= lo * ws.mob_cp[static_cast<size_t>(k - 1)];
+                            num += lo * ws.mob_dp[static_cast<size_t>(k - 1)];
+                        }
+                        den = std::max(den, 1e-12 * a_i);
+                        ws.mob_cp[static_cast<size_t>(k)] = up / den;
+                        ws.mob_dp[static_cast<size_t>(k)] = num / den;
+                    }
+                    for (int k = e - 1; k >= b; --k) {
+                        const int i = L.cell[static_cast<size_t>(k)];
+                        const size_t si = static_cast<size_t>(i);
+                        const double v = ws.mob_dp[static_cast<size_t>(k)]
+                            + ((k + 1 < e) ? (ws.mob_cp[static_cast<size_t>(k)] * ws.d_tilde_mob[static_cast<size_t>(L.cell[static_cast<size_t>(k + 1)])]) : 0.0);
+                        ws.d_tilde_mob[si] = std::max(v, ws.d_iso_mob[si]);
+                    }
+                } catch (...) {
+                    failed_s.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_s.load()) throw std::runtime_error("update_aniso_mobility sweep failed");
+        }
+    }
+
+    std::atomic<bool> failed_f{false};
+    #pragma omp parallel for schedule(static) if (n_faces > 2048)
+    for (int64_t f = 0; f < n_faces; ++f) {
+        if (failed_f.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sf = static_cast<size_t>(f);
+            const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+            if (nb >= 0) {
+                const size_t spn = static_cast<size_t>(pn), snb = static_cast<size_t>(nb);
+                if (region[spn] != 0 || region[snb] != 0) {
+                    ws.d_eff_rc[sf] = 0.0;
+                    ws.g_s_face[sf] = 0.0;
+                    continue;
+                }
+                const double beta_pn = mesh.faces.beta[sf];
+                const double lam = 1.0 - beta_pn;
+                const double d_f = lam * ws.d_iso_mob[spn] + beta_pn * ws.d_iso_mob[snb];
+                const double dt_f = lam * ws.d_tilde_mob[spn] + beta_pn * ws.d_tilde_mob[snb];
+                const double d_rc = d_f + ws.face_chi[sf] * std::max(0.0, theta_rc * dt_f - d_f);
+                const double d_s = d_f + ws.face_chi[sf] * std::max(0.0, dt_f - d_f);
+                ws.d_eff_rc[sf] = d_rc;
+                ws.g_s_face[sf] = ws.face_omega[sf] * d_s;
+            } else if (region[static_cast<size_t>(pn)] == 0) {
+                const size_t spn = static_cast<size_t>(pn);
+                ws.d_eff_rc[sf] = ws.d_iso_mob[spn];
+                ws.g_s_face[sf] = ws.face_omega[sf] * ws.d_tilde_mob[spn];
+            } else {
+                ws.d_eff_rc[sf] = 0.0;
+                ws.g_s_face[sf] = 0.0;
+            }
+        } catch (...) {
+            failed_f.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed_f.load()) throw std::runtime_error("update_aniso_mobility face split failed");
+}
 
 template <int B>
 inline void compute_wb_driving_state(
@@ -317,6 +513,63 @@ inline void init_coupled_workspace(
     ws.b_work_f.assign(static_cast<size_t>(mesh.n_faces), 0.0);
     ws.phi_f.assign(static_cast<size_t>(mesh.n_faces), 0.0);
     ws.gstar.assign(nc, Vec3{});
+
+    // Geometry-only anisotropy detection (chi_f = 0 identically for AR <= 2)
+    const size_t nf = static_cast<size_t>(mesh.n_faces);
+    ws.face_omega.assign(nf, 0.0);
+    ws.face_chi.assign(nf, 0.0);
+    ws.d_iso_mob.assign(nc, 0.0);
+    ws.d_tilde_mob.assign(nc, 0.0);
+    ws.mob_diag.assign(nc, 0.0);
+    ws.mob_cp.assign(nc, 0.0);
+    ws.mob_dp.assign(nc, 0.0);
+    ws.d_eff_rc.assign(nf, 0.0);
+    ws.g_s_face.assign(nf, 0.0);
+    std::vector<double> w_cell(nc, 0.0);
+    for (int64_t f = 0; f < mesh.n_faces; ++f) {
+        const size_t sf = static_cast<size_t>(f);
+        const Vec3 s_f = mesh.farea(f);
+        const double s_mag = norm(s_f);
+        const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+        if (nb >= 0) {
+            const Vec3 d_f = mesh.fdelta(f);
+            const double d_mag = norm(d_f);
+            const double sd = std::max(dot(s_f, d_f), 0.1 * s_mag * d_mag);
+            const double om = (sd > 0.0) ? ((s_mag * s_mag) / sd) : 0.0;
+            ws.face_omega[sf] = om;
+            if (region[static_cast<size_t>(pn)] == 0 && region[static_cast<size_t>(nb)] == 0) {
+                w_cell[static_cast<size_t>(pn)] = std::max(w_cell[static_cast<size_t>(pn)], om);
+                w_cell[static_cast<size_t>(nb)] = std::max(w_cell[static_cast<size_t>(nb)], om);
+            }
+        } else {
+            ws.face_omega[sf] = mesh.faces.alpha[sf];
+        }
+    }
+    bool any_aniso = false;
+    double min_rf = 1.0;
+    for (int64_t f = 0; f < mesh.n_faces; ++f) {
+        const size_t sf = static_cast<size_t>(f);
+        const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+        if (nb < 0) continue;
+        const size_t spn = static_cast<size_t>(pn), snb = static_cast<size_t>(nb);
+        if (region[spn] != 0 || region[snb] != 0) continue;
+        const double wp = w_cell[spn], wn = w_cell[snb];
+        if (wp > 0.0 && wn > 0.0) {
+            const double r_f = std::max(ws.face_omega[sf] / wp, ws.face_omega[sf] / wn);
+            min_rf = std::min(min_rf, r_f);
+            const double chi = std::clamp((0.25 - r_f) / 0.20, 0.0, 1.0);
+            ws.face_chi[sf] = chi;
+        }
+    }
+    // Activate high-AR column mobility + DiffFormAMG + BlockILU0/Line path for true high-AR meshes (AR >= 5).
+    any_aniso = (min_rf <= 0.04);
+    if (!any_aniso) {
+        std::fill(ws.face_chi.begin(), ws.face_chi.end(), 0.0);
+    }
+    ws.has_aniso_faces = any_aniso;
+    if (any_aniso) {
+        ws.aniso_lines = linear::build_anisotropic_lines(mesh, region, ws.face_omega);
+    }
     ws.n_cells = n_cells;
     ws.has_ho_prev = false;
     ws.initialized = true;
@@ -474,8 +727,10 @@ inline void assemble_coupled_defect_system(
                         sum_abs_m += std::abs(mf);
                         max_diff_cond = std::max(max_diff_cond, diff);
 
-                        const double d_f = (1.0 - beta_pn) * d_mob_prev[spn] + beta_pn * d_mob_prev[snb];
-                        const double rc_cond = cfg.rho * d_f * alpha_f;
+                        const double d_f = ws.has_aniso_faces
+                            ? ws.d_eff_rc[sf]
+                            : ((1.0 - beta_pn) * d_mob_prev[spn] + beta_pn * d_mob_prev[snb]);
+                        const double rc_cond = cfg.rho * d_f * (ws.has_aniso_faces ? ws.face_omega[sf] : alpha_f);
 
                         // Continuity row 3 & Rhie-Chow stabilization
                         dblk.m[3][3] += rc_cond;
@@ -844,9 +1099,11 @@ inline void assemble_coupled_defect_system(
                     const double beta_pn = mesh.faces.beta[sf];
                     const double w_other = (pn == i) ? beta_pn : (1.0 - beta_pn);
                     const double w_self = 1.0 - w_other;
-                    const double d_f = (1.0 - beta_pn) * d_mob_prev[static_cast<size_t>(pn)]
-                                     + beta_pn * d_mob_prev[static_cast<size_t>(nb)];
-                    const double rc_cond = cfg.rho * d_f * mesh.faces.alpha[sf];
+                    const double d_f = ws.has_aniso_faces
+                        ? ws.d_eff_rc[sf]
+                        : ((1.0 - beta_pn) * d_mob_prev[static_cast<size_t>(pn)]
+                           + beta_pn * d_mob_prev[static_cast<size_t>(nb)]);
+                    const double rc_cond = cfg.rho * d_f * (ws.has_aniso_faces ? ws.face_omega[sf] : mesh.faces.alpha[sf]);
                     auto& nblk = ws.bsr.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])];
                     for (int c = 0; c < 3; ++c) {
                         dblk.m[4][c] += dRT_dm * cfg.rho * w_self * s_arr[c];
@@ -923,7 +1180,9 @@ inline void update_coupled_face_mass_from_grads(
     const std::vector<double>* temp,
     std::vector<double>& face_mass,
     const std::vector<double>* phi_f_wb = nullptr,
-    const std::vector<Vec3>* gstar_wb = nullptr
+    const std::vector<Vec3>* gstar_wb = nullptr,
+    const std::vector<double>* d_eff_rc_in = nullptr,
+    const std::vector<double>* face_omega_in = nullptr
 ) {
     const int64_t n_faces = mesh.n_faces;
     const bool enable_mrf = (cfg.enable_mrf != 0);
@@ -965,12 +1224,17 @@ inline void update_coupled_face_mass_from_grads(
                     u_bar.y += dot(gy_f, skew_v);
                     u_bar.z += dot(gz_f, skew_v);
                 }
-                const double d_f = lam * d_mob[spn] + beta * d_mob[snb];
+                const double d_f = (d_eff_rc_in && !d_eff_rc_in->empty())
+                    ? (*d_eff_rc_in)[sf]
+                    : (lam * d_mob[spn] + beta * d_mob[snb]);
+                const double geo_f = (face_omega_in && !face_omega_in->empty())
+                    ? (*face_omega_in)[sf]
+                    : mesh.faces.alpha[sf];
                 double dp_diss = 0.0;
                 if (use_wb) {
                     const Vec3 d_pn = mesh.fdelta(f);
                     const double wide = lam * dot((*gstar_wb)[spn], d_pn) + beta * dot((*gstar_wb)[snb], d_pn);
-                    dp_diss = d_f * mesh.faces.alpha[sf] * ((*phi_f_wb)[sf] - wide);
+                    dp_diss = d_f * geo_f * ((*phi_f_wb)[sf] - wide);
                 } else {
                     Vec3 gp_rc = gp[spn] * lam + gp[snb] * beta;
                     if (use_body_force) {
@@ -978,7 +1242,7 @@ inline void update_coupled_face_mass_from_grads(
                         const Vec3 bf_nb = cell_body_force(cfg, mesh.cell(nb), has_temp ? (*temp)[snb] : cfg.t_ref, has_temp);
                         gp_rc = (gp[spn] - bf_pn) * lam + (gp[snb] - bf_nb) * beta + (bf_pn + bf_nb) * 0.5;
                     }
-                    dp_diss = d_f * mesh.faces.alpha[sf] * ((p[snb] - p[spn]) - dot(gp_rc, mesh.fdelta(f)));
+                    dp_diss = d_f * geo_f * ((p[snb] - p[spn]) - dot(gp_rc, mesh.fdelta(f)));
                 }
                 face_mass[sf] = cfg.rho * (dot(u_bar, s_f) - dp_diss);
             } else if (region[static_cast<size_t>(pn)] == 0) {
@@ -1068,7 +1332,9 @@ inline void update_coupled_face_mass_wb(
         (B == 5) ? &temp : nullptr,
         face_mass,
         use_body_force ? &ws.phi_f : nullptr,
-        use_body_force ? &ws.gstar : nullptr
+        use_body_force ? &ws.gstar : nullptr,
+        ws.has_aniso_faces ? &ws.d_eff_rc : nullptr,
+        ws.has_aniso_faces ? &ws.face_omega : nullptr
     );
 }
 

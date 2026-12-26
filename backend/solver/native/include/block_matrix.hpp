@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -474,6 +475,492 @@ public:
 
     void apply(const BSR<B>& a, const std::vector<double>& r, std::vector<double>& z, double omega = 0.9) const {
         apply_sweeps(a, r, z, 1, omega);
+    }
+};
+
+// Row-scaled Gauss-Jordan partial-pivoting inverse (returns false if near-singular).
+template <int B>
+inline bool invert_small_block_safe(const BlockMat<B>& a, BlockMat<B>& inv, double piv_tol = 1e-10) noexcept {
+    double m[B][2 * B]{};
+    for (int r = 0; r < B; ++r) {
+        double s = 0.0;
+        for (int c = 0; c < B; ++c) s = std::max(s, std::abs(a.m[r][c]));
+        if (!(s > 0.0) || !std::isfinite(s)) return false;
+        const double inv_s = 1.0 / s;
+        for (int c = 0; c < B; ++c) {
+            m[r][c] = a.m[r][c] * inv_s;
+            m[r][B + c] = (r == c) ? inv_s : 0.0;
+        }
+    }
+    for (int p = 0; p < B; ++p) {
+        int q = p;
+        double best = std::abs(m[p][p]);
+        for (int r = p + 1; r < B; ++r) {
+            const double v = std::abs(m[r][p]);
+            if (v > best) {
+                best = v;
+                q = r;
+            }
+        }
+        if (!(best >= piv_tol) || !std::isfinite(best)) return false;
+        if (q != p) {
+            for (int c = 0; c < 2 * B; ++c) std::swap(m[p][c], m[q][c]);
+        }
+        const double inv_d = 1.0 / m[p][p];
+        for (int c = 0; c < 2 * B; ++c) m[p][c] *= inv_d;
+        for (int r = 0; r < B; ++r) {
+            if (r == p) continue;
+            const double f = m[r][p];
+            for (int c = 0; c < 2 * B; ++c) m[r][c] -= f * m[p][c];
+        }
+    }
+    for (int r = 0; r < B; ++r) {
+        for (int c = 0; c < B; ++c) inv.m[r][c] = m[r][B + c];
+    }
+    return true;
+}
+
+// Bidirectional strong-connection anisotropic line set with unbounded std::vector<int> coloring.
+struct AnisotropicLines {
+    std::vector<int> cell;       // cells stored contiguously line after line
+    std::vector<int> line_ptr;   // n_lines + 1 offsets into cell
+    std::vector<int> line_of;    // cell -> line id
+    std::vector<int> color_ptr;  // n_colors + 1 offsets into color_line
+    std::vector<int> color_line; // line ids grouped by color
+    int max_line_len = 1;
+
+    int n_lines() const noexcept { return (line_ptr.empty()) ? 0 : (static_cast<int>(line_ptr.size()) - 1); }
+    int n_colors() const noexcept { return (color_ptr.empty()) ? 0 : (static_cast<int>(color_ptr.size()) - 1); }
+};
+
+inline AnisotropicLines build_anisotropic_lines(
+    const FvmMeshLayout& mesh,
+    const std::vector<int32_t>& region,
+    const std::vector<double>& face_omega,
+    double beta = 0.5,
+    double min_ratio = 10.0,
+    double cos_min = 0.7
+) {
+    AnisotropicLines out;
+    const int n = static_cast<int>(mesh.n_cells);
+    if (n <= 0) return out;
+
+    std::vector<double> w_max(static_cast<size_t>(n), 0.0);
+    std::vector<double> w_min(static_cast<size_t>(n), std::numeric_limits<double>::max());
+    std::vector<double> ratio(static_cast<size_t>(n), 1.0);
+    for (int i = 0; i < n; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        if (region[si] != 0) continue;
+        int64_t r0 = 0, r1 = 0;
+        mesh.cell_faces.row_bounds(i, r0, r1);
+        for (int64_t k = r0; k < r1; ++k) {
+            const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+            const size_t sf = static_cast<size_t>(f);
+            const int64_t nb = mesh.faces.neighbor[sf];
+            if (nb < 0) continue;
+            const int64_t other = (mesh.faces.owner[sf] == i) ? nb : mesh.faces.owner[sf];
+            if (region[static_cast<size_t>(other)] != 0) continue;
+            const double w = face_omega[sf];
+            if (w > 0.0) {
+                w_max[si] = std::max(w_max[si], w);
+                w_min[si] = std::min(w_min[si], w);
+            }
+        }
+        if (w_min[si] < std::numeric_limits<double>::max() && w_min[si] > 0.0 && w_max[si] > 0.0) {
+            ratio[si] = w_max[si] / w_min[si];
+        }
+    }
+
+    std::vector<int> seeds(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) seeds[static_cast<size_t>(i)] = i;
+    std::sort(seeds.begin(), seeds.end(), [&](int a, int b) {
+        const double ra = ratio[static_cast<size_t>(a)];
+        const double rb = ratio[static_cast<size_t>(b)];
+        return (ra != rb) ? (ra > rb) : (a < b);
+    });
+
+    out.line_of.assign(static_cast<size_t>(n), -1);
+    out.line_ptr.assign(1, 0);
+    out.cell.reserve(static_cast<size_t>(n));
+    std::vector<int> fwd, bwd;
+
+    auto extend = [&](std::vector<int>& dst, int cur, Vec3 dir, bool has_dir, int line_id) -> Vec3 {
+        Vec3 first_dir{};
+        bool have_first = false;
+        for (;;) {
+            int best = -1;
+            double bw = 0.0;
+            Vec3 bt{};
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(cur, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t nb = mesh.faces.neighbor[sf];
+                if (nb < 0) continue;
+                const int j = static_cast<int>((mesh.faces.owner[sf] == cur) ? nb : mesh.faces.owner[sf]);
+                const size_t sj = static_cast<size_t>(j);
+                if (region[sj] != 0 || out.line_of[sj] >= 0 || ratio[sj] < min_ratio) continue;
+                const double w = face_omega[sf];
+                if (w < beta * std::max(w_max[static_cast<size_t>(cur)], w_max[sj]) || w <= bw) continue;
+                const Vec3 d = mesh.cell(j) - mesh.cell(cur);
+                const double len = norm(d);
+                if (!(len > 0.0)) continue;
+                const Vec3 e = d * (1.0 / len);
+                if (has_dir && dot(e, dir) < cos_min) continue;
+                best = j;
+                bw = w;
+                bt = e;
+            }
+            if (best < 0) return first_dir;
+            if (!have_first) {
+                first_dir = bt;
+                have_first = true;
+            }
+            out.line_of[static_cast<size_t>(best)] = line_id;
+            dst.push_back(best);
+            cur = best;
+            dir = bt;
+            has_dir = true;
+        }
+    };
+
+    for (int s : seeds) {
+        if (out.line_of[static_cast<size_t>(s)] >= 0) continue;
+        const int lid = out.n_lines();
+        out.line_of[static_cast<size_t>(s)] = lid;
+        fwd.clear();
+        bwd.clear();
+        if (region[static_cast<size_t>(s)] == 0 && ratio[static_cast<size_t>(s)] >= min_ratio) {
+            const Vec3 t = extend(fwd, s, Vec3{}, false, lid);
+            if (!fwd.empty()) {
+                extend(bwd, s, t * (-1.0), true, lid);
+            }
+        }
+        out.cell.insert(out.cell.end(), bwd.rbegin(), bwd.rend());
+        out.cell.push_back(s);
+        out.cell.insert(out.cell.end(), fwd.begin(), fwd.end());
+        const int len = static_cast<int>(bwd.size() + 1 + fwd.size());
+        out.max_line_len = std::max(out.max_line_len, len);
+        out.line_ptr.push_back(static_cast<int>(out.cell.size()));
+    }
+
+    // Greedy first-fit line graph coloring using unbounded std::vector<int> stamp array
+    const int nl = out.n_lines();
+    std::vector<int> color(static_cast<size_t>(nl), -1);
+    std::vector<int> used_stamp(16, -1);
+    int nc = 0;
+    for (int l = 0; l < nl; ++l) {
+        for (int k = out.line_ptr[static_cast<size_t>(l)]; k < out.line_ptr[static_cast<size_t>(l) + 1]; ++k) {
+            const int i = out.cell[static_cast<size_t>(k)];
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t s = r0; s < r1; ++s) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(s)];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t nb = mesh.faces.neighbor[sf];
+                if (nb < 0) continue;
+                const int j = static_cast<int>((mesh.faces.owner[sf] == i) ? nb : mesh.faces.owner[sf]);
+                const int m = out.line_of[static_cast<size_t>(j)];
+                if (m != l && m >= 0 && color[static_cast<size_t>(m)] >= 0) {
+                    const int cm = color[static_cast<size_t>(m)];
+                    if (cm >= static_cast<int>(used_stamp.size())) used_stamp.resize(static_cast<size_t>(cm) + 16, -1);
+                    used_stamp[static_cast<size_t>(cm)] = l;
+                }
+            }
+        }
+        int chosen = 0;
+        while (chosen < static_cast<int>(used_stamp.size()) && used_stamp[static_cast<size_t>(chosen)] == l) ++chosen;
+        if (chosen >= static_cast<int>(used_stamp.size())) used_stamp.resize(static_cast<size_t>(chosen) + 16, -1);
+        color[static_cast<size_t>(l)] = chosen;
+        nc = std::max(nc, chosen + 1);
+    }
+
+    out.color_ptr.assign(static_cast<size_t>(nc) + 1, 0);
+    for (int c : color) ++out.color_ptr[static_cast<size_t>(c) + 1];
+    for (int c = 0; c < nc; ++c) out.color_ptr[static_cast<size_t>(c) + 1] += out.color_ptr[static_cast<size_t>(c)];
+    out.color_line.resize(static_cast<size_t>(nl));
+    std::vector<int> at(out.color_ptr.begin(), out.color_ptr.end() - 1);
+    for (int l = 0; l < nl; ++l) {
+        const int cl = color[static_cast<size_t>(l)];
+        out.color_line[static_cast<size_t>(at[static_cast<size_t>(cl)]++)] = l;
+    }
+    return out;
+}
+
+// Contiguous zero-alloc block-tridiagonal line smoother (Anisotropic1Opus56High).
+template <int B>
+class LineSmoother {
+    static constexpr int BB = B * B;
+    const AnisotropicLines* lines_ = nullptr;
+    int n_ = 0;
+    std::vector<int> di_, lo_, up_;
+    std::vector<double> dinv_, w_;
+    mutable std::vector<double> z_;
+
+    static void row_sum_inv(const BSR<B>& a, int i, int dslot, BlockMat<B>& out) noexcept {
+        out.set_zero();
+        for (int r = 0; r < B; ++r) {
+            double s = 0.0;
+            for (int p = a.row[static_cast<size_t>(i)]; p < a.row[static_cast<size_t>(i) + 1]; ++p) {
+                for (int c = 0; c < B; ++c) s += std::abs(a.val[static_cast<size_t>(p)].m[r][c]);
+            }
+            const double diag = a.val[static_cast<size_t>(dslot)].m[r][r];
+            out.m[r][r] = (s > 0.0) ? ((diag < 0.0) ? -1.0 / s : 1.0 / s) : 0.0;
+        }
+    }
+
+    static void mat_mul(const BlockMat<B>& a, const BlockMat<B>& b, BlockMat<B>& out) noexcept {
+        for (int r = 0; r < B; ++r) {
+            for (int c = 0; c < B; ++c) {
+                double s = 0.0;
+                for (int k = 0; k < B; ++k) s += a.m[r][k] * b.m[k][c];
+                out.m[r][c] = s;
+            }
+        }
+    }
+
+public:
+    LineSmoother() = default;
+
+    LineSmoother(const BSR<B>& a, const AnisotropicLines& lines)
+        : lines_(&lines), n_(a.n),
+          di_(static_cast<size_t>(a.n), -1), lo_(static_cast<size_t>(a.n), -1), up_(static_cast<size_t>(a.n), -1),
+          dinv_(static_cast<size_t>(a.n) * BB, 0.0), w_(static_cast<size_t>(a.n) * BB, 0.0),
+          z_(static_cast<size_t>(a.n) * B, 0.0) {
+        const int nl = lines.n_lines();
+        for (int l = 0; l < nl; ++l) {
+            const int b = lines.line_ptr[static_cast<size_t>(l)];
+            const int e = lines.line_ptr[static_cast<size_t>(l) + 1];
+            for (int k = b; k < e; ++k) {
+                const int i = lines.cell[static_cast<size_t>(k)];
+                for (int p = a.row[static_cast<size_t>(i)]; p < a.row[static_cast<size_t>(i) + 1]; ++p) {
+                    const int j = a.col[static_cast<size_t>(p)];
+                    if (j == i) di_[static_cast<size_t>(k)] = p;
+                    else if (k > b && j == lines.cell[static_cast<size_t>(k) - 1]) lo_[static_cast<size_t>(k)] = p;
+                    else if (k + 1 < e && j == lines.cell[static_cast<size_t>(k) + 1]) up_[static_cast<size_t>(k)] = p;
+                }
+            }
+        }
+        factor(a);
+    }
+
+    void factor(const BSR<B>& a) {
+        const int nl = lines_->n_lines();
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static, 16) if (nl > 64)
+        for (int l = 0; l < nl; ++l) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                BlockMat<B> W{}, D{}, Di{}, T{};
+                const int b = lines_->line_ptr[static_cast<size_t>(l)];
+                const int e = lines_->line_ptr[static_cast<size_t>(l) + 1];
+                for (int k = b; k < e; ++k) {
+                    const size_t sk = static_cast<size_t>(k);
+                    D = a.val[static_cast<size_t>(di_[sk])];
+                    if (lo_[sk] >= 0) {
+                        mat_mul(a.val[static_cast<size_t>(lo_[sk])], W, T);
+                        for (int r = 0; r < B; ++r) {
+                            for (int c = 0; c < B; ++c) D.m[r][c] -= T.m[r][c];
+                        }
+                    }
+                    if (!invert_small_block_safe<B>(D, Di, 1e-10)) {
+                        row_sum_inv(a, lines_->cell[sk], di_[sk], Di);
+                    }
+                    if (up_[sk] >= 0) {
+                        mat_mul(Di, a.val[static_cast<size_t>(up_[sk])], W);
+                    } else {
+                        W.set_zero();
+                    }
+                    for (int r = 0; r < B; ++r) {
+                        for (int c = 0; c < B; ++c) {
+                            dinv_[sk * BB + r * B + c] = Di.m[r][c];
+                            w_[sk * BB + r * B + c] = W.m[r][c];
+                        }
+                    }
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) throw std::runtime_error("LineSmoother::factor failed in OpenMP region");
+    }
+
+    void sweep(const BSR<B>& a, const std::vector<double>& r, std::vector<double>& x, bool forward, double omega = 1.0) const {
+        const AnisotropicLines& L = *lines_;
+        const int nc = L.n_colors();
+        for (int q = 0; q < nc; ++q) {
+            const int c = forward ? q : (nc - 1 - q);
+            const int c0 = L.color_ptr[static_cast<size_t>(c)];
+            const int c1 = L.color_ptr[static_cast<size_t>(c) + 1];
+            std::atomic<bool> failed{false};
+            #pragma omp parallel for schedule(static) if ((c1 - c0) > 64)
+            for (int t = c0; t < c1; ++t) {
+                if (failed.load(std::memory_order_relaxed)) continue;
+                try {
+                    const int l = L.color_line[static_cast<size_t>(t)];
+                    const int b = L.line_ptr[static_cast<size_t>(l)];
+                    const int e = L.line_ptr[static_cast<size_t>(l) + 1];
+                    for (int k = b; k < e; ++k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        const int i = L.cell[sk];
+                        double y[B]{};
+                        const double* ri = &r[static_cast<size_t>(i) * B];
+                        for (int m = 0; m < B; ++m) y[m] = ri[m];
+                        for (int p = a.row[static_cast<size_t>(i)]; p < a.row[static_cast<size_t>(i) + 1]; ++p) {
+                            if (p == di_[sk] || p == lo_[sk] || p == up_[sk]) continue;
+                            const BlockMat<B>& blk = a.val[static_cast<size_t>(p)];
+                            const double* xj = &x[static_cast<size_t>(a.col[static_cast<size_t>(p)]) * B];
+                            for (int row = 0; row < B; ++row) {
+                                double s = 0.0;
+                                for (int col = 0; col < B; ++col) s += blk.m[row][col] * xj[col];
+                                y[row] -= s;
+                            }
+                        }
+                        if (lo_[sk] >= 0) {
+                            const BlockMat<B>& lblk = a.val[static_cast<size_t>(lo_[sk])];
+                            const double* zprev = &z_[(sk - 1) * B];
+                            for (int row = 0; row < B; ++row) {
+                                double s = 0.0;
+                                for (int col = 0; col < B; ++col) s += lblk.m[row][col] * zprev[col];
+                                y[row] -= s;
+                            }
+                        }
+                        const double* di_ptr = &dinv_[sk * BB];
+                        double* zk = &z_[sk * B];
+                        for (int row = 0; row < B; ++row) {
+                            double s = 0.0;
+                            for (int col = 0; col < B; ++col) s += di_ptr[row * B + col] * y[col];
+                            zk[row] = s;
+                        }
+                    }
+                    for (int k = e - 2; k >= b; --k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        const double* wk = &w_[sk * BB];
+                        const double* zn = &z_[(sk + 1) * B];
+                        double* zk = &z_[sk * B];
+                        for (int row = 0; row < B; ++row) {
+                            double s = 0.0;
+                            for (int col = 0; col < B; ++col) s += wk[row * B + col] * zn[col];
+                            zk[row] -= s;
+                        }
+                    }
+                    for (int k = b; k < e; ++k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        double* xi = &x[static_cast<size_t>(L.cell[sk]) * B];
+                        const double* zk = &z_[sk * B];
+                        for (int m = 0; m < B; ++m) xi[m] += omega * (zk[m] - xi[m]);
+                    }
+                } catch (...) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed.load()) throw std::runtime_error("LineSmoother::sweep failed in OpenMP region");
+        }
+    }
+};
+
+// Bug-free right-factorized zero-fill Block-ILU(0) smoother (Anisotropic2Fable52Max#L303-L330):
+//   L_{ik} = (A_{ik} - sum_{m<k} L_{im} U_{mk}) * D_tilde_k^{-1}
+template <int B>
+class BlockILU0Smoother {
+    int n_ = 0;
+    std::vector<int> row_, col_, diag_pos_;
+    std::vector<BlockMat<B>> lu_;
+    int guarded_rows_ = 0;
+
+    static void mul_mat(const BlockMat<B>& a, const BlockMat<B>& b, BlockMat<B>& out) noexcept {
+        for (int r = 0; r < B; ++r) {
+            for (int c = 0; c < B; ++c) {
+                double s = 0.0;
+                for (int k = 0; k < B; ++k) s += a.m[r][k] * b.m[k][c];
+                out.m[r][c] = s;
+            }
+        }
+    }
+
+    static void mul_sub_mat(const BlockMat<B>& a, const BlockMat<B>& b, BlockMat<B>& dst) noexcept {
+        for (int r = 0; r < B; ++r) {
+            for (int c = 0; c < B; ++c) {
+                double s = 0.0;
+                for (int k = 0; k < B; ++k) s += a.m[r][k] * b.m[k][c];
+                dst.m[r][c] -= s;
+            }
+        }
+    }
+
+public:
+    BlockILU0Smoother() = default;
+
+    explicit BlockILU0Smoother(const BSR<B>& a)
+        : n_(a.n), row_(a.row), col_(a.col), diag_pos_(a.diag_pos), lu_(a.val) {
+        std::vector<int> pos(static_cast<size_t>(n_), -1);
+        BlockMat<B> lik{}, inv_d{};
+        for (int i = 0; i < n_; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            for (int p = row_[si]; p < row_[si + 1]; ++p) pos[static_cast<size_t>(col_[static_cast<size_t>(p)])] = p;
+            for (int p = row_[si]; p < diag_pos_[si]; ++p) {
+                const int k = col_[static_cast<size_t>(p)];
+                const size_t sk = static_cast<size_t>(k);
+                mul_mat(lu_[static_cast<size_t>(p)], lu_[static_cast<size_t>(diag_pos_[sk])], lik);
+                lu_[static_cast<size_t>(p)] = lik;
+                for (int q = diag_pos_[sk] + 1; q < row_[sk + 1]; ++q) {
+                    const int t = pos[static_cast<size_t>(col_[static_cast<size_t>(q)])];
+                    if (t >= 0) mul_sub_mat(lik, lu_[static_cast<size_t>(q)], lu_[static_cast<size_t>(t)]);
+                }
+            }
+            const size_t dp = static_cast<size_t>(diag_pos_[si]);
+            if (!invert_small_block_safe<B>(lu_[dp], inv_d, 1e-10)) {
+                ++guarded_rows_;
+                if (!invert_small_block_safe<B>(a.val[dp], inv_d, 1e-14)) {
+                    invert_small_block<B>(a.val[dp], inv_d);
+                }
+            }
+            lu_[dp] = inv_d;
+            for (int p = row_[si]; p < row_[si + 1]; ++p) pos[static_cast<size_t>(col_[static_cast<size_t>(p)])] = -1;
+        }
+    }
+
+    int guarded_rows() const noexcept { return guarded_rows_; }
+
+    void apply(const std::vector<double>& r, std::vector<double>& z) const noexcept {
+        const size_t dof = static_cast<size_t>(n_) * static_cast<size_t>(B);
+        if (z.size() != dof) z.resize(dof);
+        std::copy_n(r.data(), dof, z.data());
+        for (int i = 0; i < n_; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            double* zi = &z[si * B];
+            for (int p = row_[si]; p < diag_pos_[si]; ++p) {
+                const BlockMat<B>& l = lu_[static_cast<size_t>(p)];
+                const double* zk = &z[static_cast<size_t>(col_[static_cast<size_t>(p)]) * B];
+                for (int row = 0; row < B; ++row) {
+                    double s = 0.0;
+                    for (int col = 0; col < B; ++col) s += l.m[row][col] * zk[col];
+                    zi[row] -= s;
+                }
+            }
+        }
+        for (int i = n_ - 1; i >= 0; --i) {
+            const size_t si = static_cast<size_t>(i);
+            double* zi = &z[si * B];
+            double rhs[B]{};
+            for (int m = 0; m < B; ++m) rhs[m] = zi[m];
+            for (int p = diag_pos_[si] + 1; p < row_[si + 1]; ++p) {
+                const BlockMat<B>& u = lu_[static_cast<size_t>(p)];
+                const double* zj = &z[static_cast<size_t>(col_[static_cast<size_t>(p)]) * B];
+                for (int row = 0; row < B; ++row) {
+                    double s = 0.0;
+                    for (int col = 0; col < B; ++col) s += u.m[row][col] * zj[col];
+                    rhs[row] -= s;
+                }
+            }
+            const BlockMat<B>& inv_d = lu_[static_cast<size_t>(diag_pos_[si])];
+            for (int row = 0; row < B; ++row) {
+                double s = 0.0;
+                for (int col = 0; col < B; ++col) s += inv_d.m[row][col] * rhs[col];
+                zi[row] = s;
+            }
+        }
     }
 };
 
