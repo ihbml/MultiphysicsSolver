@@ -148,9 +148,36 @@ def test_hydrostatic_buoyancy_equilibrium_coupled_5x5() -> None:
     assert res_strat.max_continuity_err < 1e-6
     u_buoy_scale = float(np.sqrt(beta * g_mag * (t_hot - t_cold) * ly))
     u_spurious_max = float(np.max(np.linalg.norm(res_strat.u, axis=1)))
-    assert u_spurious_max < 0.05 * u_buoy_scale, (
-        f"Spurious hydrostatic velocity {u_spurious_max:.3e} >= 0.05 * {u_buoy_scale:.3e}"
+    assert u_spurious_max < 1e-11, (
+        f"Spurious hydrostatic velocity {u_spurious_max:.3e} >= 1e-11 (u_buoy={u_buoy_scale:.3e})"
     )
+
+
+def test_buoyancy_5x5_pcd_converges() -> None:
+    """Verify 5x5 Boussinesq natural convection converges with buoyantLSC PCD-Schur."""
+    mesh, spans = build_hex_slab_3d(14, 14, 2, 0.1, 0.1, 0.02)
+    patches = _patches_from_spans(
+        spans,
+        {
+            "left": {"bc_type": SolverPatchBcType.WALL_NOSLIP, "t_bc_type": SolverThermalBcType.FIXED_VALUE, "t_val": 301.0},
+            "right": {"bc_type": SolverPatchBcType.WALL_NOSLIP, "t_bc_type": SolverThermalBcType.FIXED_VALUE, "t_val": 300.0},
+            "bottom": {"bc_type": SolverPatchBcType.WALL_NOSLIP, "t_bc_type": SolverThermalBcType.ZERO_GRADIENT},
+            "top": {"bc_type": SolverPatchBcType.WALL_NOSLIP, "t_bc_type": SolverThermalBcType.ZERO_GRADIENT},
+            "frontAndBack": {"bc_type": SolverPatchBcType.SYMMETRY, "t_bc_type": SolverThermalBcType.ZERO_GRADIENT},
+        },
+    )
+    res = NativeFVMSolver.solve_flow(
+        mesh,
+        config=NativeSolverConfig(
+            coupling_mode=SolverCouplingMode.COUPLED_5X5, max_iters=40, enable_energy=True,
+            rho=1.2, mu=1.8e-4, cp=1005.0, kappa=0.26, tol_rel=1e-6,
+            linear_solver=SolverLinearMode.BLOCK_PCD_FGMRES, preconditioner_mode=SolverPreconditionerMode.PCD_SCHUR,
+            beta_thermal=3.3e-3, gravity=(0.0, -9.81, 0.0), t_ref=300.5,
+        ),
+        patch_bcs=patches, t_init=np.full(mesh.num_cells, 300.5, dtype=np.float64),
+    )
+    assert res.converged, f"buoyancy_5x5_pcd did not converge: ru={res.residual_u}, rp={res.residual_p}, rt={res.residual_t}"
+    assert res.t is not None and float(np.min(res.t)) >= 300.0 - 1e-6 and float(np.max(res.t)) <= 301.0 + 1e-6
 
 
 def test_cht_5x5_energy_balance_and_bounds() -> None:

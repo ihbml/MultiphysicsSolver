@@ -157,28 +157,41 @@ class BlockTriangularPCD {
     struct Workspace {
         AMGWorkspace amg_ap, amg_fx, amg_fy, amg_fz, amg_ft;
         std::vector<double> rp_visc, rp_mass, rp_conv_only, rp_inert_rhs, dp_inert, dp;
-        std::vector<double> rhs_t, ut, btx, bty, btz;
+        std::vector<double> rhs_t, ut, btx, bty, btz, atp_dp;
         std::vector<double> rhs_x, rhs_y, rhs_z;
         std::vector<double> gpx, gpy, gpz;
         std::vector<double> ux, uy, uz;
         std::vector<double> rhs_y1, rhs_x1, rhs_z1;
         std::vector<double> c_yz, c_xy, c_xz, c_yx, c_zx, c_zy;
+        // buoyantLSC workspace
+        AMGWorkspace amg_sk;
+        std::vector<double> lsc_r, lsc_z, lsc_vx, lsc_vy, lsc_vz;
+        std::vector<double> lsc_qx, lsc_qy, lsc_qz, lsc_fx, lsc_fy, lsc_fz;
+        std::vector<double> lsc_ct, lsc_tmp, lsc_t, lsc_bt, lsc_jpp, lsc_dx, lsc_dy, lsc_dz, lsc_s;
+        std::vector<double> ctu_x, ctu_y, ctu_z;
 
-        void ensure_size(int n, bool has_coriolis) {
+        void ensure_size(int n, bool has_coriolis, bool use_lsc) {
             const size_t sn = static_cast<size_t>(n);
             auto fit = [sn](std::vector<double>& v) {
                 if (v.size() != sn) v.resize(sn);
             };
             fit(rp_visc); fit(rp_mass); fit(rp_conv_only); fit(rp_inert_rhs); fit(dp_inert); fit(dp);
             if constexpr (B == 5) {
-                fit(rhs_t); fit(ut); fit(btx); fit(bty); fit(btz);
+                fit(rhs_t); fit(ut); fit(btx); fit(bty); fit(btz); fit(atp_dp);
             }
             fit(rhs_x); fit(rhs_y); fit(rhs_z);
             fit(gpx); fit(gpy); fit(gpz);
             fit(ux); fit(uy); fit(uz);
-            if (has_coriolis) {
+            if (has_coriolis || use_lsc) {
                 fit(rhs_y1); fit(rhs_x1); fit(rhs_z1);
                 fit(c_yz); fit(c_xy); fit(c_xz); fit(c_yx); fit(c_zx); fit(c_zy);
+            }
+            if (use_lsc) {
+                fit(lsc_r); fit(lsc_z); fit(lsc_vx); fit(lsc_vy); fit(lsc_vz);
+                fit(lsc_qx); fit(lsc_qy); fit(lsc_qz); fit(lsc_fx); fit(lsc_fy); fit(lsc_fz);
+                fit(lsc_ct); fit(lsc_tmp); fit(lsc_t); fit(lsc_bt); fit(lsc_jpp);
+                fit(lsc_dx); fit(lsc_dy); fit(lsc_dz); fit(lsc_s);
+                fit(ctu_x); fit(ctu_y); fit(ctu_z);
             }
         }
     };
@@ -190,17 +203,79 @@ class BlockTriangularPCD {
     double rho_ = 1.0;
     double mu_ = 1e-3;
     std::vector<double> dtau_;
+    PressureAnchorState pa_{};
     bool has_energy_ = (B == 5);
+    bool use_buoyant_lsc_ = false;
+    Vec3 gravity_{};
+    std::vector<double> k_iso_, k_sg_;
 
     AMG amg_ap_;
+    AMG amg_sk_;
     AMG amg_fx_, amg_fy_, amg_fz_, amg_ft_;
     CSR<double> np_op_;
     std::vector<CSR<double>> block_col_p_; // A^{up} columns (r = 0..2, c = 3)
     std::vector<CSR<double>> block_col_t_; // A^{uT} columns (r = 0..2, c = 4) when B == 5
+    std::vector<CSR<double>> block_row_d_; // A^{pu} rows (r = 3, c = 0..2) for buoyantLSC
+    std::vector<CSR<double>> block_row_ct_; // A^{Tu} rows (r = 4, c = 0..2) for buoyantLSC
+    CSR<double> f_diag_x_, f_diag_y_, f_diag_z_, j_pp_, a_tp_;
     CSR<double> coriolis_xy_, coriolis_xz_, coriolis_yz_;
     CSR<double> coriolis_yx_, coriolis_zx_, coriolis_zy_;
     bool has_coriolis_ = false;
     mutable Workspace wk_;
+
+    void apply_buoyant_mobility_vec(
+        const std::vector<double>& gx,
+        const std::vector<double>& gy,
+        const std::vector<double>& gz,
+        std::vector<double>& vx,
+        std::vector<double>& vy,
+        std::vector<double>& vz
+    ) const {
+        const Vec3 g = gravity_;
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (n_ > 4096)
+        for (int i = 0; i < n_; ++i) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t si = static_cast<size_t>(i);
+                if ((*region_)[si] != 0) {
+                    vx[si] = 0.0; vy[si] = 0.0; vz[si] = 0.0;
+                    continue;
+                }
+                const double s = k_iso_[si] / std::max(mesh_->volume[si], 1e-30);
+                const double gd = g.x * gx[si] + g.y * gy[si] + g.z * gz[si];
+                const double c = k_sg_[si] * gd;
+                vx[si] = s * (gx[si] + g.x * c);
+                vy[si] = s * (gy[si] + g.y * c);
+                vz[si] = s * (gz[si] + g.z * c);
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) throw std::runtime_error("BlockTriangularPCD mobility failed");
+    }
+
+    void project_fluid_vol_mean(std::vector<double>& v) const noexcept {
+        if (!pa_.any_anchor) return;
+        double sum_wv = 0.0, sum_w = 0.0;
+        for (int i = 0; i < n_; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if ((*region_)[si] != 0 || pa_.is_anchor[si] != 0) continue;
+            const double w = std::max(mesh_->volume[si], 1e-30);
+            sum_wv += w * v[si];
+            sum_w += w;
+        }
+        if (sum_w <= 0.0) return;
+        const double mean = sum_wv / sum_w;
+        for (int i = 0; i < n_; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if ((*region_)[si] != 0 || pa_.is_anchor[si] != 0) {
+                v[si] = 0.0;
+            } else {
+                v[si] -= mean;
+            }
+        }
+    }
 
 public:
     BlockTriangularPCD() = default;
@@ -215,17 +290,26 @@ public:
         const PatchMap& pm,
         double rho,
         double mu,
-        const PressureAnchorState& pa
-    ) : bsr_(&bsr), mesh_(&mesh), region_(&region), n_(bsr.n), rho_(rho), mu_(mu), dtau_(dtau_cell) {
-        amg_fx_ = AMG(bsr.extract_scalar_component(0, 0));
-        amg_fy_ = AMG(bsr.extract_scalar_component(1, 1));
-        amg_fz_ = AMG(bsr.extract_scalar_component(2, 2));
+        const PressureAnchorState& pa,
+        const std::vector<Vec3>* grad_t = nullptr,
+        double beta_thermal = 0.0,
+        double cp = 0.0,
+        Vec3 gravity = Vec3{}
+    ) : bsr_(&bsr), mesh_(&mesh), region_(&region), n_(bsr.n), rho_(rho), mu_(mu),
+        dtau_(dtau_cell), pa_(pa), gravity_(gravity) {
+        f_diag_x_ = bsr.extract_scalar_component(0, 0);
+        f_diag_y_ = bsr.extract_scalar_component(1, 1);
+        f_diag_z_ = bsr.extract_scalar_component(2, 2);
+        amg_fx_ = AMG(f_diag_x_);
+        amg_fy_ = AMG(f_diag_y_);
+        amg_fz_ = AMG(f_diag_z_);
         if constexpr (B == 5) {
             amg_ft_ = AMG(bsr.extract_scalar_component(4, 4));
             block_col_t_.resize(3);
             for (int c = 0; c < 3; ++c) {
                 block_col_t_[static_cast<size_t>(c)] = bsr.extract_scalar_component(c, 4);
             }
+            a_tp_ = bsr.extract_scalar_component(4, 3);
         }
         coriolis_xy_ = bsr.extract_scalar_component(0, 1);
         coriolis_xz_ = bsr.extract_scalar_component(0, 2);
@@ -241,55 +325,167 @@ public:
             block_col_p_[static_cast<size_t>(c)] = bsr.extract_scalar_component(c, 3);
         }
 
-        // Build scalar pressure Laplacian A_p^{(1/rho)} and scalar pressure convection N_p^{(1)}
-        CSR<double> ap_lap = sp.create_zero_matrix();
-        np_op_ = sp.create_zero_matrix();
-        for (int i = 0; i < n_; ++i) {
-            const size_t si = static_cast<size_t>(i);
-            if (region[si] != 0) {
-                ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = 1.0;
-                continue;
+        if constexpr (B == 5) {
+            if (std::abs(beta_thermal) > 0.0 && grad_t != nullptr &&
+                static_cast<int>(grad_t->size()) == n_ && cp > 0.0) {
+                use_buoyant_lsc_ = true;
             }
-            if (pa.any_anchor && pa.is_anchor[si] != 0) {
-                ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = 1.0;
-                continue;
+        }
+
+        if (use_buoyant_lsc_) {
+            block_row_d_.resize(3);
+            block_row_ct_.resize(3);
+            for (int c = 0; c < 3; ++c) {
+                block_row_d_[static_cast<size_t>(c)] = bsr.extract_scalar_component(3, c);
+                block_row_ct_[static_cast<size_t>(c)] = bsr.extract_scalar_component(4, c);
             }
-            double diag_ap = 0.0;
-            double diag_np = 0.0;
-            int64_t r0 = 0, r1 = 0;
-            mesh.cell_faces.row_bounds(i, r0, r1);
-            for (int64_t k = r0; k < r1; ++k) {
-                const size_t sk = static_cast<size_t>(k);
-                const int64_t f = mesh.cell_faces.faces[sk];
-                const size_t sf = static_cast<size_t>(f);
-                const double sign = static_cast<double>(mesh.cell_faces.signs[sk]);
-                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
-                const int64_t other = (pn == i) ? nb : pn;
-                const double vdot = sign * face_mass[sf] / std::max(rho_, 1e-30);
-                if (other >= 0 && region[static_cast<size_t>(other)] == 0) {
-                    const double cond = (mesh.faces.alpha[sf] / std::max(rho_, 1e-30));
-                    diag_ap += cond;
-                    const size_t opos = static_cast<size_t>(sp.cell_face_csr_pos[sk]);
-                    if (!(pa.any_anchor && pa.is_anchor[static_cast<size_t>(other)] != 0)) {
-                        ap_lap.val[opos] -= cond;
+            j_pp_ = bsr.extract_scalar_component(3, 3);
+
+            // Anisotropic buoyancy mobility K_i = (V/au) * (I - r/((1+r)*|g|^2) * g (x) g)
+            // and symmetric SPD M-matrix S_K = rho * div(K grad) (Boussinesq2Opus56High).
+            const double g2 = dot(gravity_, gravity_);
+            k_iso_.assign(static_cast<size_t>(n_), 0.0);
+            k_sg_.assign(static_cast<size_t>(n_), 0.0);
+            for (int i = 0; i < n_; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                if (region[si] != 0) continue;
+                const auto& dblk = bsr.val[static_cast<size_t>(bsr.diag_pos[si])];
+                const double vol = std::max(mesh.volume[si], 1e-30);
+                const double au = std::max((std::abs(dblk.m[0][0]) + std::abs(dblk.m[1][1]) + std::abs(dblk.m[2][2])) / 3.0, 1e-30);
+                const double aT = std::max(std::abs(dblk.m[4][4]), 1e-30);
+                const double gT = dot(gravity_, (*grad_t)[si]);
+                const double sigma = (rho_ * beta_thermal * vol) * (rho_ * cp * vol) / (au * aT);
+                const double r_stab = std::max(0.0, -sigma * gT);
+                k_iso_[si] = vol / au;
+                k_sg_[si] = (g2 > 0.0) ? (-r_stab / ((1.0 + r_stab) * g2)) : 0.0;
+            }
+
+            CSR<double> sk_mat = sp.create_zero_matrix();
+            double sum_fluid_sk = 0.0;
+            int cnt_fluid_sk = 0;
+            for (int i = 0; i < n_; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
+                    sk_mat.val[static_cast<size_t>(sp.diag_pos[si])] = 1.0;
+                    continue;
+                }
+                double diag_sk = 0.0;
+                int64_t r0 = 0, r1 = 0;
+                mesh.cell_faces.row_bounds(i, r0, r1);
+                for (int64_t k = r0; k < r1; ++k) {
+                    const size_t sk = static_cast<size_t>(k);
+                    const int64_t f = mesh.cell_faces.faces[sk];
+                    const size_t sf = static_cast<size_t>(f);
+                    const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                    const int64_t other = (pn == i) ? nb : pn;
+                    const Vec3 s_f = mesh.farea(f);
+                    const double sg = dot(s_f, gravity_);
+                    const double s2 = dot(s_f, s_f);
+                    const double alpha_over_s2 = mesh.faces.alpha[sf] / std::max(s2, 1e-30);
+                    auto nKn = [&](size_t ci) -> double {
+                        return k_iso_[ci] * (s2 + k_sg_[ci] * sg * sg);
+                    };
+                    if (other >= 0 && region[static_cast<size_t>(other)] == 0) {
+                        const size_t so = static_cast<size_t>(other);
+                        const double beta_pn = mesh.faces.beta[sf];
+                        const double w_self = (pn == i) ? (1.0 - beta_pn) : beta_pn;
+                        const double w_other = 1.0 - w_self;
+                        const double cond = rho_ * (w_self * nKn(si) + w_other * nKn(so)) * alpha_over_s2;
+                        diag_sk += cond;
+                        sk_mat.val[static_cast<size_t>(sp.cell_face_csr_pos[sk])] -= cond;
+                    } else if (other < 0) {
+                        const int32_t pi = mesh.faces.patch_idx[sf];
+                        if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
+                            diag_sk += rho_ * nKn(si) * alpha_over_s2;
+                        }
                     }
-                    diag_np += std::max(vdot, 0.0);
-                    np_op_.val[opos] += std::min(vdot, 0.0);
-                } else if (other < 0) {
-                    const int32_t pi = mesh.faces.patch_idx[sf];
-                    if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
-                        diag_ap += (mesh.faces.alpha[sf] / std::max(rho_, 1e-30));
-                    }
-                    diag_np += std::max(vdot, 0.0);
+                }
+                const double d_final = std::max(diag_sk, 1e-24);
+                sk_mat.val[static_cast<size_t>(sp.diag_pos[si])] = d_final;
+                sum_fluid_sk += d_final;
+                ++cnt_fluid_sk;
+            }
+            // Pin solid/anchor rows to the mean fluid diagonal so FP32-AMG keeps full mantissa precision.
+            const double pin_diag = (cnt_fluid_sk > 0) ? (sum_fluid_sk / cnt_fluid_sk) : 1.0;
+            for (int i = 0; i < n_; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
+                    sk_mat.val[static_cast<size_t>(sp.diag_pos[si])] = pin_diag;
                 }
             }
-            ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = std::max(diag_ap, 1e-24);
-            np_op_.val[static_cast<size_t>(sp.diag_pos[si])] = diag_np;
+            // Zero anchor columns cleanly so S_K stays strictly symmetric SPD with zero coupling to pinned rows
+            if (pa.any_anchor) {
+                for (int i = 0; i < n_; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    if (region[si] != 0 || pa.is_anchor[si] != 0) continue;
+                    int64_t r0 = 0, r1 = 0;
+                    mesh.cell_faces.row_bounds(i, r0, r1);
+                    for (int64_t k = r0; k < r1; ++k) {
+                        const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                        const size_t sf = static_cast<size_t>(f);
+                        const int64_t other = (mesh.faces.owner[sf] == i) ? mesh.faces.neighbor[sf] : mesh.faces.owner[sf];
+                        if (other >= 0 && pa.is_anchor[static_cast<size_t>(other)] != 0) {
+                            sk_mat.val[static_cast<size_t>(sp.cell_face_csr_pos[static_cast<size_t>(k)])] = 0.0;
+                        }
+                    }
+                }
+            }
+            amg_sk_ = AMG(sk_mat);
+        } else {
+            // Build scalar pressure Laplacian A_p^{(1/rho)} and scalar pressure convection N_p^{(1)}
+            CSR<double> ap_lap = sp.create_zero_matrix();
+            np_op_ = sp.create_zero_matrix();
+            for (int i = 0; i < n_; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                if (region[si] != 0) {
+                    ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = 1.0;
+                    continue;
+                }
+                if (pa.any_anchor && pa.is_anchor[si] != 0) {
+                    ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = 1.0;
+                    continue;
+                }
+                double diag_ap = 0.0;
+                double diag_np = 0.0;
+                int64_t r0 = 0, r1 = 0;
+                mesh.cell_faces.row_bounds(i, r0, r1);
+                for (int64_t k = r0; k < r1; ++k) {
+                    const size_t sk = static_cast<size_t>(k);
+                    const int64_t f = mesh.cell_faces.faces[sk];
+                    const size_t sf = static_cast<size_t>(f);
+                    const double sign = static_cast<double>(mesh.cell_faces.signs[sk]);
+                    const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                    const int64_t other = (pn == i) ? nb : pn;
+                    const double vdot = sign * face_mass[sf] / std::max(rho_, 1e-30);
+                    if (other >= 0 && region[static_cast<size_t>(other)] == 0) {
+                        const double cond = (mesh.faces.alpha[sf] / std::max(rho_, 1e-30));
+                        diag_ap += cond;
+                        const size_t opos = static_cast<size_t>(sp.cell_face_csr_pos[sk]);
+                        if (!(pa.any_anchor && pa.is_anchor[static_cast<size_t>(other)] != 0)) {
+                            ap_lap.val[opos] -= cond;
+                        }
+                        diag_np += std::max(vdot, 0.0);
+                        np_op_.val[opos] += std::min(vdot, 0.0);
+                    } else if (other < 0) {
+                        const int32_t pi = mesh.faces.patch_idx[sf];
+                        if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
+                            diag_ap += (mesh.faces.alpha[sf] / std::max(rho_, 1e-30));
+                        }
+                        diag_np += std::max(vdot, 0.0);
+                    }
+                }
+                ap_lap.val[static_cast<size_t>(sp.diag_pos[si])] = std::max(diag_ap, 1e-24);
+                np_op_.val[static_cast<size_t>(sp.diag_pos[si])] = diag_np;
+            }
+            amg_ap_ = AMG(ap_lap);
         }
-        amg_ap_ = AMG(ap_lap);
 
-        wk_.ensure_size(n_, has_coriolis_);
-        amg_ap_.prepare_workspace(wk_.amg_ap);
+        wk_.ensure_size(n_, has_coriolis_, use_buoyant_lsc_);
+        if (use_buoyant_lsc_) {
+            amg_sk_.prepare_workspace(wk_.amg_sk);
+        } else {
+            amg_ap_.prepare_workspace(wk_.amg_ap);
+        }
         amg_fx_.prepare_workspace(wk_.amg_fx);
         amg_fy_.prepare_workspace(wk_.amg_fy);
         amg_fz_.prepare_workspace(wk_.amg_fz);
@@ -301,77 +497,165 @@ public:
     void apply(const std::vector<double>& r, std::vector<double>& z) const {
         const size_t sdof = static_cast<size_t>(n_) * static_cast<size_t>(B);
         if (z.size() != sdof) z.resize(sdof);
-        wk_.ensure_size(n_, has_coriolis_);
-        const double inv_rho = 1.0 / std::max(rho_, 1e-30);
+        wk_.ensure_size(n_, has_coriolis_, use_buoyant_lsc_);
 
-        std::atomic<bool> failed_1{false};
-        #pragma omp parallel for schedule(static) if (n_ > 4096)
-        for (int i = 0; i < n_; ++i) {
-            if (failed_1.load(std::memory_order_relaxed)) continue;
-            try {
+        if (use_buoyant_lsc_) {
+            // Stage 1: buoyantLSC Schur complement S^-1 = S_K^-1 [ J_pp - D K Fhat K G ] S_K^-1
+            for (int i = 0; i < n_; ++i) {
                 const size_t si = static_cast<size_t>(i);
-                if ((*region_)[si] != 0) {
-                    wk_.rp_visc[si] = 0.0;
-                    wk_.rp_mass[si] = 0.0;
-                } else {
-                    const double vol = std::max(mesh_->volume[si], 1e-30);
-                    const double zp_i = r[si * static_cast<size_t>(B) + 3] * inv_rho;
-                    wk_.rp_visc[si] = (mu_ / vol) * zp_i;
-                    wk_.rp_mass[si] = zp_i / vol;
-                }
-            } catch (...) {
-                failed_1.store(true, std::memory_order_relaxed);
+                const bool skip = ((*region_)[si] != 0) || (pa_.any_anchor && pa_.is_anchor[si] != 0);
+                wk_.lsc_r[si] = skip ? 0.0 : r[si * static_cast<size_t>(B) + 3];
             }
-        }
-        if (failed_1.load()) {
-            throw std::runtime_error("BlockTriangularPCD::apply pressure prep failed in OpenMP region");
-        }
+            amg_sk_.apply_fp32_into(wk_.lsc_r, wk_.lsc_z, wk_.amg_sk, 2);
+            if (pa_.any_anchor) {
+                for (int i = 0; i < n_; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    if ((*region_)[si] != 0 || pa_.is_anchor[si] != 0) wk_.lsc_z[si] = 0.0;
+                }
+            }
 
-        np_op_.multiply_into(wk_.rp_mass, wk_.rp_conv_only);
+            block_col_p_[0].multiply_into(wk_.lsc_z, wk_.gpx);
+            block_col_p_[1].multiply_into(wk_.lsc_z, wk_.gpy);
+            block_col_p_[2].multiply_into(wk_.lsc_z, wk_.gpz);
+            apply_buoyant_mobility_vec(wk_.gpx, wk_.gpy, wk_.gpz, wk_.lsc_vx, wk_.lsc_vy, wk_.lsc_vz);
 
-        std::atomic<bool> failed_2{false};
-        #pragma omp parallel for schedule(static) if (n_ > 4096)
-        for (int i = 0; i < n_; ++i) {
-            if (failed_2.load(std::memory_order_relaxed)) continue;
-            try {
+            f_diag_x_.multiply_into(wk_.lsc_vx, wk_.lsc_fx);
+            f_diag_y_.multiply_into(wk_.lsc_vy, wk_.lsc_fy);
+            f_diag_z_.multiply_into(wk_.lsc_vz, wk_.lsc_fz);
+            if (has_coriolis_) {
+                coriolis_xy_.multiply_into(wk_.lsc_vy, wk_.c_xy);
+                coriolis_xz_.multiply_into(wk_.lsc_vz, wk_.c_xz);
+                coriolis_yx_.multiply_into(wk_.lsc_vx, wk_.c_yx);
+                coriolis_yz_.multiply_into(wk_.lsc_vz, wk_.c_yz);
+                coriolis_zx_.multiply_into(wk_.lsc_vx, wk_.c_zx);
+                coriolis_zy_.multiply_into(wk_.lsc_vy, wk_.c_zy);
+                for (int i = 0; i < n_; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.lsc_fx[si] += wk_.c_xy[si] + wk_.c_xz[si];
+                    wk_.lsc_fy[si] += wk_.c_yx[si] + wk_.c_yz[si];
+                    wk_.lsc_fz[si] += wk_.c_zx[si] + wk_.c_zy[si];
+                }
+            }
+            if constexpr (B == 5) {
+                block_row_ct_[0].multiply_into(wk_.lsc_vx, wk_.ctu_x);
+                block_row_ct_[1].multiply_into(wk_.lsc_vy, wk_.ctu_y);
+                block_row_ct_[2].multiply_into(wk_.lsc_vz, wk_.ctu_z);
+                for (int i = 0; i < n_; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.lsc_ct[si] = wk_.ctu_x[si] + wk_.ctu_y[si] + wk_.ctu_z[si];
+                }
+                amg_ft_.apply_fp32_into(wk_.lsc_ct, wk_.lsc_t, wk_.amg_ft, 1);
+                block_col_t_[0].multiply_into(wk_.lsc_t, wk_.btx);
+                block_col_t_[1].multiply_into(wk_.lsc_t, wk_.bty);
+                block_col_t_[2].multiply_into(wk_.lsc_t, wk_.btz);
+                for (int i = 0; i < n_; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.lsc_fx[si] -= wk_.btx[si];
+                    wk_.lsc_fy[si] -= wk_.bty[si];
+                    wk_.lsc_fz[si] -= wk_.btz[si];
+                }
+            }
+            apply_buoyant_mobility_vec(wk_.lsc_fx, wk_.lsc_fy, wk_.lsc_fz, wk_.lsc_qx, wk_.lsc_qy, wk_.lsc_qz);
+            j_pp_.multiply_into(wk_.lsc_z, wk_.lsc_jpp);
+            block_row_d_[0].multiply_into(wk_.lsc_qx, wk_.lsc_dx);
+            block_row_d_[1].multiply_into(wk_.lsc_qy, wk_.lsc_dy);
+            block_row_d_[2].multiply_into(wk_.lsc_qz, wk_.lsc_dz);
+            for (int i = 0; i < n_; ++i) {
                 const size_t si = static_cast<size_t>(i);
-                if ((*region_)[si] != 0) {
-                    wk_.rp_inert_rhs[si] = 0.0;
-                } else {
-                    const double zp_i = r[si * static_cast<size_t>(B) + 3] * inv_rho;
-                    const double inv_dtau = (dtau_[si] < 1e20) ? (1.0 / std::max(dtau_[si], 1e-30)) : 0.0;
-                    wk_.rp_inert_rhs[si] = wk_.rp_conv_only[si] + inv_dtau * zp_i;
-                }
-            } catch (...) {
-                failed_2.store(true, std::memory_order_relaxed);
+                const bool skip = ((*region_)[si] != 0) || (pa_.any_anchor && pa_.is_anchor[si] != 0);
+                wk_.lsc_s[si] = skip
+                    ? 0.0
+                    : (wk_.lsc_jpp[si] - (wk_.lsc_dx[si] + wk_.lsc_dy[si] + wk_.lsc_dz[si]));
             }
-        }
-        if (failed_2.load()) {
-            throw std::runtime_error("BlockTriangularPCD::apply pressure rhs failed in OpenMP region");
-        }
-
-        amg_ap_.apply_fp32_into(wk_.rp_inert_rhs, wk_.dp_inert, wk_.amg_ap, 1);
-
-        std::atomic<bool> failed_3{false};
-        #pragma omp parallel for schedule(static) if (n_ > 4096)
-        for (int i = 0; i < n_; ++i) {
-            if (failed_3.load(std::memory_order_relaxed)) continue;
-            try {
-                const size_t si = static_cast<size_t>(i);
-                wk_.dp[si] = ((*region_)[si] == 0) ? -(wk_.dp_inert[si] + wk_.rp_visc[si]) : 0.0;
-                if constexpr (B == 5) {
-                    wk_.rhs_t[si] = r[si * static_cast<size_t>(B) + 4];
+            amg_sk_.apply_fp32_into(wk_.lsc_s, wk_.dp, wk_.amg_sk, 2);
+            if (pa_.any_anchor) {
+                for (int i = 0; i < n_; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    if ((*region_)[si] != 0 || pa_.is_anchor[si] != 0) wk_.dp[si] = 0.0;
                 }
-            } catch (...) {
-                failed_3.store(true, std::memory_order_relaxed);
             }
-        }
-        if (failed_3.load()) {
-            throw std::runtime_error("BlockTriangularPCD::apply pressure update failed in OpenMP region");
-        }
 
-        if constexpr (B == 5) {
-            amg_ft_.apply_fp32_into(wk_.rhs_t, wk_.ut, wk_.amg_ft, 1);
+            if constexpr (B == 5) {
+                a_tp_.multiply_into(wk_.dp, wk_.atp_dp);
+                for (int i = 0; i < n_; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.rhs_t[si] = r[si * static_cast<size_t>(B) + 4] - wk_.atp_dp[si];
+                }
+                amg_ft_.apply_fp32_into(wk_.rhs_t, wk_.ut, wk_.amg_ft, 1);
+            }
+        } else {
+            const double inv_rho = 1.0 / std::max(rho_, 1e-30);
+            std::atomic<bool> failed_1{false};
+            #pragma omp parallel for schedule(static) if (n_ > 4096)
+            for (int i = 0; i < n_; ++i) {
+                if (failed_1.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    if ((*region_)[si] != 0) {
+                        wk_.rp_visc[si] = 0.0;
+                        wk_.rp_mass[si] = 0.0;
+                    } else {
+                        const double vol = std::max(mesh_->volume[si], 1e-30);
+                        const double zp_i = r[si * static_cast<size_t>(B) + 3] * inv_rho;
+                        wk_.rp_visc[si] = (mu_ / vol) * zp_i;
+                        wk_.rp_mass[si] = zp_i / vol;
+                    }
+                } catch (...) {
+                    failed_1.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_1.load()) {
+                throw std::runtime_error("BlockTriangularPCD::apply pressure prep failed in OpenMP region");
+            }
+
+            np_op_.multiply_into(wk_.rp_mass, wk_.rp_conv_only);
+
+            std::atomic<bool> failed_2{false};
+            #pragma omp parallel for schedule(static) if (n_ > 4096)
+            for (int i = 0; i < n_; ++i) {
+                if (failed_2.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    if ((*region_)[si] != 0) {
+                        wk_.rp_inert_rhs[si] = 0.0;
+                    } else {
+                        const double zp_i = r[si * static_cast<size_t>(B) + 3] * inv_rho;
+                        const double inv_dtau = (dtau_[si] < 1e20) ? (1.0 / std::max(dtau_[si], 1e-30)) : 0.0;
+                        wk_.rp_inert_rhs[si] = wk_.rp_conv_only[si] + inv_dtau * zp_i;
+                    }
+                } catch (...) {
+                    failed_2.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_2.load()) {
+                throw std::runtime_error("BlockTriangularPCD::apply pressure rhs failed in OpenMP region");
+            }
+
+            amg_ap_.apply_fp32_into(wk_.rp_inert_rhs, wk_.dp_inert, wk_.amg_ap, 1);
+
+            std::atomic<bool> failed_3{false};
+            #pragma omp parallel for schedule(static) if (n_ > 4096)
+            for (int i = 0; i < n_; ++i) {
+                if (failed_3.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    // Sign fix: S = C - D F^-1 G is positive definite for D=+rho*div, G=+grad, C=+rho*L_RC
+                    const bool skip = ((*region_)[si] != 0) || (pa_.any_anchor && pa_.is_anchor[si] != 0);
+                    wk_.dp[si] = skip ? 0.0 : (wk_.dp_inert[si] + wk_.rp_visc[si]);
+                    if constexpr (B == 5) {
+                        wk_.rhs_t[si] = r[si * static_cast<size_t>(B) + 4];
+                    }
+                } catch (...) {
+                    failed_3.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_3.load()) {
+                throw std::runtime_error("BlockTriangularPCD::apply pressure update failed in OpenMP region");
+            }
+
+            if constexpr (B == 5) {
+                amg_ft_.apply_fp32_into(wk_.rhs_t, wk_.ut, wk_.amg_ft, 1);
+            }
         }
 
         // Backward Block Gauss-Seidel on [w -> v -> u] after subtracting B^T * dp (+ A^{uT} * ut for 5x5)
@@ -478,6 +762,20 @@ public:
         } else {
             amg_fy_.apply_fp32_into(wk_.rhs_y, wk_.uy, wk_.amg_fy, 1);
             amg_fx_.apply_fp32_into(wk_.rhs_x, wk_.ux, wk_.amg_fx, 1);
+        }
+
+        if (use_buoyant_lsc_) {
+            if constexpr (B == 5) {
+                // One coupled (u, T) defect correction so B_T and C_T stay consistent
+                block_row_ct_[0].multiply_into(wk_.ux, wk_.ctu_x);
+                block_row_ct_[1].multiply_into(wk_.uy, wk_.ctu_y);
+                block_row_ct_[2].multiply_into(wk_.uz, wk_.ctu_z);
+                for (int i = 0; i < n_; ++i) {
+                    const size_t si = static_cast<size_t>(i);
+                    wk_.lsc_ct[si] = wk_.rhs_t[si] - (wk_.ctu_x[si] + wk_.ctu_y[si] + wk_.ctu_z[si]);
+                }
+                amg_ft_.apply_fp32_into(wk_.lsc_ct, wk_.ut, wk_.amg_ft, 1);
+            }
         }
 
         std::atomic<bool> failed_out{false};
@@ -654,7 +952,8 @@ public:
                 if ((*region_)[si] != 0 || (pa_.any_anchor && pa_.is_anchor[si] != 0)) {
                     wk_.p_rhs[si] = 0.0;
                 } else {
-                    wk_.p_rhs[si] = (wk_.dx[si] + wk_.dy[si] + wk_.dz[si]) - wk_.rp[si];
+                    // Sign fix: (C - D D_a^-1 G) dp = r_p - D u*
+                    wk_.p_rhs[si] = wk_.rp[si] - (wk_.dx[si] + wk_.dy[si] + wk_.dz[si]);
                 }
             } catch (...) {
                 failed_2.store(true, std::memory_order_relaxed);

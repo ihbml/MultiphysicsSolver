@@ -70,11 +70,142 @@ struct CoupledAssemblyWorkspace {
     std::vector<Vec3> gt;
     std::vector<double> ho_curr;       // 3 * n_cells
     std::vector<double> ho_corr_prev;  // 3 * n_cells
+    std::vector<double> b_work_f;      // n_faces (well-balanced work integral B_ij / B_iw)
+    std::vector<double> phi_f;         // n_faces (well-balanced driving diff (p_j - p_i) - B_ij)
+    std::vector<Vec3> gstar;           // n_cells (well-balanced net-force gradient grad(p) - b)
     ops::WlsStencilCache wls_p;
+    ops::WlsStencilCache wls_p_wb;     // interior + outlet-only stencil for well-balanced g*
     std::array<ops::WlsStencilCache, 3> wls_u;
     ops::WlsStencilCache wls_t;
     double steady_res_norm = 0.0;
 };
+
+template <int B>
+inline void compute_wb_driving_state(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const SolverConfigC& cfg,
+    const ops::WlsStencilCache& wls_p_wb,
+    const std::vector<double>& p,
+    const std::vector<double>& temp,
+    const std::vector<Vec3>* gt,
+    const std::vector<double>& ux,
+    const std::vector<double>& uy,
+    const std::vector<double>& uz,
+    std::vector<double>& b_work_f,
+    std::vector<double>& phi_f,
+    std::vector<Vec3>& gstar
+) {
+    const int64_t n_faces = mesh.n_faces;
+    const int64_t n_cells = mesh.n_cells;
+    if (static_cast<int64_t>(b_work_f.size()) != n_faces) b_work_f.resize(static_cast<size_t>(n_faces));
+    if (static_cast<int64_t>(phi_f.size()) != n_faces) phi_f.resize(static_cast<size_t>(n_faces));
+    if (static_cast<int64_t>(gstar.size()) != n_cells) gstar.resize(static_cast<size_t>(n_cells));
+
+    const bool has_buoy = (B == 5 && cfg.beta_thermal != 0.0 && gt != nullptr && !gt->empty());
+    const bool has_mrf = (cfg.enable_mrf != 0);
+    const Vec3 grav{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
+    const Vec3 omega{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]};
+
+    std::atomic<bool> failed_f{false};
+    #pragma omp parallel for schedule(static) if (n_faces > 2048)
+    for (int64_t f = 0; f < n_faces; ++f) {
+        if (failed_f.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sf = static_cast<size_t>(f);
+            const int64_t pn = mesh.faces.owner[sf];
+            const int64_t nb = mesh.faces.neighbor[sf];
+            if (nb >= 0) {
+                const size_t spn = static_cast<size_t>(pn);
+                const size_t snb = static_cast<size_t>(nb);
+                if (region[spn] != 0 || region[snb] != 0) {
+                    b_work_f[sf] = 0.0;
+                    phi_f[sf] = 0.0;
+                    continue;
+                }
+                const Vec3 d_pn = mesh.fdelta(f);
+                double bij = 0.0;
+                if (has_buoy) {
+                    // Hermite-corrected trapezoid: exact for T up to cubic along d_pn (Boussinesq1Opus56High)
+                    const double t_avg = 0.5 * (temp[spn] + temp[snb]) - cfg.t_ref;
+                    const double herm = dot((*gt)[snb] - (*gt)[spn], d_pn) / 12.0;
+                    bij += -cfg.rho * cfg.beta_thermal * dot(grav, d_pn) * (t_avg - herm);
+                }
+                if (has_mrf) {
+                    // Absolute-velocity MRF Coriolis work integral (Boussinesq2Opus56High)
+                    const Vec3 u_pn{ux[spn], uy[spn], uz[spn]};
+                    const Vec3 u_nb{ux[snb], uy[snb], uz[snb]};
+                    bij += 0.5 * (dot(cross_vec(omega, u_pn), d_pn) * (-cfg.rho)
+                                + dot(cross_vec(omega, u_nb), d_pn) * (-cfg.rho));
+                }
+                b_work_f[sf] = bij;
+                phi_f[sf] = (p[snb] - p[spn]) - bij;
+            } else if (region[static_cast<size_t>(pn)] == 0) {
+                const int32_t pi = mesh.faces.patch_idx[sf];
+                if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
+                    const size_t spn = static_cast<size_t>(pn);
+                    const Vec3 r_iw = mesh.fcenter(f) - mesh.cell(pn);
+                    double biw = 0.0;
+                    if (has_buoy) {
+                        const double t_mid = (temp[spn] - cfg.t_ref) + 0.5 * dot((*gt)[spn], r_iw);
+                        biw += -cfg.rho * cfg.beta_thermal * dot(grav, r_iw) * t_mid;
+                    }
+                    if (has_mrf) {
+                        const Vec3 u_pn{ux[spn], uy[spn], uz[spn]};
+                        biw += -cfg.rho * dot(cross_vec(omega, u_pn), r_iw);
+                    }
+                    b_work_f[sf] = biw;
+                    phi_f[sf] = (pm.patches[static_cast<size_t>(pi)].p_val - p[spn]) - biw;
+                } else {
+                    b_work_f[sf] = 0.0;
+                    phi_f[sf] = 0.0;
+                }
+            } else {
+                b_work_f[sf] = 0.0;
+                phi_f[sf] = 0.0;
+            }
+        } catch (...) {
+            failed_f.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed_f.load()) {
+        throw std::runtime_error("compute_wb_driving_state (faces) failed in OpenMP region");
+    }
+
+    std::atomic<bool> failed_g{false};
+    #pragma omp parallel for schedule(static) if (n_cells > 2048)
+    for (int64_t i = 0; i < n_cells; ++i) {
+        if (failed_g.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            if (!wls_p_wb.cell_active[si]) {
+                gstar[si] = Vec3{};
+                continue;
+            }
+            double gx = 0.0, gy = 0.0, gz = 0.0;
+            const int64_t r0 = wls_p_wb.row_offsets[si];
+            const int64_t r1 = wls_p_wb.row_offsets[si + 1];
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = wls_p_wb.face_id[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const double dv = (wls_p_wb.nbr_cell[sk] < 0 || mesh.faces.owner[sf] == i)
+                    ? phi_f[sf]
+                    : -phi_f[sf];
+                gx += wls_p_wb.wx[sk] * dv;
+                gy += wls_p_wb.wy[sk] * dv;
+                gz += wls_p_wb.wz[sk] * dv;
+            }
+            gstar[si] = Vec3{gx, gy, gz};
+        } catch (...) {
+            failed_g.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed_g.load()) {
+        throw std::runtime_error("compute_wb_driving_state (wls) failed in OpenMP region");
+    }
+}
 
 template <int B>
 inline void init_coupled_workspace(
@@ -146,6 +277,17 @@ inline void init_coupled_workspace(
         ? ops::ScalarBcKind::empty
         : ops::ScalarBcKind::neumann_zero;
     ws.wls_p = ops::build_wls_stencil_cache(mesh, p_bc_eval, region.data(), 0, p_iface_bc);
+    auto p_wb_bc_eval = [&](int64_t f, double, double& ov) -> ops::ScalarBcKind {
+        const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+        if (pi < 0) return ops::ScalarBcKind::empty;
+        const auto& bc = pm.patches[static_cast<size_t>(pi)];
+        if (bc.bc_type == BC_OUTLET_PRESSURE) {
+            ov = bc.p_val;
+            return ops::ScalarBcKind::dirichlet;
+        }
+        return ops::ScalarBcKind::empty;
+    };
+    ws.wls_p_wb = ops::build_wls_stencil_cache(mesh, p_wb_bc_eval, region.data(), 0, ops::ScalarBcKind::empty);
     for (int c = 0; c < 3; ++c) {
         ws.wls_u[static_cast<size_t>(c)] = ops::build_wls_stencil_cache(
             mesh, make_u_bc_eval(c), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0
@@ -172,6 +314,9 @@ inline void init_coupled_workspace(
     }
     ws.ho_curr.assign(nc * 3, 0.0);
     ws.ho_corr_prev.assign(nc * 3, 0.0);
+    ws.b_work_f.assign(static_cast<size_t>(mesh.n_faces), 0.0);
+    ws.phi_f.assign(static_cast<size_t>(mesh.n_faces), 0.0);
+    ws.gstar.assign(nc, Vec3{});
     ws.n_cells = n_cells;
     ws.has_ho_prev = false;
     ws.initialized = true;
@@ -229,9 +374,16 @@ inline void assemble_coupled_defect_system(
     if constexpr (B == 5) {
         ops::compute_gradients_wls_cached(ws.wls_t, temp, ws.gt);
     }
+    if (use_body_force) {
+        compute_wb_driving_state<B>(
+            mesh, pm, region, cfg, ws.wls_p_wb, p, temp, (B == 5) ? &ws.gt : nullptr,
+            ux, uy, uz, ws.b_work_f, ws.phi_f, ws.gstar
+        );
+    }
 
     for (auto& blk : ws.bsr.val) blk.set_zero();
     std::fill(ws.rhs_steady.begin(), ws.rhs_steady.end(), 0.0);
+    std::fill(ws.rhs_defect.begin(), ws.rhs_defect.end(), 0.0);
     std::fill(ws.a_diag_steady.begin(), ws.a_diag_steady.end(), 1.0);
     std::fill(ws.d_mob.begin(), ws.d_mob.end(), 0.0);
     std::fill(ws.dtau_cell.begin(), ws.dtau_cell.end(), 1e30);
@@ -248,6 +400,9 @@ inline void assemble_coupled_defect_system(
             auto& dblk = ws.bsr.val[static_cast<size_t>(ws.bsr.diag_pos[si])];
             double b_loc[B]{};
             double ho_loc[3]{};
+            double wb_cd[3]{};
+            double wb_force[3]{};
+            double wb_cont = 0.0;
 
             if (!is_fluid) {
                 for (int c = 0; c < 4; ++c) dblk.m[c][c] = 1.0;
@@ -322,18 +477,11 @@ inline void assemble_coupled_defect_system(
                         const double d_f = (1.0 - beta_pn) * d_mob_prev[spn] + beta_pn * d_mob_prev[snb];
                         const double rc_cond = cfg.rho * d_f * alpha_f;
 
-                        // Continuity row 3 & Body-Force-Weighted Rhie-Chow stabilization
+                        // Continuity row 3 & Rhie-Chow stabilization
                         dblk.m[3][3] += rc_cond;
                         nblk.m[3][3] -= rc_cond;
                         const Vec3 d_vec = mesh.fdelta(f) * sign;
-                        Vec3 gp_rc = ws.gp[spn] * (1.0 - beta_pn) + ws.gp[snb] * beta_pn;
-                        if (use_body_force) {
-                            const Vec3 bf_pn = (pn == i) ? bf_i : cell_body_force(cfg, mesh.cell(pn), (B == 5) ? temp[spn] : cfg.t_ref, B == 5);
-                            const Vec3 bf_nb = (nb == i) ? bf_i : cell_body_force(cfg, mesh.cell(nb), (B == 5) ? temp[snb] : cfg.t_ref, B == 5);
-                            gp_rc = (ws.gp[spn] - bf_pn) * (1.0 - beta_pn)
-                                  + (ws.gp[snb] - bf_nb) * beta_pn
-                                  + (bf_pn + bf_nb) * 0.5;
-                        }
+                        const Vec3 gp_rc = ws.gp[spn] * (1.0 - beta_pn) + ws.gp[snb] * beta_pn;
                         b_loc[3] -= rc_cond * dot(gp_rc, d_vec);
 
                         // Velocity-pressure coupling + momentum convection/diffusion
@@ -346,9 +494,37 @@ inline void assemble_coupled_defect_system(
                             skew_out = Vec3{mesh.corr.skew_x[cidx], mesh.corr.skew_y[cidx], mesh.corr.skew_z[cidx]};
                             kcorr_out = Vec3{mesh.corr.kx[cidx], mesh.corr.ky[cidx], mesh.corr.kz[cidx]} * sign;
                         }
+                        if (use_body_force) {
+                            const double lam = 1.0 - beta_pn;
+                            const double mu_w = beta_pn;
+                            const double skew_term = (use_nonorth && mesh.is_corrected(f))
+                                ? (lam * dot(ws.gstar[spn], skew_out) + mu_w * dot(ws.gstar[snb], skew_out))
+                                : 0.0;
+                            // Port fix for well_balanced.hpp#L85: lam on owner (pn), mu_w on nbr (nb)
+                            const double net_c = (pn == i) ? (mu_w * ws.phi_f[sf] + skew_term) : (-lam * ws.phi_f[sf] + skew_term);
+                            for (int c = 0; c < 3; ++c) wb_force[c] += net_c * s_arr[c];
+                            const Vec3 d_pn = mesh.fdelta(f);
+                            const double wide = lam * dot(ws.gstar[spn], d_pn) + mu_w * dot(ws.gstar[snb], d_pn);
+                            Vec3 u_bar_wb{
+                                lam * ux[spn] + mu_w * ux[snb],
+                                lam * uy[spn] + mu_w * uy[snb],
+                                lam * uz[spn] + mu_w * uz[snb]
+                            };
+                            if (use_nonorth && mesh.is_corrected(f)) {
+                                for (int c = 0; c < 3; ++c) {
+                                    const Vec3 gf = gu_arr[c][spn] * lam + gu_arr[c][snb] * mu_w;
+                                    const double ds = dot(gf, skew_out);
+                                    if (c == 0) u_bar_wb.x += ds;
+                                    else if (c == 1) u_bar_wb.y += ds;
+                                    else u_bar_wb.z += ds;
+                                }
+                            }
+                            wb_cont += cfg.rho * (dot(u_bar_wb, s_out) - sign * d_f * alpha_f * (ws.phi_f[sf] - wide));
+                        }
                         for (int c = 0; c < 3; ++c) {
-                            dblk.m[c][c] += std::max(-mf, 0.0) + diff;
-                            nblk.m[c][c] += -std::max(-mf, 0.0) - diff;
+                            const double conv_diff_self = std::max(-mf, 0.0) + diff;
+                            dblk.m[c][c] += conv_diff_self;
+                            nblk.m[c][c] += -conv_diff_self;
                             dblk.m[c][3] += w_self * s_arr[c];
                             nblk.m[c][3] += w_other * s_arr[c];
                             dblk.m[3][c] += cfg.rho * w_self * s_arr[c];
@@ -368,14 +544,23 @@ inline void assemble_coupled_defect_system(
                             const double ho_f = mf * (u_ho - u_upw);
                             ho_loc[c] += ho_f;
                             b_loc[c] -= ho_f - nonorth_f;
+                            if (use_body_force) {
+                                wb_cd[c] -= conv_diff_self * (u_self - u_oth) + ho_f - nonorth_f;
+                            }
                         }
                     } else if (is_fluid && !other_fluid) {
                         // Fluid-Solid CHT interface acts as isotropic stationary wall for momentum
                         const double diff = cfg.mu * fluid_solid_wall_alpha(mesh, f, i, sign);
+                        const Vec3 dfb = mesh.fcenter(f) - mesh.cell(i);
+                        const double u_self_arr[3]{ux[si], uy[si], uz[si]};
                         sum_pos_diag += diff;
                         for (int c = 0; c < 3; ++c) {
                             dblk.m[c][c] += diff;
                             dblk.m[c][3] += s_arr[c];
+                            if (use_body_force) {
+                                wb_cd[c] -= diff * u_self_arr[c];
+                                wb_force[c] += dot(ws.gstar[si], dfb) * s_arr[c];
+                            }
                         }
                     }
 
@@ -401,17 +586,8 @@ inline void assemble_coupled_defect_system(
 
                     if (is_fluid) {
                         const double diff = cfg.mu * alpha_f;
-                        const bool body_force_p_extrap = (enable_mrf || cfg.beta_thermal != 0.0);
                         const Vec3 dfb = mesh.fcenter(f) - mesh.cell(i);
-                        Vec3 gp_b = ws.gp[si];
-                        if (use_body_force) {
-                            const double t_face = (B == 5)
-                                ? ((pi >= 0 && bc.t_bc_type == TBC_FIXED_VALUE) ? bc.t_val : temp[si])
-                                : cfg.t_ref;
-                            const Vec3 bf_f = cell_body_force(cfg, mesh.fcenter(f), t_face, B == 5);
-                            gp_b = ws.gp[si] + (bf_f - bf_i) * 0.5;
-                        }
-                        const double p_grad_extrap = body_force_p_extrap ? dot(gp_b, dfb) : 0.0;
+                        const double u_self_arr[3]{ux[si], uy[si], uz[si]};
                         if (pi >= 0 && bc.bc_type == BC_INLET_VELOCITY) {
                             Vec3 u_b{bc.u_val[0], bc.u_val[1], bc.u_val[2]};
                             double mf = cfg.rho * dot(u_b, s_out);
@@ -425,9 +601,14 @@ inline void assemble_coupled_defect_system(
                             for (int c = 0; c < 3; ++c) {
                                 dblk.m[c][c] += diff + inflow;
                                 dblk.m[c][3] += s_arr[c];
-                                b_loc[c] += (diff + inflow) * ub_arr[c] - p_grad_extrap * s_arr[c];
+                                b_loc[c] += (diff + inflow) * ub_arr[c];
+                                if (use_body_force) {
+                                    wb_cd[c] += (diff + inflow) * (ub_arr[c] - u_self_arr[c]);
+                                    wb_force[c] += dot(ws.gstar[si], dfb) * s_arr[c];
+                                }
                             }
                             b_loc[3] -= cfg.rho * dot(u_b, s_out);
+                            if (use_body_force) wb_cont += cfg.rho * dot(u_b, s_out);
                         } else if (pi < 0 || bc.bc_type == BC_WALL_NOSLIP || bc.bc_type == BC_MOVING_WALL) {
                             Vec3 uw{0.0, 0.0, 0.0};
                             if (pi >= 0 && bc.bc_type == BC_MOVING_WALL) {
@@ -441,9 +622,14 @@ inline void assemble_coupled_defect_system(
                             for (int c = 0; c < 3; ++c) {
                                 dblk.m[c][c] += diff;
                                 dblk.m[c][3] += s_arr[c];
-                                b_loc[c] += diff * uw_arr[c] - p_grad_extrap * s_arr[c];
+                                b_loc[c] += diff * uw_arr[c];
+                                if (use_body_force) {
+                                    wb_cd[c] += diff * (uw_arr[c] - u_self_arr[c]);
+                                    wb_force[c] += dot(ws.gstar[si], dfb) * s_arr[c];
+                                }
                             }
                             b_loc[3] -= cfg.rho * dot(uw, s_out);
+                            if (use_body_force) wb_cont += cfg.rho * dot(uw, s_out);
                         } else if (bc.bc_type == BC_OUTLET_PRESSURE) {
                             double mf = sign * face_mass[sf];
                             if (enable_mrf) {
@@ -451,14 +637,23 @@ inline void assemble_coupled_defect_system(
                                 mf -= cfg.rho * dot(u_frame, s_out);
                             }
                             const double rc_cond = cfg.rho * d_mob_prev[si] * alpha_f;
+                            const double inflow = std::max(-mf, 0.0);
                             sum_pos_diag += std::max(mf, 0.0);
                             for (int c = 0; c < 3; ++c) {
-                                dblk.m[c][c] += std::max(-mf, 0.0);
+                                dblk.m[c][c] += inflow;
                                 b_loc[c] -= bc.p_val * s_arr[c];
                                 dblk.m[3][c] += cfg.rho * s_arr[c];
+                                if (use_body_force) {
+                                    wb_cd[c] -= inflow * u_self_arr[c];
+                                    wb_force[c] += ws.phi_f[sf] * s_arr[c];
+                                }
                             }
                             dblk.m[3][3] += rc_cond;
-                            b_loc[3] += rc_cond * (bc.p_val - dot(gp_b, dfb));
+                            b_loc[3] += rc_cond * (bc.p_val - dot(ws.gp[si], dfb));
+                            if (use_body_force) {
+                                const Vec3 up{ux[si], uy[si], uz[si]};
+                                wb_cont += cfg.rho * (dot(up, s_out) - d_mob_prev[si] * alpha_f * (ws.phi_f[sf] - dot(ws.gstar[si], dfb)));
+                            }
                         } else if (bc.bc_type == BC_SYMMETRY) {
                             ops::Vec3T<double> dim_d{}, dex_r{};
                             ops::symmetry_vector_diffusion_split<double>(
@@ -473,7 +668,12 @@ inline void assemble_coupled_defect_system(
                             b_loc[2] += dex_r.z;
                             for (int c = 0; c < 3; ++c) {
                                 dblk.m[c][3] += s_arr[c];
-                                b_loc[c] -= p_grad_extrap * s_arr[c];
+                            }
+                            if (use_body_force) {
+                                wb_cd[0] += dex_r.x - dim_d.x * ux[si];
+                                wb_cd[1] += dex_r.y - dim_d.y * uy[si];
+                                wb_cd[2] += dex_r.z - dim_d.z * uz[si];
+                                for (int c = 0; c < 3; ++c) wb_force[c] += dot(ws.gstar[si], dfb) * s_arr[c];
                             }
                             sum_pos_diag += (dim_d.x + dim_d.y + dim_d.z) / 3.0;
                         }
@@ -534,6 +734,13 @@ inline void assemble_coupled_defect_system(
             for (int d = 0; d < B; ++d) {
                 ws.rhs_steady[si * B + d] = b_loc[d];
             }
+            if (is_fluid && use_body_force) {
+                // Store exact cancellation-free well-balanced residual temporarily in ws.rhs_defect
+                for (int c = 0; c < 3; ++c) {
+                    ws.rhs_defect[si * B + c] = wb_cd[c] - wb_force[c];
+                }
+                ws.rhs_defect[si * B + 3] = -wb_cont;
+            }
         } catch (...) {
             failed.store(true, std::memory_order_relaxed);
         }
@@ -552,9 +759,19 @@ inline void assemble_coupled_defect_system(
         if constexpr (B == 5) ws.x_vec[si * B + 4] = temp[si];
     }
     ws.bsr.multiply_into(ws.x_vec, ws.ax_steady);
-    const size_t dof_n = ws.x_vec.size();
-    for (size_t i = 0; i < dof_n; ++i) {
-        ws.rhs_defect[i] = ws.rhs_steady[i] - ws.ax_steady[i];
+    for (int64_t i = 0; i < n_cells; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        const size_t base = si * B;
+        if (use_body_force && region[si] == 0) {
+            // Keep exact well-balanced momentum & continuity residuals (zero gauge/buoyancy cancellation)
+            if constexpr (B == 5) {
+                ws.rhs_defect[base + 4] = ws.rhs_steady[base + 4] - ws.ax_steady[base + 4];
+            }
+        } else {
+            for (int d = 0; d < B; ++d) {
+                ws.rhs_defect[base + d] = ws.rhs_steady[base + d] - ws.ax_steady[base + d];
+            }
+        }
     }
     if (pa.any_anchor) {
         for (int64_t i = 0; i < n_cells; ++i) {
@@ -704,11 +921,14 @@ inline void update_coupled_face_mass_from_grads(
     const std::vector<Vec3>* guy,
     const std::vector<Vec3>* guz,
     const std::vector<double>* temp,
-    std::vector<double>& face_mass
+    std::vector<double>& face_mass,
+    const std::vector<double>* phi_f_wb = nullptr,
+    const std::vector<Vec3>* gstar_wb = nullptr
 ) {
     const int64_t n_faces = mesh.n_faces;
     const bool enable_mrf = (cfg.enable_mrf != 0);
     const bool has_temp = (temp != nullptr);
+    const bool use_wb = (phi_f_wb != nullptr && gstar_wb != nullptr && !phi_f_wb->empty() && !gstar_wb->empty());
     const bool use_body_force = (enable_mrf || (has_temp && cfg.beta_thermal != 0.0));
     const Vec3 omega{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]};
     const Vec3 mrf_orig{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]};
@@ -731,29 +951,35 @@ inline void update_coupled_face_mass_from_grads(
                     continue;
                 }
                 const double beta = mesh.faces.beta[sf];
+                const double lam = 1.0 - beta;
                 const Vec3 up{ux[spn], uy[spn], uz[spn]};
                 const Vec3 un{ux[snb], uy[snb], uz[snb]};
-                Vec3 u_bar = up * (1.0 - beta) + un * beta;
+                Vec3 u_bar = up * lam + un * beta;
                 if (use_nonorth && mesh.is_corrected(f) && has_gu) {
                     const size_t cidx = static_cast<size_t>(mesh.correction_index(f));
                     const Vec3 skew_v{mesh.corr.skew_x[cidx], mesh.corr.skew_y[cidx], mesh.corr.skew_z[cidx]};
-                    const Vec3 gx_f = (*gux)[spn] * (1.0 - beta) + (*gux)[snb] * beta;
-                    const Vec3 gy_f = (*guy)[spn] * (1.0 - beta) + (*guy)[snb] * beta;
-                    const Vec3 gz_f = (*guz)[spn] * (1.0 - beta) + (*guz)[snb] * beta;
+                    const Vec3 gx_f = (*gux)[spn] * lam + (*gux)[snb] * beta;
+                    const Vec3 gy_f = (*guy)[spn] * lam + (*guy)[snb] * beta;
+                    const Vec3 gz_f = (*guz)[spn] * lam + (*guz)[snb] * beta;
                     u_bar.x += dot(gx_f, skew_v);
                     u_bar.y += dot(gy_f, skew_v);
                     u_bar.z += dot(gz_f, skew_v);
                 }
-                Vec3 gp_rc = gp[spn] * (1.0 - beta) + gp[snb] * beta;
-                if (use_body_force) {
-                    const Vec3 bf_pn = cell_body_force(cfg, mesh.cell(pn), has_temp ? (*temp)[spn] : cfg.t_ref, has_temp);
-                    const Vec3 bf_nb = cell_body_force(cfg, mesh.cell(nb), has_temp ? (*temp)[snb] : cfg.t_ref, has_temp);
-                    gp_rc = (gp[spn] - bf_pn) * (1.0 - beta)
-                          + (gp[snb] - bf_nb) * beta
-                          + (bf_pn + bf_nb) * 0.5;
+                const double d_f = lam * d_mob[spn] + beta * d_mob[snb];
+                double dp_diss = 0.0;
+                if (use_wb) {
+                    const Vec3 d_pn = mesh.fdelta(f);
+                    const double wide = lam * dot((*gstar_wb)[spn], d_pn) + beta * dot((*gstar_wb)[snb], d_pn);
+                    dp_diss = d_f * mesh.faces.alpha[sf] * ((*phi_f_wb)[sf] - wide);
+                } else {
+                    Vec3 gp_rc = gp[spn] * lam + gp[snb] * beta;
+                    if (use_body_force) {
+                        const Vec3 bf_pn = cell_body_force(cfg, mesh.cell(pn), has_temp ? (*temp)[spn] : cfg.t_ref, has_temp);
+                        const Vec3 bf_nb = cell_body_force(cfg, mesh.cell(nb), has_temp ? (*temp)[snb] : cfg.t_ref, has_temp);
+                        gp_rc = (gp[spn] - bf_pn) * lam + (gp[snb] - bf_nb) * beta + (bf_pn + bf_nb) * 0.5;
+                    }
+                    dp_diss = d_f * mesh.faces.alpha[sf] * ((p[snb] - p[spn]) - dot(gp_rc, mesh.fdelta(f)));
                 }
-                const double d_f = (1.0 - beta) * d_mob[spn] + beta * d_mob[snb];
-                const double dp_diss = d_f * mesh.faces.alpha[sf] * ((p[snb] - p[spn]) - dot(gp_rc, mesh.fdelta(f)));
                 face_mass[sf] = cfg.rho * (dot(u_bar, s_f) - dp_diss);
             } else if (region[static_cast<size_t>(pn)] == 0) {
                 const size_t spn = static_cast<size_t>(pn);
@@ -768,17 +994,22 @@ inline void update_coupled_face_mass_from_grads(
                 } else if (pi >= 0 && bc.bc_type == BC_OUTLET_PRESSURE) {
                     const Vec3 up{ux[spn], uy[spn], uz[spn]};
                     const Vec3 dfb = mesh.fcenter(f) - mesh.cell(pn);
-                    Vec3 gp_b = gp[spn];
-                    if (use_body_force) {
-                        const double t_cell = has_temp ? (*temp)[spn] : cfg.t_ref;
-                        const double t_face = has_temp
-                            ? ((bc.t_bc_type == TBC_FIXED_VALUE) ? bc.t_val : t_cell)
-                            : cfg.t_ref;
-                        const Vec3 bf_pn = cell_body_force(cfg, mesh.cell(pn), t_cell, has_temp);
-                        const Vec3 bf_f = cell_body_force(cfg, mesh.fcenter(f), t_face, has_temp);
-                        gp_b = gp[spn] + (bf_f - bf_pn) * 0.5;
+                    double dp_diss = 0.0;
+                    if (use_wb) {
+                        dp_diss = d_mob[spn] * mesh.faces.alpha[sf] * ((*phi_f_wb)[sf] - dot((*gstar_wb)[spn], dfb));
+                    } else {
+                        Vec3 gp_b = gp[spn];
+                        if (use_body_force) {
+                            const double t_cell = has_temp ? (*temp)[spn] : cfg.t_ref;
+                            const double t_face = has_temp
+                                ? ((bc.t_bc_type == TBC_FIXED_VALUE) ? bc.t_val : t_cell)
+                                : cfg.t_ref;
+                            const Vec3 bf_pn = cell_body_force(cfg, mesh.cell(pn), t_cell, has_temp);
+                            const Vec3 bf_f = cell_body_force(cfg, mesh.fcenter(f), t_face, has_temp);
+                            gp_b = gp[spn] + (bf_f - bf_pn) * 0.5;
+                        }
+                        dp_diss = d_mob[spn] * mesh.faces.alpha[sf] * ((bc.p_val - p[spn]) - dot(gp_b, dfb));
                     }
-                    const double dp_diss = d_mob[spn] * mesh.faces.alpha[sf] * ((bc.p_val - p[spn]) - dot(gp_b, dfb));
                     face_mass[sf] = cfg.rho * (dot(up, s_f) - dp_diss);
                 } else {
                     face_mass[sf] = 0.0;
@@ -793,6 +1024,52 @@ inline void update_coupled_face_mass_from_grads(
     if (failed.load()) {
         throw std::runtime_error("update_coupled_face_mass failed in OpenMP region");
     }
+}
+
+// Well-balanced cached overload (used by coupled_solver.cpp).
+template <int B>
+inline void update_coupled_face_mass_wb(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const SolverConfigC& cfg,
+    const std::vector<double>& ux,
+    const std::vector<double>& uy,
+    const std::vector<double>& uz,
+    const std::vector<double>& p,
+    const std::vector<double>& temp,
+    const std::vector<double>& d_mob,
+    std::vector<double>& face_mass,
+    CoupledAssemblyWorkspace<B>& ws
+) {
+    ops::compute_gradients_wls_cached(ws.wls_p, p, ws.gp);
+    const bool use_nonorth = (cfg.enable_nonorth_corr != 0);
+    const bool need_gu = use_nonorth && (mesh.n_seg1() > 0 || mesh.n_seg3() > 0);
+    if (need_gu) {
+        ops::compute_gradients_wls_cached(ws.wls_u[0], ux, ws.gux);
+        ops::compute_gradients_wls_cached(ws.wls_u[1], uy, ws.guy);
+        ops::compute_gradients_wls_cached(ws.wls_u[2], uz, ws.guz);
+    }
+    const bool use_body_force = (cfg.enable_mrf != 0 || (B == 5 && cfg.beta_thermal != 0.0));
+    if (use_body_force) {
+        if constexpr (B == 5) {
+            ops::compute_gradients_wls_cached(ws.wls_t, temp, ws.gt);
+        }
+        compute_wb_driving_state<B>(
+            mesh, pm, region, cfg, ws.wls_p_wb, p, temp, (B == 5) ? &ws.gt : nullptr,
+            ux, uy, uz, ws.b_work_f, ws.phi_f, ws.gstar
+        );
+    }
+    update_coupled_face_mass_from_grads(
+        mesh, pm, region, cfg, ux, uy, uz, p, d_mob, ws.gp,
+        need_gu ? &ws.gux : nullptr,
+        need_gu ? &ws.guy : nullptr,
+        need_gu ? &ws.guz : nullptr,
+        (B == 5) ? &temp : nullptr,
+        face_mass,
+        use_body_force ? &ws.phi_f : nullptr,
+        use_body_force ? &ws.gstar : nullptr
+    );
 }
 
 // Cached, zero-allocation, OpenMP-parallel overload using precomputed WlsStencilCache & buffers.

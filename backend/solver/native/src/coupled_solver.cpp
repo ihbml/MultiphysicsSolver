@@ -140,6 +140,93 @@ inline void try_hybrid_laplace_init(
     }
 }
 
+// One-shot well-balanced hydrostatic pressure Poisson initializer:
+//   div(grad p) = div(b)  <=>  sum_f alpha_f (p_nb - p_pn) = sum_f alpha_f B_ij
+// Eliminates spurious startup shocks on cold-start stratified buoyancy cavities.
+template <int B>
+inline void try_hydrostatic_pressure_init(
+    const FvmMeshLayout& mesh,
+    const linear::SparsityMap& sparsity,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const PressureAnchorState& pa,
+    const SolverConfigC& cfg,
+    const std::vector<double>& ux,
+    const std::vector<double>& uy,
+    const std::vector<double>& uz,
+    const std::vector<double>& temp,
+    std::vector<double>& p,
+    CoupledAssemblyWorkspace<B>& ws
+) {
+    if constexpr (B != 5) return;
+    if (cfg.beta_thermal == 0.0) return;
+    for (const auto& bc : pm.patches) {
+        if (bc.num_faces <= 0) continue;
+        if (bc.bc_type == BC_INLET_VELOCITY || bc.bc_type == BC_OUTLET_PRESSURE) return;
+    }
+    try {
+        ops::compute_gradients_wls_cached(ws.wls_t, temp, ws.gt);
+        compute_wb_driving_state<B>(
+            mesh, pm, region, cfg, ws.wls_p_wb, p, temp, &ws.gt,
+            ux, uy, uz, ws.b_work_f, ws.phi_f, ws.gstar
+        );
+        const int64_t n_cells = mesh.n_cells;
+        linear::CSR<double> a_hyd = sparsity.create_zero_matrix();
+        std::vector<double> b_hyd(static_cast<size_t>(n_cells), 0.0);
+        double sum_diag = 0.0;
+        int cnt_diag = 0;
+        for (int64_t i = 0; i < n_cells; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) continue;
+            double diag = 0.0;
+            double rhs = 0.0;
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                if (nb < 0) continue;
+                const int64_t other = (pn == i) ? nb : pn;
+                if (region[static_cast<size_t>(other)] != 0) continue;
+                const double alpha_f = mesh.faces.alpha[sf];
+                diag += alpha_f;
+                if (!(pa.any_anchor && pa.is_anchor[static_cast<size_t>(other)] != 0)) {
+                    a_hyd.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] -= alpha_f;
+                }
+                const double b_out = (pn == i) ? ws.b_work_f[sf] : -ws.b_work_f[sf];
+                rhs -= alpha_f * b_out;
+            }
+            const double d_final = std::max(diag, 1e-30);
+            a_hyd.val[static_cast<size_t>(sparsity.diag_pos[si])] = d_final;
+            b_hyd[si] = rhs;
+            sum_diag += d_final;
+            ++cnt_diag;
+        }
+        if (cnt_diag == 0) return;
+        const double pin_diag = sum_diag / cnt_diag;
+        for (int64_t i = 0; i < n_cells; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            if (region[si] != 0 || (pa.any_anchor && pa.is_anchor[si] != 0)) {
+                a_hyd.val[static_cast<size_t>(sparsity.diag_pos[si])] = pin_diag;
+                b_hyd[si] = 0.0;
+            }
+        }
+        if (tree_max_abs(b_hyd) <= 1e-30) return;
+        const linear::AMG amg_hyd(a_hyd);
+        const auto rep = linear::solve_fgmres_amg(a_hyd, b_hyd, amg_hyd, 1e-13, 80, 20, 0.0);
+        if (!rep.converged || !is_all_finite(rep.x)) return;
+        for (int64_t i = 0; i < n_cells; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            p[si] = (region[si] == 0) ? rep.x[si] : 0.0;
+        }
+        if (pa.any_anchor) project_component_zero_mean(p, mesh.volume, pa);
+    } catch (...) {
+        // Silent fallback to zero pressure initialization
+    }
+}
+
 template <int B>
 int32_t run_coupled_impl_b(
     int64_t n_cells,
@@ -203,6 +290,7 @@ int32_t run_coupled_impl_b(
     std::vector<double> p(nc, 0.0);
     std::vector<double> temp(nc, cfg.t_ref);
     double max_abs_u_io = 0.0;
+    double max_abs_p_io = 0.0;
     for (int64_t i = 0; i < n_cells; ++i) {
         const size_t si = static_cast<size_t>(i);
         const bool fl = (region[si] == 0);
@@ -211,6 +299,7 @@ int32_t run_coupled_impl_b(
         uz[si] = fl ? u_io[3 * i + 2] : 0.0;
         if (fl) {
             max_abs_u_io = std::max({max_abs_u_io, std::abs(ux[si]), std::abs(uy[si]), std::abs(uz[si])});
+            max_abs_p_io = std::max(max_abs_p_io, std::abs(p_io[i]));
         }
         p[si] = fl ? p_io[i] : 0.0;
         if constexpr (B == 5) {
@@ -227,6 +316,12 @@ int32_t run_coupled_impl_b(
     if (has_fluid_cells && max_abs_u_io == 0.0) {
         try_hybrid_laplace_init(mesh, sparsity, pm, region, pa, ws.wls_p, ws.gp, ux, uy, uz);
     }
+    // Well-balanced hydrostatic pressure initializer for quiescent cold-start buoyancy cavities
+    if constexpr (B == 5) {
+        if (has_fluid_cells && max_abs_u_io == 0.0 && max_abs_p_io == 0.0 && cfg.beta_thermal != 0.0) {
+            try_hydrostatic_pressure_init<B>(mesh, sparsity, pm, region, pa, cfg, ux, uy, uz, temp, p, ws);
+        }
+    }
 
     // Initial momentum diagonal mobility estimate for consistent Rhie-Chow startup
     std::vector<double> d_mob(nc, 0.0);
@@ -241,11 +336,9 @@ int32_t run_coupled_impl_b(
         }
         d_mob[si] = mesh.volume[si] / std::max(a_est, 1e-12);
     }
-    const std::vector<double>* temp_ptr = (B == 5) ? &temp : nullptr;
     std::vector<double> face_mass(static_cast<size_t>(n_faces), 0.0);
-    update_coupled_face_mass(
-        mesh, pm, region, cfg, ux, uy, uz, p, d_mob, face_mass,
-        ws.wls_p, ws.gp, &ws.wls_u, &ws.gux, &ws.guy, &ws.guz, temp_ptr
+    update_coupled_face_mass_wb<B>(
+        mesh, pm, region, cfg, ux, uy, uz, p, temp, d_mob, face_mass, ws
     );
 
     const int max_iters = std::max(1, cfg.max_iters);
@@ -355,9 +448,11 @@ int32_t run_coupled_impl_b(
             const linear::BlockJacobiSmoother<B> bj(ws.bsr);
             run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { bj.apply_sweeps(ws.bsr, r, z, 2, 0.85); });
         } else if (cfg.preconditioner_mode == PRECOND_PCD_SCHUR || cfg.linear_solver == LINEAR_BLOCK_PCD_FGMRES) {
+            const Vec3 grav{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
             const linear::BlockTriangularPCD<B> pcd(
                 ws.bsr, mesh, sparsity, region, face_mass, ws.dtau_cell, pm,
-                cfg.rho, cfg.mu, pa
+                cfg.rho, cfg.mu, pa,
+                (B == 5) ? &ws.gt : nullptr, cfg.beta_thermal, cfg.cp, grav
             );
             run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { pcd.apply(r, z); });
         } else {
@@ -407,9 +502,8 @@ int32_t run_coupled_impl_b(
         }
 
         if (pa.any_anchor) project_component_zero_mean(p, mesh.volume, pa);
-        update_coupled_face_mass(
-            mesh, pm, region, cfg, ux, uy, uz, p, d_mob, face_mass,
-            ws.wls_p, ws.gp, &ws.wls_u, &ws.gux, &ws.guy, &ws.guz, temp_ptr
+        update_coupled_face_mass_wb<B>(
+            mesh, pm, region, cfg, ux, uy, uz, p, temp, d_mob, face_mass, ws
         );
 
         // SER pseudo-CFL evolution
