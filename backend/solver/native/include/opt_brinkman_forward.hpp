@@ -246,7 +246,10 @@ inline bool solve_coupled_primal_real_core(
     const int ndof = 5 * nc;
     const int max_newton = std::max(1, cfg.max_newton_iters);
     const int max_gmres = std::max(20, cfg.max_gmres_iters);
-    const int restart = std::max(10, cfg.gmres_restart);
+    const int base_restart = std::max(10, cfg.gmres_restart);
+    const int restart = (cfg.alpha_max >= 1e5 && nc <= 4096)
+        ? std::max(base_restart, std::min(max_gmres, 180))
+        : base_restart;
     const double tol = (cfg.tol_primal > 0.0) ? cfg.tol_primal : 1e-12;
 
     std::vector<double> R(ndof), y_eq(ndof), dU(ndof), rhs_scaled(ndof), U_try(ndof), R_try(ndof), v_phys(ndof);
@@ -313,7 +316,7 @@ inline bool solve_coupled_primal_real_core(
 
         std::unique_ptr<OptCprPreconditioner> cpr;
         if (nc >= 64) {
-            cpr = std::make_unique<OptCprPreconditioner>(j_eq, false);
+            cpr = std::make_unique<OptCprPreconditioner>(j_raw, j_eq, eq, false);
         }
         auto prec = [&](const std::vector<double>& b, std::vector<double>& x) {
             if (cpr) {
@@ -325,7 +328,7 @@ inline bool solve_coupled_primal_real_core(
 
         int g_it = 0;
         // Quadratic Eisenstat-Walker near the solution for lower GMRES iterations.
-        const double ew_tol = (rel_max < 1e-3) ? (0.01 * rel_max * rel_max) : (0.05 * rel_max);
+        const double ew_tol = (rel_max < 1e-5) ? (0.01 * rel_max * rel_max) : (0.05 * rel_max);
         const double lin_tol = std::clamp(ew_tol, tol * 0.01, 1e-2);
         const bool g_ok = gmres_solve(ndof, matvec, prec, rhs_scaled, y_eq, lin_tol, max_gmres, restart, &g_it);
         stats.gmres_iters += g_it;
@@ -445,7 +448,10 @@ inline bool solve_coupled_primal_single(
         }
 
         const int max_gmres = std::max(50, cfg.max_gmres_iters);
-        const int restart = std::max(10, cfg.gmres_restart);
+        const int base_restart = std::max(10, cfg.gmres_restart);
+        const int restart = (cfg.alpha_max >= 1e5 && nc <= 4096)
+            ? std::max(base_restart, std::min(max_gmres, 180))
+            : base_restart;
         const double lin_tol = std::min(cfg.tol_primal * 0.05, 1e-13);
 
         Block5SparseCSR<double> j_raw, j_eq;
@@ -456,7 +462,7 @@ inline bool solve_coupled_primal_single(
         j_eq.factorize_ilu0();
         std::unique_ptr<OptCprPreconditioner> cpr;
         if (nc >= 64) {
-            cpr = std::make_unique<OptCprPreconditioner>(j_eq, false);
+            cpr = std::make_unique<OptCprPreconditioner>(j_raw, j_eq, eq, false);
         }
 
         const auto dmesh_r = rmesh.lift_dual<double>();

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
@@ -515,15 +516,17 @@ struct Block5Equilibration {
 // Designed to wrap the equilibrated matrix j_eq = Dr * A * Dc so Stage-1 FP32-AMG
 // always sees O(1) diagonal entries even at Da = 1e-7 (alpha_max = 1e9).
 class OptCprPreconditioner {
-    const Block5SparseCSR<double>* j_csr_ = nullptr;
+    const Block5SparseCSR<double>* j_eq_ = nullptr;
+    const Block5Equilibration* eq_ = nullptr;
     int nc_ = 0;
-    linear::AMG amg_p_;
+    linear::DiffFormAMG amg_p_;
     linear::AMG amg_t_;
     linear::AMG amg_tt_;
     bool has_t_transpose_ = false;
-    mutable linear::AMGWorkspace wk_p_;
+    std::vector<uint8_t> active_p_;
+    mutable linear::DiffFormAMG::Workspace wk_p_;
     mutable linear::AMGWorkspace wk_t_;
-    mutable std::vector<double> rp_, dp_, rt_, dt_, z1_, az1_, r_corr_, z2_;
+    mutable std::vector<double> rp_, dp_, rt_, dt_, az1_, r_corr_, z2_;
 
     static linear::CSR<double> extract_scalar_block(const Block5SparseCSR<double>& j, int comp) {
         linear::CSR<double> a;
@@ -547,66 +550,140 @@ class OptCprPreconditioner {
         return a;
     }
 
+    static linear::DiffFormAMG build_pressure_diff_amg(const Block5SparseCSR<double>& j,
+                                                       std::vector<uint8_t>& active_p) {
+        const int n = j.n_cells;
+        const int idx = 3 * 5 + 3;
+        double max_diag = 0.0;
+        for (int i = 0; i < n; ++i) {
+            max_diag = std::max(max_diag, std::abs(j.val[j.diag_ptr[i]][idx]));
+        }
+        const double pin_cut = 1e-4 * max_diag;
+        const double reg = std::max(1e-12 * max_diag, 1e-24);
+        active_p.assign(static_cast<size_t>(n), 0);
+        for (int i = 0; i < n; ++i) {
+            if (j.val[j.diag_ptr[i]][idx] >= pin_cut) active_p[static_cast<size_t>(i)] = 1;
+        }
+        std::vector<int> ptr(static_cast<size_t>(n + 1), 0);
+        std::vector<int> col;
+        std::vector<double> g;
+        std::vector<double> s(static_cast<size_t>(n), 0.0);
+        col.reserve(j.col_idx.size());
+        g.reserve(j.col_idx.size());
+        for (int i = 0; i < n; ++i) {
+            ptr[static_cast<size_t>(i)] = static_cast<int>(col.size());
+            if (!active_p[static_cast<size_t>(i)]) {
+                // Pin low-mobility solid cells out of FP32 AMG to avoid mantissa loss.
+                s[static_cast<size_t>(i)] = std::max(max_diag, 1.0);
+                continue;
+            }
+            const double a_ii = j.val[j.diag_ptr[i]][idx];
+            double sum_g_all = 0.0;
+            for (int p = j.row_ptr[i]; p < j.row_ptr[i + 1]; ++p) {
+                const int nb = j.col_idx[p];
+                if (nb == i) continue;
+                const int q = j.find_entry(nb, i);
+                const double a_ij = j.val[p][idx];
+                const double a_ji = (q >= 0) ? j.val[q][idx] : a_ij;
+                const double g_ij = std::max(0.0, -0.5 * (a_ij + a_ji));
+                sum_g_all += g_ij;
+                if (g_ij > 0.0 && active_p[static_cast<size_t>(nb)]) {
+                    col.push_back(nb);
+                    g.push_back(g_ij);
+                }
+            }
+            double s_i = std::max(0.0, a_ii - sum_g_all);
+            if (s_i == 0.0 && static_cast<int>(col.size()) == ptr[static_cast<size_t>(i)]) {
+                s_i = reg;
+            }
+            s[static_cast<size_t>(i)] = s_i;
+        }
+        ptr[static_cast<size_t>(n)] = static_cast<int>(col.size());
+        return linear::DiffFormAMG(n, std::move(ptr), std::move(col), std::move(g), std::move(s));
+    }
+
 public:
     OptCprPreconditioner() = default;
 
-    explicit OptCprPreconditioner(const Block5SparseCSR<double>& j_csr, bool build_transpose = false)
-        : j_csr_(&j_csr), nc_(j_csr.n_cells), has_t_transpose_(build_transpose) {
-        const auto ap = extract_scalar_block(j_csr, 3);
-        const auto at = extract_scalar_block(j_csr, 4);
-        amg_p_ = linear::AMG(ap);
+    explicit OptCprPreconditioner(const Block5SparseCSR<double>& j_raw,
+                                  const Block5SparseCSR<double>& j_eq,
+                                  const Block5Equilibration& eq,
+                                  bool build_transpose = false)
+        : j_eq_(&j_eq), eq_(&eq), nc_(j_eq.n_cells), has_t_transpose_(build_transpose) {
+        amg_p_ = build_pressure_diff_amg(j_raw, active_p_);
+        amg_p_.prepare_workspace(wk_p_);
+        const auto at = extract_scalar_block(j_raw, 4);
+        linear::AMGOptions t_opts;
+        t_opts.sgs_smoother = true;
+        t_opts.flex_cycle = false;
+        t_opts.min_coarse = 48;
         if (build_transpose) {
-            amg_tt_ = linear::AMG(linear::transpose_csr(at, nc_));
+            amg_tt_ = linear::AMG(linear::transpose_csr(at, nc_), t_opts);
         } else {
-            amg_t_ = linear::AMG(at);
+            amg_t_ = linear::AMG(at, t_opts);
         }
         rp_.resize(nc_); dp_.resize(nc_); rt_.resize(nc_); dt_.resize(nc_);
-        z1_.resize(5 * nc_); az1_.resize(5 * nc_); r_corr_.resize(5 * nc_); z2_.resize(5 * nc_);
+        az1_.resize(5 * nc_); r_corr_.resize(5 * nc_); z2_.resize(5 * nc_);
     }
 
     void apply(const std::vector<double>& r, std::vector<double>& z) const {
         const int ndof = 5 * nc_;
-        std::fill(z1_.begin(), z1_.end(), 0.0);
-        for (int c = 0; c < nc_; ++c) {
-            rp_[c] = r[5 * c + 3];
-            rt_[c] = r[5 * c + 4];
-        }
-        amg_p_.apply_fp32_into(rp_, dp_, wk_p_, 1);
-        amg_t_.apply_fp32_into(rt_, dt_, wk_t_, 1);
-        for (int c = 0; c < nc_; ++c) {
-            z1_[5 * c + 3] = dp_[c];
-            z1_[5 * c + 4] = dt_[c];
-        }
-        j_csr_->multiply_into(z1_, az1_);
+        // 1. Pre-smooth in equilibrated space to project momentum residuals onto continuity.
+        j_eq_->apply_ilu0(r, z);
+        // 2. Residual r_corr = r - J_eq * z
+        j_eq_->multiply_into(z, az1_);
         #pragma omp parallel for schedule(static) if (ndof > 4096)
         for (int i = 0; i < ndof; ++i) r_corr_[i] = r[i] - az1_[i];
-        j_csr_->apply_ilu0(r_corr_, z2_);
-        z.resize(ndof);
+        // 3. Unscale pressure & energy residuals to preserve M-matrix near-nullspace 1.
+        for (int c = 0; c < nc_; ++c) {
+            rp_[c] = active_p_[static_cast<size_t>(c)] ? (r_corr_[5 * c + 3] / eq_->Dr[5 * c + 3]) : 0.0;
+            rt_[c] = r_corr_[5 * c + 4] / eq_->Dr[5 * c + 4];
+        }
+        // 4. Coarse unscaled AMG solves.
+        amg_p_.apply_fp32_into(rp_, dp_, wk_p_);
+        amg_t_.apply_fp32_into(rt_, dt_, wk_t_, 1);
+        // 5. Rescale back to equilibrated space & accumulate.
+        for (int c = 0; c < nc_; ++c) {
+            if (active_p_[static_cast<size_t>(c)]) z[5 * c + 3] += dp_[c] / eq_->Dc[5 * c + 3];
+            z[5 * c + 4] += dt_[c] / eq_->Dc[5 * c + 4];
+        }
+        // 6. Post-smooth.
+        j_eq_->multiply_into(z, az1_);
         #pragma omp parallel for schedule(static) if (ndof > 4096)
-        for (int i = 0; i < ndof; ++i) z[i] = z1_[i] + z2_[i];
+        for (int i = 0; i < ndof; ++i) r_corr_[i] = r[i] - az1_[i];
+        j_eq_->apply_ilu0(r_corr_, z2_);
+        #pragma omp parallel for schedule(static) if (ndof > 4096)
+        for (int i = 0; i < ndof; ++i) z[i] += z2_[i];
     }
 
     void apply_T(const std::vector<double>& r, std::vector<double>& z) const {
         const int ndof = 5 * nc_;
-        j_csr_->apply_ilu0_T(r, z1_);
-        j_csr_->multiply_T_into(z1_, az1_);
+        // 1. Pre-smooth in equilibrated transpose space.
+        j_eq_->apply_ilu0_T(r, z);
+        // 2. Residual r_corr = r - J_eq^T * z
+        j_eq_->multiply_T_into(z, az1_);
         #pragma omp parallel for schedule(static) if (ndof > 4096)
         for (int i = 0; i < ndof; ++i) r_corr_[i] = r[i] - az1_[i];
+        // 3. Unscale (Dr/Dc swapped for Dc * A^T * Dr).
         for (int c = 0; c < nc_; ++c) {
-            rp_[c] = r_corr_[5 * c + 3];
-            rt_[c] = r_corr_[5 * c + 4];
+            rp_[c] = active_p_[static_cast<size_t>(c)] ? (r_corr_[5 * c + 3] / eq_->Dc[5 * c + 3]) : 0.0;
+            rt_[c] = r_corr_[5 * c + 4] / eq_->Dc[5 * c + 4];
         }
-        amg_p_.apply_fp32_into(rp_, dp_, wk_p_, 1);
+        // 4. Coarse unscaled AMG^T solves.
+        amg_p_.apply_fp32_into(rp_, dp_, wk_p_);
         (has_t_transpose_ ? amg_tt_ : amg_t_).apply_fp32_into(rt_, dt_, wk_t_, 1);
-        z.resize(ndof);
-        #pragma omp parallel for schedule(static) if (ndof > 4096)
+        // 5. Rescale & accumulate.
         for (int c = 0; c < nc_; ++c) {
-            z[5 * c + 0] = z1_[5 * c + 0];
-            z[5 * c + 1] = z1_[5 * c + 1];
-            z[5 * c + 2] = z1_[5 * c + 2];
-            z[5 * c + 3] = z1_[5 * c + 3] + dp_[c];
-            z[5 * c + 4] = z1_[5 * c + 4] + dt_[c];
+            if (active_p_[static_cast<size_t>(c)]) z[5 * c + 3] += dp_[c] / eq_->Dr[5 * c + 3];
+            z[5 * c + 4] += dt_[c] / eq_->Dr[5 * c + 4];
         }
+        // 6. Post-smooth.
+        j_eq_->multiply_T_into(z, az1_);
+        #pragma omp parallel for schedule(static) if (ndof > 4096)
+        for (int i = 0; i < ndof; ++i) r_corr_[i] = r[i] - az1_[i];
+        j_eq_->apply_ilu0_T(r_corr_, z2_);
+        #pragma omp parallel for schedule(static) if (ndof > 4096)
+        for (int i = 0; i < ndof; ++i) z[i] += z2_[i];
     }
 };
 

@@ -625,7 +625,10 @@ inline bool solve_coupled_discrete_adjoint(
     const int nc = mesh.n_cells;
     const int ndof = 5 * nc;
     const int max_gmres = std::max(50, cfg.max_gmres_iters);
-    const int restart = std::max(10, cfg.gmres_restart);
+    const int base_restart = std::max(10, cfg.gmres_restart);
+    const int restart = (cfg.alpha_max >= 1e5 && nc <= 4096)
+        ? std::max(base_restart, std::min(max_gmres, 180))
+        : base_restart;
     const double adj_tol = (cfg.tol_adjoint > 0.0) ? cfg.tol_adjoint : 1e-12;
 
     std::vector<Scalar> rhs(ndof), rhs_scaled(ndof), v_phys(ndof), mu(ndof, Scalar(0));
@@ -644,7 +647,7 @@ inline bool solve_coupled_discrete_adjoint(
     std::unique_ptr<OptCprPreconditioner> cpr;
     if constexpr (!kIsComplexV<Scalar>) {
         if (nc >= 64) {
-            cpr = std::make_unique<OptCprPreconditioner>(j_eq, true);
+            cpr = std::make_unique<OptCprPreconditioner>(j_raw, j_eq, eq, true);
         }
     }
 

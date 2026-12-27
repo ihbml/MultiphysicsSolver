@@ -271,3 +271,53 @@ def test_pass2_helmholtz_gcmma_compat() -> None:
     assert np.all(np.isfinite(x_new))
     assert np.all(x_new >= alfa - 1e-12) and np.all(x_new <= beta + 1e-12)
     assert np.isfinite(f0_app) and np.all(np.isfinite(fi_app)) and np.isfinite(w_fac)
+
+
+def test_pass3_brinkman_1000cell_5000dof_diff_amg_cpr() -> None:
+    """Case B (20x10x5 = 1,000 cells / 5,000 DOFs): sharp 0/1 Brinkman + CHT with DiffFormAMG CPR."""
+    mesh, patches = _make_graded_3d_cht_duct(nx=20, ny=10, nz=5, skew_amp=0.05, wall_flux=500.0)
+    nc = mesh.num_cells
+    assert nc == 1000
+
+    gamma_bar = np.ones(nc, dtype=np.float64)
+    for c in range(nc):
+        cx, cy, _ = mesh.cell_centres[c]
+        if 0.30 <= cx <= 0.65 and cy <= 0.25:
+            gamma_bar[c] = 0.0
+
+    cfg = BrinkmanOptConfig(
+        rho=1.0,
+        mu=1.0e-2,
+        cp=1000.0,
+        k_fluid=0.6,
+        k_solid=400.0,
+        alpha_min=0.0,
+        alpha_max=1.0e7,
+        q_alpha=0.1,
+        q_k=0.1,
+        w_dp=1.0,
+        w_t_mean=1.0e-2,
+        tol_primal=1.0e-12,
+        tol_adjoint=1.0e-12,
+        max_newton_iters=40,
+        max_gmres_iters=400,
+        gmres_restart=60,
+        include_rhie_chow_d_gamma=1,
+        solve_adjoint=1,
+    )
+    u_io = np.zeros((nc, 3), dtype=np.float64)
+    p_io = np.zeros(nc, dtype=np.float64)
+    t_io = np.full(nc, cfg.t_ref, dtype=np.float64)
+    rep, grad = native_brinkman_eval(
+        mesh, patches, gamma_bar, cfg, u_io, p_io, t_io, solve_adjoint=True
+    )
+    print(
+        f"[1k alpha_max=1e7] p_ok={rep.primal_converged} p_res={rep.primal_res_rel:.3e} "
+        f"a_ok={rep.adjoint_converged} a_res={rep.adjoint_res_rel:.3e} "
+        f"newton={rep.newton_iters} gmres={rep.gmres_iters_total} ms={rep.elapsed_ms:.2f}"
+    )
+    assert rep.primal_converged == 1, f"1k cell primal failed: {rep}"
+    assert rep.primal_res_rel < 1.0e-11, f"1k cell p_res={rep.primal_res_rel}"
+    assert rep.adjoint_converged == 1, f"1k cell adjoint failed: {rep}"
+    assert rep.adjoint_res_rel < 1.0e-10, f"1k cell a_res={rep.adjoint_res_rel}"
+    assert grad is not None and np.all(np.isfinite(grad))
