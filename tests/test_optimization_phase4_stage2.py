@@ -305,7 +305,7 @@ def test_s3_differentiable_cad_dag_shape_mapping() -> None:
     )
     cfg = BrinkmanOptConfig(
         rho=1.0, mu=0.05, cp=1000.0, k_fluid=0.6, k_solid=12.0,
-        tol_primal=1e-12, tol_adjoint=1e-12, w_dp=1.0, t_ref=300.0,
+        tol_primal=1e-13, tol_adjoint=1e-13, w_dp=1.0, t_ref=300.0,
     )
     ev = ShapeMultiphysicsEvaluator(mesh, patches, cad_map, cfg)
     th0 = dag.get_parameter_vector()

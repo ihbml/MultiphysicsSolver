@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace cfd_solver::opt {
@@ -236,8 +238,8 @@ inline void assemble_block_jacobian_d1_fast(
     #pragma omp parallel for schedule(static) if (nc > 512)
     for (int c = 0; c < nc; ++c) {
         const Scalar g = gamma_bar[c];
-        alpha_c[c] = alpha_min + (alpha_max - alpha_min) * (q_alpha * (Scalar(1.0) - g) / (q_alpha + g));
-        k_c[c] = k_solid + (k_fluid - k_solid) * (g * (Scalar(1.0) + q_k) / (q_k + g));
+        alpha_c[c] = brinkman_ramp_alpha(g, alpha_min, alpha_max, q_alpha);
+        k_c[c] = brinkman_ramp_k(g, k_fluid, k_solid, q_k);
         const Vec3T<Scalar> uc(U[5 * c + 0], U[5 * c + 1], U[5 * c + 2]);
         Scalar a_diff{0}, a_conv{0};
         for (int k = mesh.cell_face_csr.offsets[c]; k < mesh.cell_face_csr.offsets[c + 1]; ++k) {
@@ -277,9 +279,9 @@ inline void assemble_block_jacobian_d1_fast(
                 const Scalar w_other = (c == c0) ? omb : beta;
 
                 const Scalar d0 = d_c[c0], d1 = d_c[c1];
-                const Scalar D_f = (d0 * d1) / (omb * d1 + beta * d0);
+                const Scalar D_f = Scalar(1.0) / (omb / d0 + beta / d1);
                 const Scalar k0 = k_c[c0], k1 = k_c[c1];
-                const Scalar k_f = (k0 * k1) / (omb * k1 + beta * k0);
+                const Scalar k_f = Scalar(1.0) / (omb / k0 + beta / k1);
 
                 const Vec3T<Scalar> u_bar(beta * U[5 * c0 + 0] + omb * U[5 * c1 + 0],
                                           beta * U[5 * c0 + 1] + omb * U[5 * c1 + 1],
@@ -369,9 +371,149 @@ inline void assemble_block_jacobian_d1_fast(
     }
 }
 
+// Cell-local Brinkman + theta + symmetry-preserving Ruiz + pow2 equilibration
+// for Phase 4 coupled 5x5 systems in [u, v, w, p, T] layout (pressure index 3).
+//   Primal:  (Dr * A * Dc) y  = Dr * (-R),      dU     = Dc * y
+//   Adjoint: (Dc * A^T * Dr) mu = Dc * (-dJ/dU), lambda = Dr * mu
+struct Block5Equilibration {
+    int n_cells = 0;
+    double theta = 1.0;
+    std::vector<double> Dr;
+    std::vector<double> Dc;
+
+    static double round_pow2(double x) noexcept {
+        if (!(x > 0.0) || !std::isfinite(x)) return 1.0;
+        const double clamped = std::clamp(x, 1e-18, 1e18);
+        return std::ldexp(1.0, static_cast<int>(std::lround(std::log2(clamped))));
+    }
+
+    template <typename Scalar>
+    void build(const OptMeshView<Scalar>& mesh,
+               const std::vector<Scalar>& U,
+               const Block5SparseCSR<Scalar>& j_csr,
+               const SolverOptBrinkmanConfigC& cfg) {
+        n_cells = j_csr.n_cells;
+        const int ndof = 5 * n_cells;
+        Dr.assign(ndof, 1.0);
+        Dc.assign(ndof, 1.0);
+
+        const double rho = std::max(std::abs(cfg.rho), 1e-30);
+        const double cp = std::abs(cfg.cp);
+        const double t_ref = std::abs(cfg.t_ref);
+
+        // Compute energy-to-momentum coupling scale theta from off-diagonal convection.
+        double theta_max = 1.0;
+        for (int c = 0; c < n_cells; ++c) {
+            const auto& diag = j_csr.val[j_csr.diag_ptr[c]];
+            const double aP = std::max(std::abs(to_real(diag[0 * 5 + 0])), 1e-30);
+            const double aT = std::max(std::abs(to_real(diag[4 * 5 + 4])), 1e-30);
+            const double inv_sqrt = 1.0 / std::sqrt(aP * aT);
+            const double Tc = std::max(std::abs(to_real(U[5 * c + 4])), std::max(t_ref, 1.0));
+            for (int k = mesh.cell_face_csr.offsets[c]; k < mesh.cell_face_csr.offsets[c + 1]; ++k) {
+                const int f = mesh.cell_face_csr.face_idx[k];
+                const double sf = std::abs(to_real(mesh.face_area[f]));
+                theta_max = std::max(theta_max, rho * cp * sf * Tc * inv_sqrt);
+            }
+        }
+        theta = std::clamp(theta_max, 1.0, 1e12);
+
+        // 1. Analytic cell-local Brinkman + thermal seed.
+        for (int c = 0; c < n_cells; ++c) {
+            const auto& diag = j_csr.val[j_csr.diag_ptr[c]];
+            const double aP = std::max(std::abs(to_real(diag[0 * 5 + 0])), 1e-30);
+            const double sP = std::max(std::abs(to_real(diag[3 * 5 + 3])), 1e-30);
+            const double aT = std::max(std::abs(to_real(diag[4 * 5 + 4])), 1e-30);
+            const double su = 1.0 / std::sqrt(aP);
+            const double sp = 1.0 / std::sqrt(sP);
+            const double sT = 1.0 / std::sqrt(aT);
+            Dr[5 * c + 0] = Dc[5 * c + 0] = su;
+            Dr[5 * c + 1] = Dc[5 * c + 1] = su;
+            Dr[5 * c + 2] = Dc[5 * c + 2] = su;
+            Dr[5 * c + 3] = sp / rho;
+            Dc[5 * c + 3] = sp;
+            Dr[5 * c + 4] = sT / theta;
+            Dc[5 * c + 4] = sT * theta;
+        }
+
+        // 2. Three symmetry-preserving Ruiz max-norm sweeps on |Dr * A * Dc|.
+        std::vector<double> r_max(ndof, 0.0), c_max(ndof, 0.0);
+        for (int sweep = 0; sweep < 3; ++sweep) {
+            std::fill(r_max.begin(), r_max.end(), 0.0);
+            std::fill(c_max.begin(), c_max.end(), 0.0);
+            for (int r = 0; r < n_cells; ++r) {
+                for (int p = j_csr.row_ptr[r]; p < j_csr.row_ptr[r + 1]; ++p) {
+                    const int col = j_csr.col_idx[p];
+                    const auto& B = j_csr.val[p];
+                    for (int i = 0; i < 5; ++i) {
+                        const int gi = 5 * r + i;
+                        const double dri = Dr[gi];
+                        for (int j = 0; j < 5; ++j) {
+                            const int gj = 5 * col + j;
+                            const double v = dri * std::abs(to_real(B[i * 5 + j])) * Dc[gj];
+                            if (v > r_max[gi]) r_max[gi] = v;
+                            if (v > c_max[gj]) c_max[gj] = v;
+                        }
+                    }
+                }
+            }
+            for (int i = 0; i < ndof; ++i) {
+                double ri = r_max[i];
+                double ki = c_max[i];
+                if (i % 5 == 3 && ri > 1e-30 && ki > 1e-30) {
+                    const double gm = std::sqrt(ri * ki);
+                    ri = gm;
+                    ki = gm;
+                }
+                if (ri > 1e-30) Dr[i] /= std::sqrt(ri);
+                if (ki > 1e-30) Dc[i] /= std::sqrt(ki);
+            }
+        }
+
+        // 3. Exact binary power-of-two rounding (zero mantissa perturbation).
+        for (int i = 0; i < ndof; ++i) {
+            Dr[i] = round_pow2(Dr[i]);
+            Dc[i] = round_pow2(Dc[i]);
+        }
+    }
+
+    template <typename Scalar>
+    void apply_to_bsr(const Block5SparseCSR<Scalar>& j_csr,
+                      Block5SparseCSR<Scalar>& j_eq) const {
+        if (j_eq.n_cells != j_csr.n_cells || j_eq.col_idx.size() != j_csr.col_idx.size()) {
+            j_eq.n_cells = j_csr.n_cells;
+            j_eq.row_ptr = j_csr.row_ptr;
+            j_eq.col_idx = j_csr.col_idx;
+            j_eq.diag_ptr = j_csr.diag_ptr;
+            j_eq.val.resize(j_csr.val.size());
+        }
+        const int nc = j_csr.n_cells;
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (nc > 512)
+        for (int r = 0; r < nc; ++r) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                for (int p = j_csr.row_ptr[r]; p < j_csr.row_ptr[r + 1]; ++p) {
+                    const int col = j_csr.col_idx[p];
+                    const auto& B = j_csr.val[p];
+                    auto& E = j_eq.val[p];
+                    for (int i = 0; i < 5; ++i) {
+                        const double dri = Dr[5 * r + i];
+                        for (int j = 0; j < 5; ++j) {
+                            E[i * 5 + j] = scale_real(dri * Dc[5 * col + j], B[i * 5 + j]);
+                        }
+                    }
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) throw std::runtime_error("Block5Equilibration::apply_to_bsr failed");
+    }
+};
+
 // Two-Stage CPR Preconditioner for Phase 4 coupled 5x5 Brinkman-CHT systems (double):
-// Stage 1: Global FP32-AMG V-cycles on scalar pressure (3,3) and energy (4,4) M-matrices.
-// Stage 2: Exact D1 defect update + coupled 5x5 Block-ILU(0) local smoothing.
+// Designed to wrap the equilibrated matrix j_eq = Dr * A * Dc so Stage-1 FP32-AMG
+// always sees O(1) diagonal entries even at Da = 1e-7 (alpha_max = 1e9).
 class OptCprPreconditioner {
     const Block5SparseCSR<double>* j_csr_ = nullptr;
     int nc_ = 0;

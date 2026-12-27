@@ -106,6 +106,33 @@ inline Scalar cs_smooth_abs(const Scalar& x, double eps) {
     return cs_sqrt(x * x + Scalar(eps * eps));
 }
 
+// Multiply a holomorphic scalar by a real weight without invoking complex-complex mul.
+inline double scale_real(double w, double x) noexcept { return w * x; }
+inline std::complex<double> scale_real(double w, const std::complex<double>& x) noexcept {
+    return {w * x.real(), w * x.imag()};
+}
+template <typename B>
+inline OptDual<B> scale_real(double w, const OptDual<B>& x) noexcept {
+    return {scale_real(w, x.v), scale_real(w, x.d)};
+}
+
+// Complement-form RAMP conductivity (avoids catastrophic cancellation as g -> 1 for high k_s/k_f).
+template <typename Scalar>
+inline Scalar brinkman_ramp_k(const Scalar& g,
+                              const Scalar& k_fluid,
+                              const Scalar& k_solid,
+                              const Scalar& q_k) noexcept {
+    return k_fluid + (k_solid - k_fluid) * (q_k * (Scalar(1.0) - g) / (q_k + g));
+}
+
+template <typename Scalar>
+inline Scalar brinkman_ramp_alpha(const Scalar& g,
+                                  const Scalar& alpha_min,
+                                  const Scalar& alpha_max,
+                                  const Scalar& q_alpha) noexcept {
+    return alpha_min + (alpha_max - alpha_min) * (q_alpha * (Scalar(1.0) - g) / (q_alpha + g));
+}
+
 template <typename Scalar>
 struct Vec3T {
     Scalar x{0};
@@ -326,9 +353,17 @@ struct OptMeshView {
                 const Scalar pk = (cell_wls_csr.is_bface[k] != 0) ? b_phi[id] : phi[id];
                 const Scalar dp = pk - pc;
                 const Vec3T<Scalar>& wk = wls_weights[k];
-                g.x += wk.x * dp;
-                g.y += wk.y * dp;
-                g.z += wk.z * dp;
+                if constexpr (std::is_same_v<Scalar, double> ||
+                              std::is_same_v<Scalar, OptDual<double>>) {
+                    g.x += scale_real(to_real(wk.x), dp);
+                    g.y += scale_real(to_real(wk.y), dp);
+                    g.z += scale_real(to_real(wk.z), dp);
+                } else {
+                    // Preserve geometry derivatives carried by complex<double> (shape CS) and OptSpAD.
+                    g.x += wk.x * dp;
+                    g.y += wk.y * dp;
+                    g.z += wk.z * dp;
+                }
             }
             grad_out[c] = g;
         }
@@ -606,8 +641,8 @@ inline void eval_coupled_residual_ws(
         u_c[c] = U[5 * c + 0]; v_c[c] = U[5 * c + 1]; w_c[c] = U[5 * c + 2];
         p_c[c] = U[5 * c + 3]; T_c[c] = U[5 * c + 4];
         const Scalar g = gamma_bar[c];
-        alpha_c[c] = alpha_min + (alpha_max - alpha_min) * (q_alpha * (Scalar(1.0) - g) / (q_alpha + g));
-        k_c[c] = k_solid + (k_fluid - k_solid) * (g * (Scalar(1.0) + q_k) / (q_k + g));
+        alpha_c[c] = brinkman_ramp_alpha(g, alpha_min, alpha_max, q_alpha);
+        k_c[c] = brinkman_ramp_k(g, k_fluid, k_solid, q_k);
         qv_c[c] = qv_solid + (qv_fluid - qv_solid) * g;
     }
 
@@ -668,10 +703,11 @@ inline void eval_coupled_residual_ws(
         const Scalar E_over_d = mesh.face_e_over_d[f];
 
         // beta = (1 - frac) = L_1/d, omb = frac = L_0/d => 1/k_f = omb/k0 + beta/k1
+        // Reciprocal form avoids d0*d1 / den underflow/cancellation over 9+ Brinkman decades.
         const Scalar d0 = d_c[c0], d1 = d_c[c1];
-        const Scalar D_f = (d0 * d1) / (omb * d1 + beta * d0);
+        const Scalar D_f = Scalar(1.0) / (omb / d0 + beta / d1);
         const Scalar k0 = k_c[c0], k1 = k_c[c1];
-        const Scalar k_f = (k0 * k1) / (omb * k1 + beta * k0);
+        const Scalar k_f = Scalar(1.0) / (omb / k0 + beta / k1);
 
         const Vec3T<Scalar> u_bar(beta * u_c[c0] + omb * u_c[c1],
                                   beta * v_c[c0] + omb * v_c[c1],

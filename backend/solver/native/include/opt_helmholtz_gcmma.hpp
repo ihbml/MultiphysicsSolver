@@ -3,6 +3,7 @@
 #include "opt_discrete_adjoint.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <complex>
@@ -243,6 +244,136 @@ inline void apply_helmholtz_heaviside_adjoint(
         }
     }
     if (cg_iters_out) *cg_iters_out = iters;
+}
+
+// 3-field robust projection (Wang-Lazarov-Sigmund: eroded / intermediate / dilated)
+// and 6-stage Brinkman-CHT continuation schedule (no C-ABI changes).
+struct ThreeFieldProjectionConfig {
+    double r_filter = 0.0;
+    double beta = 1.0;
+    double eta_i = 0.5;
+    double delta_eta = 0.25;
+    double cg_tol = 1e-14;
+    int max_cg_iters = 0;
+};
+
+struct ThreeFieldProjectionResult {
+    std::vector<double> gamma_tilde;
+    std::vector<double> gamma_eroded;
+    std::vector<double> gamma_intermediate;
+    std::vector<double> gamma_dilated;
+    int cg_iters = 0;
+};
+
+inline void apply_three_field_projections(
+    const FvmHelmholtzOperator& op,
+    const std::vector<double>& x_in,
+    const int32_t* non_design_mask,
+    const ThreeFieldProjectionConfig& cfg,
+    ThreeFieldProjectionResult& out) {
+    const int n = op.n_cells;
+    std::vector<double> x_eff(n);
+    for (int i = 0; i < n; ++i) {
+        if (non_design_mask && non_design_mask[i] == 1) x_eff[i] = 1.0;
+        else if (non_design_mask && non_design_mask[i] == 2) x_eff[i] = 0.0;
+        else x_eff[i] = x_in[i];
+    }
+    out.cg_iters = 0;
+    if (cfg.r_filter > 0.0) {
+        const double tol = (cfg.cg_tol > 0.0) ? cfg.cg_tol : 1e-14;
+        out.cg_iters = op.forward(x_eff, out.gamma_tilde, tol, cfg.max_cg_iters);
+    } else {
+        out.gamma_tilde = x_eff;
+    }
+
+    const double eta_i = std::clamp(cfg.eta_i, 0.05, 0.95);
+    const double eta_e = std::clamp(eta_i + cfg.delta_eta, 0.05, 0.95);
+    const double eta_d = std::clamp(eta_i - cfg.delta_eta, 0.05, 0.95);
+    const bool use_h = (cfg.beta > 0.0);
+
+    out.gamma_eroded.resize(n);
+    out.gamma_intermediate.resize(n);
+    out.gamma_dilated.resize(n);
+    for (int i = 0; i < n; ++i) {
+        if (non_design_mask && non_design_mask[i] == 1) {
+            out.gamma_eroded[i] = out.gamma_intermediate[i] = out.gamma_dilated[i] = 1.0;
+        } else if (non_design_mask && non_design_mask[i] == 2) {
+            out.gamma_eroded[i] = out.gamma_intermediate[i] = out.gamma_dilated[i] = 0.0;
+        } else if (use_h) {
+            out.gamma_eroded[i] = heaviside_project(out.gamma_tilde[i], cfg.beta, eta_e);
+            out.gamma_intermediate[i] = heaviside_project(out.gamma_tilde[i], cfg.beta, eta_i);
+            out.gamma_dilated[i] = heaviside_project(out.gamma_tilde[i], cfg.beta, eta_d);
+        } else {
+            out.gamma_eroded[i] = out.gamma_intermediate[i] = out.gamma_dilated[i] = out.gamma_tilde[i];
+        }
+    }
+}
+
+inline void apply_three_field_projection_adjoint(
+    const FvmHelmholtzOperator& op,
+    const std::vector<double>& gamma_tilde,
+    const std::vector<double>& v_eroded,
+    const std::vector<double>& v_intermediate,
+    const std::vector<double>& v_dilated,
+    const int32_t* non_design_mask,
+    const ThreeFieldProjectionConfig& cfg,
+    std::vector<double>& dJ_dx,
+    int* cg_iters_out = nullptr) {
+    const int n = op.n_cells;
+    const double eta_i = std::clamp(cfg.eta_i, 0.05, 0.95);
+    const double eta_e = std::clamp(eta_i + cfg.delta_eta, 0.05, 0.95);
+    const double eta_d = std::clamp(eta_i - cfg.delta_eta, 0.05, 0.95);
+    const bool use_h = (cfg.beta > 0.0);
+
+    std::vector<double> dJ_dgt(n, 0.0);
+    for (int i = 0; i < n; ++i) {
+        if (non_design_mask && non_design_mask[i] != 0) continue;
+        const double dh_e = use_h ? heaviside_deriv(gamma_tilde[i], cfg.beta, eta_e) : 1.0;
+        const double dh_i = use_h ? heaviside_deriv(gamma_tilde[i], cfg.beta, eta_i) : 1.0;
+        const double dh_d = use_h ? heaviside_deriv(gamma_tilde[i], cfg.beta, eta_d) : 1.0;
+        double s = 0.0;
+        if (!v_eroded.empty()) s += v_eroded[i] * dh_e;
+        if (!v_intermediate.empty()) s += v_intermediate[i] * dh_i;
+        if (!v_dilated.empty()) s += v_dilated[i] * dh_d;
+        dJ_dgt[i] = s;
+    }
+    int iters = 0;
+    if (cfg.r_filter > 0.0) {
+        const double tol = (cfg.cg_tol > 0.0) ? cfg.cg_tol : 1e-14;
+        iters = op.adjoint(dJ_dgt, dJ_dx, tol, cfg.max_cg_iters);
+    } else {
+        dJ_dx = dJ_dgt;
+    }
+    if (non_design_mask) {
+        for (int i = 0; i < n; ++i) {
+            if (non_design_mask[i] != 0) dJ_dx[i] = 0.0;
+        }
+    }
+    if (cg_iters_out) *cg_iters_out = iters;
+}
+
+struct BrinkmanContinuationStage {
+    char label = 'A';
+    double darcy_number = 1e-3;
+    double q_alpha = 0.01;
+    double q_k = 1.0;
+    double beta = 1.0;
+    double move_limit = 0.20;
+};
+
+inline std::array<BrinkmanContinuationStage, 6> default_six_stage_continuation(
+    double r_filter,
+    double h_cell) {
+    const double beta_cap = std::max(
+        1.0, std::min(16.0, (h_cell > 0.0 && r_filter > 0.0) ? (2.0 * r_filter / h_cell) : 16.0));
+    return {{
+        {'A', 1e-3, 0.01, 1.0, std::min(1.0, beta_cap), 0.20},
+        {'B', 1e-4, 0.01, 1.0, std::min(2.0, beta_cap), 0.20},
+        {'C', 1e-5, 0.03, 0.3, std::min(4.0, beta_cap), 0.15},
+        {'D', 1e-6, 0.10, 0.1, std::min(4.0, beta_cap), 0.10},
+        {'E', 1e-7, 0.10, 0.1, std::min(8.0, beta_cap), 0.10},
+        {'F', 1e-7, 0.10, 0.1, beta_cap, 0.05},
+    }};
 }
 
 inline void dense_lu_solve(std::vector<double>& A, std::vector<double>& b, int N) {

@@ -58,9 +58,10 @@ inline bool is_converged_residual(const std::vector<Scalar>& r,
                                   double tol_real,
                                   double ref_real,
                                   double ref_imag) {
-    if (real_l2_norm(r) > tol_real * std::max(1.0, ref_real)) return false;
+    const double scale_r = (ref_real > 1e-300) ? ref_real : 1.0;
+    if (real_l2_norm(r) > tol_real * scale_r) return false;
     if constexpr (kIsComplexV<Scalar>) {
-        const double scale_i = std::max(ref_imag, 1e-30 * std::max(1.0, ref_real));
+        const double scale_i = std::max(ref_imag, 1e-30 * scale_r);
         if (imag_l2_norm(r) > tol_real * scale_i) return false;
     }
     return true;
@@ -176,8 +177,9 @@ inline bool gmres_solve(
             k_done = k + 1;
             const double est_r = std::abs(to_real(g[k + 1]));
             const double est_i = std::abs(to_imag(g[k + 1]));
-            const double scale_i = std::max(rhs_i, 1e-30 * std::max(1.0, rhs_r));
-            if (est_r <= rel_tol * std::max(1.0, rhs_r) &&
+            const double scale_r = (rhs_r > 1e-300) ? rhs_r : 1.0;
+            const double scale_i = std::max(rhs_i, 1e-30 * scale_r);
+            if (est_r <= rel_tol * scale_r &&
                 (!kIsComplexV<Scalar> || est_i <= rel_tol * scale_i)) {
                 break;
             }
@@ -234,11 +236,11 @@ struct PrimalSolveStats {
 };
 
 template <typename Scalar>
-inline bool solve_coupled_primal_single(
-    const OptMeshView<Scalar>& mesh,
-    const std::vector<Scalar>& gamma_bar,
+inline bool solve_coupled_primal_real_core(
+    const OptMeshView<double>& mesh,
+    const std::vector<double>& gamma_bar,
     const SolverOptBrinkmanConfigC& cfg,
-    std::vector<Scalar>& U,
+    std::vector<double>& U,
     PrimalSolveStats& stats) {
     const int nc = mesh.n_cells;
     const int ndof = 5 * nc;
@@ -247,139 +249,103 @@ inline bool solve_coupled_primal_single(
     const int restart = std::max(10, cfg.gmres_restart);
     const double tol = (cfg.tol_primal > 0.0) ? cfg.tol_primal : 1e-12;
 
-    std::vector<Scalar> R(ndof), dU(ndof), rhs_scaled(ndof), U_try(ndof), R_try(ndof), unscaled_v(ndof);
-    OptResidualWorkspace<Scalar> res_wk;
-    OptResidualWorkspace<OptDual<Scalar>> dual_wk;
-    std::vector<OptDual<Scalar>> dual_U(ndof), dual_R(ndof);
-    Block5SparseCSR<Scalar> j_prec;
-    const auto dmesh = mesh.template lift_dual<Scalar>();
-    std::vector<OptDual<Scalar>> dgamma(nc);
-    for (int c = 0; c < nc; ++c) dgamma[c] = OptDual<Scalar>(gamma_bar[c]);
+    std::vector<double> R(ndof), y_eq(ndof), dU(ndof), rhs_scaled(ndof), U_try(ndof), R_try(ndof), v_phys(ndof);
+    OptResidualWorkspace<double> res_wk;
+    OptResidualWorkspace<OptDual<double>> dual_wk;
+    std::vector<OptDual<double>> dual_U(ndof), dual_R(ndof);
+    Block5SparseCSR<double> j_raw, j_eq;
+    Block5Equilibration eq;
+    const auto dmesh = mesh.lift_dual<double>();
+    std::vector<OptDual<double>> dgamma(nc);
+    for (int c = 0; c < nc; ++c) dgamma[c] = OptDual<double>(gamma_bar[c]);
 
-    auto compute_scaled_norms = [&](const std::vector<Scalar>& vec,
-                                    double& r_flow, double& r_therm,
-                                    double& i_flow, double& i_therm) {
-        double rf = 0.0, rt = 0.0, imf = 0.0, imt = 0.0;
+    auto compute_scaled_norms = [&](const std::vector<double>& vec,
+                                    double& r_flow, double& r_therm) {
+        double rf = 0.0, rt = 0.0;
         for (int c = 0; c < nc; ++c) {
             for (int m = 0; m < 4; ++m) {
-                const double vr = to_real(vec[5 * c + m]);
+                const double vr = vec[5 * c + m];
                 rf += vr * vr;
-                if constexpr (kIsComplexV<Scalar>) {
-                    const double vi = to_imag(vec[5 * c + m]);
-                    imf += vi * vi;
-                }
             }
-            const double tr = to_real(vec[5 * c + 4]);
+            const double tr = vec[5 * c + 4];
             rt += tr * tr;
-            if constexpr (kIsComplexV<Scalar>) {
-                const double ti = to_imag(vec[5 * c + 4]);
-                imt += ti * ti;
-            }
         }
         r_flow = std::sqrt(rf);
         r_therm = std::sqrt(rt);
-        i_flow = std::sqrt(imf);
-        i_therm = std::sqrt(imt);
     };
 
     eval_coupled_residual_ws(mesh, U, gamma_bar, cfg, res_wk, R);
-    double r0_flow = 0.0, r0_therm = 0.0, i0_flow = 0.0, i0_therm = 0.0;
-    compute_scaled_norms(R, r0_flow, r0_therm, i0_flow, i0_therm);
+    double r0_flow = 0.0, r0_therm = 0.0;
+    compute_scaled_norms(R, r0_flow, r0_therm);
     const double flow_ref = std::max(1.0, r0_flow);
     const double therm_ref = std::max({1.0, r0_therm, std::abs(cfg.cp) * std::max(1.0, std::abs(cfg.t_ref))});
 
     for (int it = 0; it < max_newton; ++it) {
         if (it > 0) eval_coupled_residual_ws(mesh, U, gamma_bar, cfg, res_wk, R);
-        double r_flow = 0.0, r_therm = 0.0, i_flow = 0.0, i_therm = 0.0;
-        compute_scaled_norms(R, r_flow, r_therm, i_flow, i_therm);
-        const double r_imag = imag_l2_norm(R);
+        double r_flow = 0.0, r_therm = 0.0;
+        compute_scaled_norms(R, r_flow, r_therm);
         const double rel_max = std::max(r_flow / flow_ref, r_therm / therm_ref);
 
-        bool done = (rel_max < tol);
-        if constexpr (kIsComplexV<Scalar>) {
-            const double irel_f = i_flow / std::max(i0_flow, 1e-30 * flow_ref);
-            const double irel_t = i_therm / std::max(i0_therm, 1e-30 * therm_ref);
-            if (std::max(irel_f, irel_t) > std::max(1e-12, tol * 10.0)) done = false;
-        }
-        if (done) {
+        if (rel_max < tol) {
             stats.converged = true;
             stats.newton_iters += it;
             stats.rel_res = rel_max;
             return true;
         }
 
-        assemble_block_jacobian_d1_fast(mesh, U, gamma_bar, cfg, j_prec);
-        j_prec.factorize_ilu0();
-        const std::array<double, 5> inv_row_s = compute_component_row_scales(j_prec);
-        std::array<double, 5> row_s = {1.0, 1.0, 1.0, 1.0, 1.0};
-        for (int m = 0; m < 5; ++m) row_s[m] = 1.0 / inv_row_s[m];
+        assemble_block_jacobian_d1_fast(mesh, U, gamma_bar, cfg, j_raw);
+        eq.build(mesh, U, j_raw, cfg);
+        eq.apply_to_bsr(j_raw, j_eq);
+        j_eq.factorize_ilu0();
 
-        #pragma omp parallel for schedule(static) if (nc > 512)
-        for (int c = 0; c < nc; ++c) {
-            for (int m = 0; m < 5; ++m) {
-                rhs_scaled[5 * c + m] = -R[5 * c + m] * Scalar(inv_row_s[m]);
-            }
-        }
+        #pragma omp parallel for schedule(static) if (ndof > 4096)
+        for (int i = 0; i < ndof; ++i) rhs_scaled[i] = -eq.Dr[i] * R[i];
         const double r_scaled_norm = real_l2_norm(rhs_scaled);
-        dU.assign(ndof, Scalar(0));
+        y_eq.assign(ndof, 0.0);
 
-        auto matvec = [&](const std::vector<Scalar>& v, std::vector<Scalar>& y) {
-            eval_jvp_dual_ws(dmesh, U, dgamma, cfg, v, dual_U, dual_R, dual_wk, y);
-            #pragma omp parallel for schedule(static) if (nc > 512)
-            for (int c = 0; c < nc; ++c) {
-                for (int m = 0; m < 5; ++m) y[5 * c + m] *= Scalar(inv_row_s[m]);
-            }
+        auto matvec = [&](const std::vector<double>& v, std::vector<double>& y) {
+            #pragma omp parallel for schedule(static) if (ndof > 4096)
+            for (int i = 0; i < ndof; ++i) v_phys[i] = eq.Dc[i] * v[i];
+            eval_jvp_dual_ws(dmesh, U, dgamma, cfg, v_phys, dual_U, dual_R, dual_wk, y);
+            #pragma omp parallel for schedule(static) if (ndof > 4096)
+            for (int i = 0; i < ndof; ++i) y[i] *= eq.Dr[i];
         };
 
         std::unique_ptr<OptCprPreconditioner> cpr;
-        if constexpr (!kIsComplexV<Scalar>) {
-            // For small high-contrast Da <= 1e-6 meshes, pure FP64 Block-ILU(0) avoids
-            // FP32 AMG dynamic-range loss; large meshes (nc > 512) always use Two-Stage CPR.
-            if (nc >= 64 && !(nc <= 512 && cfg.alpha_max >= 5e5)) {
-                cpr = std::make_unique<OptCprPreconditioner>(j_prec, false);
-            }
+        if (nc >= 64) {
+            cpr = std::make_unique<OptCprPreconditioner>(j_eq, false);
         }
-        auto prec = [&](const std::vector<Scalar>& b, std::vector<Scalar>& x) {
-            #pragma omp parallel for schedule(static) if (nc > 512)
-            for (int c = 0; c < nc; ++c) {
-                for (int m = 0; m < 5; ++m) unscaled_v[5 * c + m] = b[5 * c + m] * Scalar(row_s[m]);
+        auto prec = [&](const std::vector<double>& b, std::vector<double>& x) {
+            if (cpr) {
+                cpr->apply(b, x);
+                return;
             }
-            if constexpr (!kIsComplexV<Scalar>) {
-                if (cpr) {
-                    cpr->apply(unscaled_v, x);
-                    return;
-                }
-            }
-            j_prec.apply_ilu0(unscaled_v, x);
+            j_eq.apply_ilu0(b, x);
         };
 
         int g_it = 0;
-        double lin_tol = 1e-13;
-        if constexpr (!kIsComplexV<Scalar>) {
-            // Inexact Newton (Eisenstat-Walker) for fast early steps + quadratic terminal convergence
-            lin_tol = std::clamp(0.05 * rel_max, tol * 0.05, 1e-2);
-        }
-        const bool g_ok = gmres_solve(ndof, matvec, prec, rhs_scaled, dU, lin_tol, max_gmres, restart, &g_it);
+        // Quadratic Eisenstat-Walker near the solution for lower GMRES iterations.
+        const double ew_tol = (rel_max < 1e-3) ? (0.01 * rel_max * rel_max) : (0.05 * rel_max);
+        const double lin_tol = std::clamp(ew_tol, tol * 0.01, 1e-2);
+        const bool g_ok = gmres_solve(ndof, matvec, prec, rhs_scaled, y_eq, lin_tol, max_gmres, restart, &g_it);
         stats.gmres_iters += g_it;
+
+        #pragma omp parallel for schedule(static) if (ndof > 4096)
+        for (int i = 0; i < ndof; ++i) dU[i] = eq.Dc[i] * y_eq[i];
 
         double step = 1.0;
         bool accepted = false;
         for (int ls = 0; ls < 10; ++ls) {
             #pragma omp parallel for schedule(static) if (ndof > 4096)
-            for (int i = 0; i < ndof; ++i) U_try[i] = U[i] + Scalar(step) * dU[i];
+            for (int i = 0; i < ndof; ++i) U_try[i] = U[i] + step * dU[i];
             eval_coupled_residual_ws(mesh, U_try, gamma_bar, cfg, res_wk, R_try);
             double rn_try_sq = 0.0;
-            for (int c = 0; c < nc; ++c) {
-                for (int m = 0; m < 5; ++m) {
-                    const double v = to_real(R_try[5 * c + m]) * inv_row_s[m];
-                    rn_try_sq += v * v;
-                }
+            for (int i = 0; i < ndof; ++i) {
+                const double v = eq.Dr[i] * R_try[i];
+                rn_try_sq += v * v;
             }
             const double rn_try = std::sqrt(rn_try_sq);
-            const double ri_try = imag_l2_norm(R_try);
-            if (std::isfinite(rn_try) &&
-                (rn_try < (1.0 - 1e-4 * step) * r_scaled_norm ||
-                 (kIsComplexV<Scalar> && rn_try <= std::max(r_scaled_norm * 1.05, 1e-12) && ri_try < r_imag))) {
+            if (std::isfinite(rn_try) && rn_try < (1.0 - 1e-4 * step) * r_scaled_norm) {
                 U.swap(U_try);
                 R.swap(R_try);
                 accepted = true;
@@ -388,28 +354,159 @@ inline bool solve_coupled_primal_single(
             step *= 0.5;
         }
         if (!accepted) {
-            if constexpr (!kIsComplexV<Scalar>) {
-                if (!g_ok) {
-                    stats.newton_iters += it + 1;
-                    stats.rel_res = rel_max;
-                    stats.converged = false;
-                    return false;
-                }
+            if (!g_ok) {
+                stats.newton_iters += it + 1;
+                stats.rel_res = rel_max;
+                stats.converged = false;
+                return false;
             }
             #pragma omp parallel for schedule(static) if (ndof > 4096)
-            for (int i = 0; i < ndof; ++i) U[i] += Scalar(0.25) * dU[i];
+            for (int i = 0; i < ndof; ++i) U[i] += 0.25 * dU[i];
             eval_coupled_residual_ws(mesh, U, gamma_bar, cfg, res_wk, R);
         }
     }
 
     eval_coupled_residual_ws(mesh, U, gamma_bar, cfg, res_wk, R);
-    double r_flow = 0.0, r_therm = 0.0, i_flow = 0.0, i_therm = 0.0;
-    compute_scaled_norms(R, r_flow, r_therm, i_flow, i_therm);
+    double r_flow = 0.0, r_therm = 0.0;
+    compute_scaled_norms(R, r_flow, r_therm);
     const double rel_final = std::max(r_flow / flow_ref, r_therm / therm_ref);
     stats.newton_iters += max_newton;
     stats.rel_res = rel_final;
     stats.converged = std::isfinite(rel_final) && (rel_final < std::max(tol * 10.0, 1e-10));
     return stats.converged;
+}
+
+template <typename Scalar>
+inline bool solve_coupled_primal_single(
+    const OptMeshView<Scalar>& mesh,
+    const std::vector<Scalar>& gamma_bar,
+    const SolverOptBrinkmanConfigC& cfg,
+    std::vector<Scalar>& U,
+    PrimalSolveStats& stats) {
+    if constexpr (!kIsComplexV<Scalar>) {
+        return solve_coupled_primal_real_core<double>(mesh, gamma_bar, cfg, U, stats);
+    } else {
+        // FP32-safe complex-step Real-Refinement:
+        // 1) Solve real primal U_r with equilibrated Two-Stage CPR.
+        // 2) Lift U_c = U_r + i*h*U_i, extract O(1) rhs_r = -Im(R(U_c, gamma_c))/h
+        //    so FP32-AMG never sees 1e-30 subnormals, and solve in pure double.
+        const int nc = mesh.n_cells;
+        const int ndof = 5 * nc;
+        const auto rmesh = mesh.template cast_scalar<double>();
+        std::vector<double> rgamma(nc), U_r(ndof);
+        for (int c = 0; c < nc; ++c) rgamma[c] = to_real(gamma_bar[c]);
+        for (int i = 0; i < ndof; ++i) U_r[i] = to_real(U[i]);
+
+        bool r_ok = solve_coupled_primal_real_core<double>(rmesh, rgamma, cfg, U_r, stats);
+        if (!r_ok && cfg.alpha_max > 1e4) {
+            std::vector<double> u_hom(ndof, 0.0);
+            for (int c = 0; c < nc; ++c) u_hom[5 * c + 4] = cfg.t_ref;
+            PrimalSolveStats hom_s{};
+            double a_cur = std::min(1e3, cfg.alpha_max);
+            bool hom_ok = true;
+            while (hom_ok) {
+                SolverOptBrinkmanConfigC sc = cfg;
+                sc.alpha_max = a_cur;
+                const bool is_final = (a_cur >= cfg.alpha_max * 0.999);
+                if (is_final) sc.alpha_max = cfg.alpha_max;
+                sc.tol_primal = is_final ? cfg.tol_primal : std::max(cfg.tol_primal, 1e-8);
+                PrimalSolveStats step_s{};
+                hom_ok = solve_coupled_primal_real_core<double>(rmesh, rgamma, sc, u_hom, step_s);
+                hom_s.newton_iters += step_s.newton_iters;
+                hom_s.gmres_iters += step_s.gmres_iters;
+                hom_s.rel_res = step_s.rel_res;
+                hom_s.converged = step_s.converged;
+                if (is_final) break;
+                a_cur = std::min(a_cur * 20.0, cfg.alpha_max);
+            }
+            if (hom_ok) {
+                U_r.swap(u_hom);
+                stats = hom_s;
+                r_ok = true;
+            }
+        }
+        if (!r_ok) {
+            for (int i = 0; i < ndof; ++i) U[i] = Scalar(U_r[i], 0.0);
+            return false;
+        }
+
+        // Probe imaginary residual directly so perturbations in gamma_bar, vertex
+        // coordinates (shape complex-step), or BCs are all normalized to O(1).
+        OptResidualWorkspace<Scalar> res_wk_c;
+        std::vector<Scalar> R_c(ndof);
+        for (int i = 0; i < ndof; ++i) U[i] = Scalar(U_r[i], 0.0);
+        eval_coupled_residual_ws(mesh, U, gamma_bar, cfg, res_wk_c, R_c);
+        double h_probe = 0.0;
+        for (int i = 0; i < ndof; ++i) {
+            h_probe = std::max(h_probe, std::abs(to_imag(R_c[i])));
+        }
+        if (!(h_probe > 0.0)) {
+            return true;
+        }
+
+        const int max_gmres = std::max(50, cfg.max_gmres_iters);
+        const int restart = std::max(10, cfg.gmres_restart);
+        const double lin_tol = std::min(cfg.tol_primal * 0.05, 1e-13);
+
+        Block5SparseCSR<double> j_raw, j_eq;
+        Block5Equilibration eq;
+        assemble_block_jacobian_d1_fast(rmesh, U_r, rgamma, cfg, j_raw);
+        eq.build(rmesh, U_r, j_raw, cfg);
+        eq.apply_to_bsr(j_raw, j_eq);
+        j_eq.factorize_ilu0();
+        std::unique_ptr<OptCprPreconditioner> cpr;
+        if (nc >= 64) {
+            cpr = std::make_unique<OptCprPreconditioner>(j_eq, false);
+        }
+
+        const auto dmesh_r = rmesh.lift_dual<double>();
+        std::vector<OptDual<double>> dgamma_r(nc);
+        for (int c = 0; c < nc; ++c) dgamma_r[c] = OptDual<double>(rgamma[c]);
+        OptResidualWorkspace<OptDual<double>> dual_wk;
+        std::vector<OptDual<double>> dual_U(ndof), dual_R(ndof);
+        std::vector<double> v_phys(ndof), rhs_eq(ndof), y_eq(ndof), U_i(ndof, 0.0);
+
+        auto matvec_r = [&](const std::vector<double>& v, std::vector<double>& y) {
+            #pragma omp parallel for schedule(static) if (ndof > 4096)
+            for (int i = 0; i < ndof; ++i) v_phys[i] = eq.Dc[i] * v[i];
+            eval_jvp_dual_ws(dmesh_r, U_r, dgamma_r, cfg, v_phys, dual_U, dual_R, dual_wk, y);
+            #pragma omp parallel for schedule(static) if (ndof > 4096)
+            for (int i = 0; i < ndof; ++i) y[i] *= eq.Dr[i];
+        };
+        auto prec_r = [&](const std::vector<double>& b, std::vector<double>& x) {
+            if (cpr) {
+                cpr->apply(b, x);
+                return;
+            }
+            j_eq.apply_ilu0(b, x);
+        };
+
+        double ref_rhs = 0.0;
+        bool tan_ok = true;
+        for (int ref = 0; ref < 3; ++ref) {
+            if (ref > 0) eval_coupled_residual_ws(mesh, U, gamma_bar, cfg, res_wk_c, R_c);
+            for (int i = 0; i < ndof; ++i) {
+                rhs_eq[i] = eq.Dr[i] * (-to_imag(R_c[i]) / h_probe);
+            }
+            const double rn = real_l2_norm(rhs_eq);
+            if (ref == 0) ref_rhs = std::max(rn, 1e-30);
+            if (ref > 0 && rn <= std::max(cfg.tol_primal, 1e-12) * ref_rhs) {
+                tan_ok = true;
+                break;
+            }
+            y_eq.assign(ndof, 0.0);
+            int g_it = 0;
+            tan_ok = gmres_solve(ndof, matvec_r, prec_r, rhs_eq, y_eq, lin_tol, max_gmres, restart, &g_it);
+            stats.gmres_iters += g_it;
+            for (int i = 0; i < ndof; ++i) {
+                U_i[i] += eq.Dc[i] * y_eq[i];
+                U[i] = Scalar(U_r[i], h_probe * U_i[i]);
+            }
+            if (!tan_ok) break;
+        }
+        stats.converged = r_ok && tan_ok;
+        return stats.converged;
+    }
 }
 
 template <typename Scalar>
