@@ -47,6 +47,15 @@ pub struct ProjectIntent {
     pub refinement_zones: Vec<ProjectRefinementZone>,
     pub field_presets: Vec<ProjectFieldPreset>,
     pub ui_theme: Option<String>,
+    pub cad_path: Option<String>,
+    pub case_dir: Option<String>,
+    pub solver_mode: Option<String>,
+    pub mpi_ranks: Option<u32>,
+    pub end_time: Option<f64>,
+    pub write_interval: Option<f64>,
+    pub target_residual: Option<f64>,
+    pub display_units: Option<[String; 3]>,
+    pub module_params: Vec<(String, String, String)>,
 }
 
 impl ProjectIntent {
@@ -54,12 +63,12 @@ impl ProjectIntent {
     pub fn to_toml_string(&self) -> String {
         let mut out = String::with_capacity(512);
         out.push_str("[project]\n");
+        if let Some(ref p) = self.cad_path { out.push_str(&format!("cad_path = \"{}\"\n", escape_toml_str(p))); }
+        if let Some(ref p) = self.case_dir { out.push_str(&format!("case_dir = \"{}\"\n", escape_toml_str(p))); }
         out.push_str(&format!("geometry_name = \"{}\"\n", escape_toml_str(&self.geometry_name)));
         out.push_str(&format!("import_unit = \"{}\"\n", escape_toml_str(&self.import_unit)));
         out.push_str(&format!("schema_version = {}\n", self.schema_version));
-        if let Some(ref th) = self.ui_theme {
-            out.push_str(&format!("ui_theme = \"{}\"\n", escape_toml_str(th)));
-        }
+        if let Some(ref th) = self.ui_theme { out.push_str(&format!("ui_theme = \"{}\"\n", escape_toml_str(th))); }
 
         out.push_str("\n[materials]\n");
         out.push_str(&format!("fluid_material = \"{}\"\n", escape_toml_str(&self.fluid_material)));
@@ -88,13 +97,29 @@ impl ProjectIntent {
             out.push_str(&format!("domain_mode = \"{}\"\n", escape_toml_str(&mesh.domain_mode)));
         }
 
+        if self.solver_mode.is_some() || self.mpi_ranks.is_some() || self.end_time.is_some()
+            || self.write_interval.is_some() || self.target_residual.is_some()
+        {
+            out.push_str("\n[solver]\n");
+            if let Some(v) = self.end_time { out.push_str(&format!("end_time = {}\n", fmt_f64(v))); }
+            if let Some(v) = self.mpi_ranks { out.push_str(&format!("mpi_ranks = {v}\n")); }
+            if let Some(ref v) = self.solver_mode { out.push_str(&format!("solver_mode = \"{}\"\n", escape_toml_str(v))); }
+            if let Some(v) = self.target_residual { out.push_str(&format!("target_residual = {}\n", fmt_f64(v))); }
+            if let Some(v) = self.write_interval { out.push_str(&format!("write_interval = {}\n", fmt_f64(v))); }
+        }
+
+        if let Some(ref du) = self.display_units {
+            out.push_str("\n[display]\n");
+            out.push_str(&format!("length = \"{}\"\n", escape_toml_str(&du[2])));
+            out.push_str(&format!("pressure = \"{}\"\n", escape_toml_str(&du[1])));
+            out.push_str(&format!("temp = \"{}\"\n", escape_toml_str(&du[0])));
+        }
+
         for zone in &self.refinement_zones {
             out.push_str("\n[[refinement_zones]]\n");
             out.push_str(&format!("level = {}\n", zone.level));
             out.push_str(&format!("radius_m = {}\n", fmt_f64(zone.radius_m)));
-            if let Some(sz) = zone.size_m {
-                out.push_str(&format!("size_m = {}\n", fmt_f64(sz)));
-            }
+            if let Some(sz) = zone.size_m { out.push_str(&format!("size_m = {}\n", fmt_f64(sz))); }
             out.push_str(&format!("target_patch = \"{}\"\n", escape_toml_str(&zone.target_patch)));
         }
 
@@ -113,6 +138,13 @@ impl ProjectIntent {
             out.push_str(&format!("id = \"{}\"\n", escape_toml_str(id)));
             out.push_str(&format!("variant = \"{}\"\n", escape_toml_str(variant)));
         }
+
+        for (key, module, val) in &self.module_params {
+            out.push_str("\n[[module_params]]\n");
+            out.push_str(&format!("key = \"{}\"\n", escape_toml_str(key)));
+            out.push_str(&format!("module = \"{}\"\n", escape_toml_str(module)));
+            out.push_str(&format!("val = \"{}\"\n", escape_toml_str(val)));
+        }
         out
     }
 
@@ -121,30 +153,23 @@ impl ProjectIntent {
         let mut p = PendingProject::default();
         let mut section = Section::None;
         let mut cur_mod: Option<(Option<String>, Option<String>)> = None;
+        let mut cur_param: Option<(Option<String>, Option<String>, Option<String>)> = None;
         let mut cur_zone: Option<PendingRefinementZone> = None;
         let mut cur_preset: Option<PendingFieldPreset> = None;
 
         for (idx, raw_line) in s.strip_prefix('\u{feff}').unwrap_or(s).lines().enumerate() {
             let line_no = idx + 1;
             let line = strip_inline_comment(raw_line).trim();
-            if line.is_empty() {
-                continue;
-            }
+            if line.is_empty() { continue; }
             if line.starts_with('[') {
-                if section == Section::Modules {
-                    flush_module(&mut cur_mod, &mut p.active_modules, line_no)?;
-                } else if section == Section::RefinementZones {
-                    flush_zone(&mut cur_zone, &mut p.refinement_zones, line_no)?;
-                } else if section == Section::FieldPresets {
-                    flush_field_preset(&mut cur_preset, &mut p.field_presets, line_no)?;
-                }
+                flush_active(section, &mut cur_mod, &mut cur_param, &mut cur_zone, &mut cur_preset, &mut p, line_no)?;
                 section = parse_section_header(line, &mut p, line_no)?;
-                if section == Section::Modules {
-                    cur_mod = Some((None, None));
-                } else if section == Section::RefinementZones {
-                    cur_zone = Some(PendingRefinementZone::default());
-                } else if section == Section::FieldPresets {
-                    cur_preset = Some(PendingFieldPreset::default());
+                match section {
+                    Section::Modules => cur_mod = Some((None, None)),
+                    Section::ModuleParams => cur_param = Some((None, None, None)),
+                    Section::RefinementZones => cur_zone = Some(PendingRefinementZone::default()),
+                    Section::FieldPresets => cur_preset = Some(PendingFieldPreset::default()),
+                    _ => {}
                 }
                 continue;
             }
@@ -152,6 +177,8 @@ impl ProjectIntent {
             match section {
                 Section::None => return Err(format!("line {line_no}: key '{key}' before any section header")),
                 Section::Project => match key {
+                    "cad_path" => set_once(&mut p.cad_path, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                    "case_dir" => set_once(&mut p.case_dir, parse_toml_str(val, line_no)?, section, key, line_no)?,
                     "geometry_name" => set_once(&mut p.geometry_name, parse_toml_str(val, line_no)?, section, key, line_no)?,
                     "import_unit" => set_once(&mut p.import_unit, parse_toml_str(val, line_no)?, section, key, line_no)?,
                     "schema_version" => set_once(&mut p.schema_version, parse_u32(val, line_no)?, section, key, line_no)?,
@@ -182,22 +209,32 @@ impl ProjectIntent {
                     "domain_mode" => set_once(&mut p.mesh.domain_mode, parse_toml_str(val, line_no)?, section, key, line_no)?,
                     _ => return Err(format!("line {line_no}: unknown key '{key}' in [mesh]")),
                 },
+                Section::Solver => match key {
+                    "end_time" => set_once(&mut p.end_time, parse_f64(val, line_no)?, section, key, line_no)?,
+                    "mpi_ranks" => set_once(&mut p.mpi_ranks, parse_u32(val, line_no)?, section, key, line_no)?,
+                    "solver_mode" => set_once(&mut p.solver_mode, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                    "target_residual" => set_once(&mut p.target_residual, parse_f64(val, line_no)?, section, key, line_no)?,
+                    "write_interval" => set_once(&mut p.write_interval, parse_f64(val, line_no)?, section, key, line_no)?,
+                    _ => return Err(format!("line {line_no}: unknown key '{key}' in [solver]")),
+                },
+                Section::Display => match key {
+                    "length" => set_once(&mut p.disp_length, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                    "pressure" => set_once(&mut p.disp_pressure, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                    "temp" => set_once(&mut p.disp_temp, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                    _ => return Err(format!("line {line_no}: unknown key '{key}' in [display]")),
+                },
                 Section::RefinementZones => {
-                    let Some(zone) = cur_zone.as_mut() else {
-                        return Err(format!("line {line_no}: internal refinement_zones parser state error"));
-                    };
+                    let z = cur_zone.as_mut().ok_or_else(|| format!("line {line_no}: internal refinement_zones parser error"))?;
                     match key {
-                        "level" => set_once(&mut zone.level, parse_u32(val, line_no)?, section, key, line_no)?,
-                        "radius_m" => set_once(&mut zone.radius_m, parse_f64(val, line_no)?, section, key, line_no)?,
-                        "size_m" => set_once(&mut zone.size_m, parse_f64(val, line_no)?, section, key, line_no)?,
-                        "target_patch" => set_once(&mut zone.target_patch, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                        "level" => set_once(&mut z.level, parse_u32(val, line_no)?, section, key, line_no)?,
+                        "radius_m" => set_once(&mut z.radius_m, parse_f64(val, line_no)?, section, key, line_no)?,
+                        "size_m" => set_once(&mut z.size_m, parse_f64(val, line_no)?, section, key, line_no)?,
+                        "target_patch" => set_once(&mut z.target_patch, parse_toml_str(val, line_no)?, section, key, line_no)?,
                         _ => return Err(format!("line {line_no}: unknown key '{key}' in [[refinement_zones]]")),
                     }
                 }
                 Section::FieldPresets => {
-                    let Some(fp) = cur_preset.as_mut() else {
-                        return Err(format!("line {line_no}: internal field_presets parser state error"));
-                    };
+                    let fp = cur_preset.as_mut().ok_or_else(|| format!("line {line_no}: internal field_presets parser error"))?;
                     match key {
                         "colormap" => set_once(&mut fp.colormap, parse_toml_str(val, line_no)?, section, key, line_no)?,
                         "discrete_bands" => set_once(&mut fp.discrete_bands, parse_u32(val, line_no)?, section, key, line_no)?,
@@ -209,24 +246,25 @@ impl ProjectIntent {
                     }
                 }
                 Section::Modules => {
-                    let Some((id_slot, var_slot)) = cur_mod.as_mut() else {
-                        return Err(format!("line {line_no}: internal module parser state error"));
-                    };
+                    let (id_slot, var_slot) = cur_mod.as_mut().ok_or_else(|| format!("line {line_no}: internal module parser error"))?;
                     match key {
                         "id" => set_once(id_slot, parse_toml_str(val, line_no)?, section, key, line_no)?,
                         "variant" => set_once(var_slot, parse_toml_str(val, line_no)?, section, key, line_no)?,
                         _ => return Err(format!("line {line_no}: unknown key '{key}' in [[modules]]")),
                     }
                 }
+                Section::ModuleParams => {
+                    let (k, m, v) = cur_param.as_mut().ok_or_else(|| format!("line {line_no}: internal module_params parser error"))?;
+                    match key {
+                        "key" => set_once(k, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                        "module" => set_once(m, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                        "val" => set_once(v, parse_toml_str(val, line_no)?, section, key, line_no)?,
+                        _ => return Err(format!("line {line_no}: unknown key '{key}' in [[module_params]]")),
+                    }
+                }
             }
         }
-        if section == Section::Modules {
-            flush_module(&mut cur_mod, &mut p.active_modules, s.lines().count().max(1))?;
-        } else if section == Section::RefinementZones {
-            flush_zone(&mut cur_zone, &mut p.refinement_zones, s.lines().count().max(1))?;
-        } else if section == Section::FieldPresets {
-            flush_field_preset(&mut cur_preset, &mut p.field_presets, s.lines().count().max(1))?;
-        }
+        flush_active(section, &mut cur_mod, &mut cur_param, &mut cur_zone, &mut cur_preset, &mut p, s.lines().count().max(1))?;
         p.finish()
     }
 
@@ -246,42 +284,22 @@ impl ProjectIntent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section {
-    None,
-    Project,
-    Materials,
-    Coupling,
-    Domain,
-    Mesh,
-    RefinementZones,
-    FieldPresets,
-    Modules,
-}
+enum Section { None, Project, Materials, Coupling, Domain, Mesh, Solver, Display, RefinementZones, FieldPresets, Modules, ModuleParams }
 
 impl Section {
     fn name(self) -> &'static str {
         match self {
-            Self::None => "<root>",
-            Self::Project => "[project]",
-            Self::Materials => "[materials]",
-            Self::Coupling => "[coupling]",
-            Self::Domain => "[domain]",
-            Self::Mesh => "[mesh]",
-            Self::RefinementZones => "[[refinement_zones]]",
-            Self::FieldPresets => "[[field_presets]]",
-            Self::Modules => "[[modules]]",
+            Self::None => "<root>", Self::Project => "[project]", Self::Materials => "[materials]",
+            Self::Coupling => "[coupling]", Self::Domain => "[domain]", Self::Mesh => "[mesh]",
+            Self::Solver => "[solver]", Self::Display => "[display]",
+            Self::RefinementZones => "[[refinement_zones]]", Self::FieldPresets => "[[field_presets]]",
+            Self::Modules => "[[modules]]", Self::ModuleParams => "[[module_params]]",
         }
     }
 }
 
 #[derive(Default)]
-struct PendingMeshConfig {
-    base_cell_mm: Option<f64>,
-    domain_mode: Option<String>,
-    bl_layers: Option<u32>,
-    bl_growth_ratio: Option<f64>,
-    bl_first_layer_um: Option<f64>,
-}
+struct PendingMeshConfig { base_cell_mm: Option<f64>, domain_mode: Option<String>, bl_layers: Option<u32>, bl_growth_ratio: Option<f64>, bl_first_layer_um: Option<f64> }
 
 impl PendingMeshConfig {
     fn finish(self) -> Result<ProjectMeshConfig, String> {
@@ -296,50 +314,38 @@ impl PendingMeshConfig {
 }
 
 #[derive(Default)]
-struct PendingRefinementZone {
-    target_patch: Option<String>,
-    level: Option<u32>,
-    radius_m: Option<f64>,
-    size_m: Option<f64>,
-}
+struct PendingRefinementZone { target_patch: Option<String>, level: Option<u32>, radius_m: Option<f64>, size_m: Option<f64> }
 
 #[derive(Default)]
-struct PendingFieldPreset {
-    field: Option<String>,
-    colormap: Option<String>,
-    discrete_bands: Option<u32>,
-    reverse_lut: Option<bool>,
-    log_scale: Option<bool>,
-    zero_lock: Option<bool>,
-}
+struct PendingFieldPreset { field: Option<String>, colormap: Option<String>, discrete_bands: Option<u32>, reverse_lut: Option<bool>, log_scale: Option<bool>, zero_lock: Option<bool> }
 
 #[derive(Default)]
 struct PendingProject {
-    seen_project: bool,
-    seen_materials: bool,
-    seen_coupling: bool,
-    seen_domain: bool,
-    seen_mesh: bool,
-    schema_version: Option<u32>,
-    geometry_name: Option<String>,
-    import_unit: Option<String>,
-    ui_theme: Option<String>,
-    fluid_material: Option<String>,
-    solid_material: Option<String>,
-    active_modules: Vec<(String, String)>,
-    cht_scheme: Option<String>,
-    cht_r_contact: Option<f64>,
-    spatial_rules_count: Option<usize>,
-    farfield_multipliers: Option<[f32; 3]>,
-    mrf_rpm: Option<f64>,
+    seen_project: bool, seen_materials: bool, seen_coupling: bool, seen_domain: bool,
+    seen_mesh: bool, seen_solver: bool, seen_display: bool,
+    schema_version: Option<u32>, geometry_name: Option<String>, import_unit: Option<String>,
+    ui_theme: Option<String>, cad_path: Option<String>, case_dir: Option<String>,
+    fluid_material: Option<String>, solid_material: Option<String>,
+    active_modules: Vec<(String, String)>, module_params: Vec<(String, String, String)>,
+    cht_scheme: Option<String>, cht_r_contact: Option<f64>, spatial_rules_count: Option<usize>,
+    farfield_multipliers: Option<[f32; 3]>, mrf_rpm: Option<f64>,
     mesh: PendingMeshConfig,
-    refinement_zones: Vec<ProjectRefinementZone>,
-    field_presets: Vec<ProjectFieldPreset>,
+    solver_mode: Option<String>, mpi_ranks: Option<u32>, end_time: Option<f64>,
+    write_interval: Option<f64>, target_residual: Option<f64>,
+    disp_temp: Option<String>, disp_pressure: Option<String>, disp_length: Option<String>,
+    refinement_zones: Vec<ProjectRefinementZone>, field_presets: Vec<ProjectFieldPreset>,
 }
 
 impl PendingProject {
     fn finish(self) -> Result<ProjectIntent, String> {
         let mesh = if self.seen_mesh { Some(self.mesh.finish()?) } else { None };
+        let display_units = if self.seen_display {
+            Some([
+                self.disp_temp.ok_or("missing required key [display].temp")?,
+                self.disp_pressure.ok_or("missing required key [display].pressure")?,
+                self.disp_length.ok_or("missing required key [display].length")?,
+            ])
+        } else { None };
         Ok(ProjectIntent {
             schema_version: self.schema_version.ok_or("missing required key [project].schema_version")?,
             geometry_name: self.geometry_name.ok_or("missing required key [project].geometry_name")?,
@@ -352,10 +358,11 @@ impl PendingProject {
             spatial_rules_count: self.spatial_rules_count.ok_or("missing required key [domain].spatial_rules_count")?,
             farfield_multipliers: self.farfield_multipliers.ok_or("missing required key [domain].farfield_multipliers")?,
             mrf_rpm: self.mrf_rpm.ok_or("missing required key [domain].mrf_rpm")?,
-            mesh,
-            refinement_zones: self.refinement_zones,
-            field_presets: self.field_presets,
-            ui_theme: self.ui_theme,
+            mesh, refinement_zones: self.refinement_zones, field_presets: self.field_presets,
+            ui_theme: self.ui_theme, cad_path: self.cad_path, case_dir: self.case_dir,
+            solver_mode: self.solver_mode, mpi_ranks: self.mpi_ranks, end_time: self.end_time,
+            write_interval: self.write_interval, target_residual: self.target_residual,
+            display_units, module_params: self.module_params,
         })
     }
 }
@@ -367,12 +374,44 @@ fn parse_section_header(line: &str, p: &mut PendingProject, line_no: usize) -> R
         "[coupling]" => { mark_unique(&mut p.seen_coupling, line, line_no)?; Section::Coupling }
         "[domain]" => { mark_unique(&mut p.seen_domain, line, line_no)?; Section::Domain }
         "[mesh]" => { mark_unique(&mut p.seen_mesh, line, line_no)?; Section::Mesh }
+        "[solver]" => { mark_unique(&mut p.seen_solver, line, line_no)?; Section::Solver }
+        "[display]" => { mark_unique(&mut p.seen_display, line, line_no)?; Section::Display }
         "[[refinement_zones]]" => Section::RefinementZones,
         "[[field_presets]]" => Section::FieldPresets,
         "[[modules]]" => Section::Modules,
+        "[[module_params]]" => Section::ModuleParams,
         _ => return Err(format!("line {line_no}: unknown or malformed section '{line}'")),
     };
     Ok(sec)
+}
+
+fn flush_active(
+    section: Section,
+    cur_mod: &mut Option<(Option<String>, Option<String>)>,
+    cur_param: &mut Option<(Option<String>, Option<String>, Option<String>)>,
+    cur_zone: &mut Option<PendingRefinementZone>,
+    cur_preset: &mut Option<PendingFieldPreset>,
+    p: &mut PendingProject,
+    line_no: usize,
+) -> Result<(), String> {
+    match section {
+        Section::Modules => flush_module(cur_mod, &mut p.active_modules, line_no),
+        Section::ModuleParams => flush_module_param(cur_param, &mut p.module_params, line_no),
+        Section::RefinementZones => flush_zone(cur_zone, &mut p.refinement_zones, line_no),
+        Section::FieldPresets => flush_field_preset(cur_preset, &mut p.field_presets, line_no),
+        _ => Ok(()),
+    }
+}
+
+fn flush_module_param(cur: &mut Option<(Option<String>, Option<String>, Option<String>)>, out: &mut Vec<(String, String, String)>, line_no: usize) -> Result<(), String> {
+    if let Some((k, m, v)) = cur.take() {
+        out.push((
+            k.ok_or_else(|| format!("line {line_no}: [[module_params]] entry missing 'key'"))?,
+            m.ok_or_else(|| format!("line {line_no}: [[module_params]] entry missing 'module'"))?,
+            v.ok_or_else(|| format!("line {line_no}: [[module_params]] entry missing 'val'"))?,
+        ));
+    }
+    Ok(())
 }
 
 fn mark_unique(flag: &mut bool, header: &str, line_no: usize) -> Result<(), String> {
@@ -568,10 +607,9 @@ mod tests {
             spatial_rules_count: 3,
             farfield_multipliers: [5.0_f32, 6.5_f32, 10.0_f32],
             mrf_rpm: 12000.0_f64,
-            mesh: None,
-            refinement_zones: Vec::new(),
-            field_presets: Vec::new(),
-            ui_theme: None,
+            mesh: None, refinement_zones: Vec::new(), field_presets: Vec::new(), ui_theme: None,
+            cad_path: None, case_dir: None, solver_mode: None, mpi_ranks: None, end_time: None,
+            write_interval: None, target_residual: None, display_units: None, module_params: Vec::new(),
         };
         let t1 = intent.to_toml_string();
         let parsed = ProjectIntent::from_toml_string(&t1).expect("valid TOML");
@@ -583,47 +621,25 @@ mod tests {
         assert!(t1.find("[domain]").unwrap() < t1.find("[[modules]]").unwrap());
         assert!(t1.contains("mrf_rpm = 12000.0"));
         assert!(t1.contains("farfield_multipliers = [5.0, 6.5, 10.0]"));
-        let err = ProjectIntent::from_toml_string("[project]\nimport_unit = \"mm\"\n");
-        assert!(err.is_err());
+        assert!(ProjectIntent::from_toml_string("[project]\nimport_unit = \"mm\"\n").is_err());
     }
 
     #[test]
     fn project_toml_v2_roundtrip_and_v1_backcompat() {
         let v2 = ProjectIntent {
-            schema_version: 2,
-            geometry_name: "duct_v2.stl".to_string(),
-            import_unit: "mm".to_string(),
-            fluid_material: "Air".to_string(),
-            solid_material: "Aluminum".to_string(),
+            schema_version: 2, geometry_name: "duct_v2.stl".to_string(), import_unit: "mm".to_string(),
+            fluid_material: "Air".to_string(), solid_material: "Aluminum".to_string(),
             active_modules: vec![("Viscous".to_string(), "k-omega SST".to_string())],
-            cht_scheme: "Monolithic".to_string(),
-            cht_r_contact: 0.0,
-            spatial_rules_count: 1,
-            farfield_multipliers: [3.0, 6.0, 2.5],
-            mrf_rpm: 0.0,
-            mesh: Some(ProjectMeshConfig {
-                base_cell_mm: 5.0,
-                domain_mode: "internal_fluid".to_string(),
-                bl_layers: 5,
-                bl_growth_ratio: 1.2,
-                bl_first_layer_um: 50.0,
-            }),
+            cht_scheme: "Monolithic".to_string(), cht_r_contact: 0.0, spatial_rules_count: 1,
+            farfield_multipliers: [3.0, 6.0, 2.5], mrf_rpm: 0.0,
+            mesh: Some(ProjectMeshConfig { base_cell_mm: 5.0, domain_mode: "internal_fluid".to_string(), bl_layers: 5, bl_growth_ratio: 1.2, bl_first_layer_um: 50.0 }),
             refinement_zones: vec![
-                ProjectRefinementZone {
-                    target_patch: "leading_edge".to_string(),
-                    level: 2,
-                    radius_m: 0.015,
-                    size_m: Some(0.00125),
-                },
-                ProjectRefinementZone {
-                    target_patch: "wake".to_string(),
-                    level: 1,
-                    radius_m: 0.05,
-                    size_m: None,
-                },
+                ProjectRefinementZone { target_patch: "leading_edge".to_string(), level: 2, radius_m: 0.015, size_m: Some(0.00125) },
+                ProjectRefinementZone { target_patch: "wake".to_string(), level: 1, radius_m: 0.05, size_m: None },
             ],
-            field_presets: Vec::new(),
-            ui_theme: None,
+            field_presets: Vec::new(), ui_theme: None,
+            cad_path: None, case_dir: None, solver_mode: None, mpi_ranks: None, end_time: None,
+            write_interval: None, target_residual: None, display_units: None, module_params: Vec::new(),
         };
         let toml_v2 = v2.to_toml_string();
         assert!(toml_v2.find("[domain]").unwrap() < toml_v2.find("[mesh]").unwrap());
@@ -633,61 +649,62 @@ mod tests {
         assert_eq!(parsed_v2, v2);
         assert_eq!(parsed_v2.to_toml_string(), toml_v2);
 
-        let v1_toml = "\
-[project]\n\
-geometry_name = \"legacy.stl\"\n\
-import_unit = \"m\"\n\
-schema_version = 1\n\
-\n\
-[materials]\n\
-fluid_material = \"Air\"\n\
-solid_material = \"Steel\"\n\
-\n\
-[coupling]\n\
-cht_r_contact = 0.0\n\
-cht_scheme = \"Segregated\"\n\
-\n\
-[domain]\n\
-farfield_multipliers = [2.0, 4.0, 2.0]\n\
-mrf_rpm = 0.0\n\
-spatial_rules_count = 0\n";
+        let v1_toml = "[project]\ngeometry_name = \"legacy.stl\"\nimport_unit = \"m\"\nschema_version = 1\n\n[materials]\nfluid_material = \"Air\"\nsolid_material = \"Steel\"\n\n[coupling]\ncht_r_contact = 0.0\ncht_scheme = \"Segregated\"\n\n[domain]\nfarfield_multipliers = [2.0, 4.0, 2.0]\nmrf_rpm = 0.0\nspatial_rules_count = 0\n";
         let parsed_v1 = ProjectIntent::from_toml_string(v1_toml).expect("parse v1 TOML");
         assert_eq!(parsed_v1.schema_version, 1);
-        assert!(parsed_v1.mesh.is_none());
-        assert!(parsed_v1.refinement_zones.is_empty());
-        assert!(parsed_v1.field_presets.is_empty());
+        assert!(parsed_v1.mesh.is_none() && parsed_v1.refinement_zones.is_empty() && parsed_v1.field_presets.is_empty());
+        assert!(parsed_v1.cad_path.is_none() && parsed_v1.solver_mode.is_none() && parsed_v1.display_units.is_none() && parsed_v1.module_params.is_empty());
     }
 
     #[test]
     fn project_toml_v3_field_presets_roundtrip() {
         let v3 = ProjectIntent {
-            schema_version: 3,
-            geometry_name: "blade_v3.step".to_string(),
-            import_unit: "mm".to_string(),
-            fluid_material: "Air".to_string(),
-            solid_material: "Inconel_718".to_string(),
+            schema_version: 3, geometry_name: "blade_v3.step".to_string(), import_unit: "mm".to_string(),
+            fluid_material: "Air".to_string(), solid_material: "Inconel_718".to_string(),
             active_modules: vec![("Energy".to_string(), "Coupled CHT".to_string())],
-            cht_scheme: "Robin-Robin".to_string(),
-            cht_r_contact: 1.0e-4,
-            spatial_rules_count: 2,
-            farfield_multipliers: [4.0, 8.0, 3.0],
-            mrf_rpm: 6000.0,
-            mesh: None,
-            refinement_zones: Vec::new(),
-            field_presets: vec![ProjectFieldPreset {
-                field: "Temperature".to_string(),
-                colormap: "Viridis".to_string(),
-                discrete_bands: 12,
-                reverse_lut: true,
-                log_scale: false,
-                zero_lock: false,
-            }],
+            cht_scheme: "Robin-Robin".to_string(), cht_r_contact: 1.0e-4, spatial_rules_count: 2,
+            farfield_multipliers: [4.0, 8.0, 3.0], mrf_rpm: 6000.0, mesh: None, refinement_zones: Vec::new(),
+            field_presets: vec![ProjectFieldPreset { field: "Temperature".to_string(), colormap: "Viridis".to_string(), discrete_bands: 12, reverse_lut: true, log_scale: false, zero_lock: false }],
             ui_theme: Some("t4".to_string()),
+            cad_path: None, case_dir: None, solver_mode: None, mpi_ranks: None, end_time: None,
+            write_interval: None, target_residual: None, display_units: None, module_params: Vec::new(),
         };
         let toml_v3 = v3.to_toml_string();
         assert!(toml_v3.contains("[[field_presets]]"));
         let parsed = ProjectIntent::from_toml_string(&toml_v3).expect("parse v3 TOML");
         assert_eq!(parsed, v3);
         assert_eq!(parsed.to_toml_string(), toml_v3);
+    }
+
+    #[test]
+    fn project_toml_v4_lossless_roundtrip() {
+        let v4 = ProjectIntent {
+            schema_version: 4, geometry_name: "nozzle_v4.step".to_string(), import_unit: "mm".to_string(),
+            fluid_material: "Air".to_string(), solid_material: "Inconel_718".to_string(),
+            active_modules: vec![("Flow".to_string(), "RANS".to_string()), ("Energy".to_string(), "CHT".to_string())],
+            cht_scheme: "Coupled".to_string(), cht_r_contact: 2.5e-5, spatial_rules_count: 4,
+            farfield_multipliers: [5.0, 7.0, 4.0], mrf_rpm: 1500.0,
+            mesh: Some(ProjectMeshConfig { base_cell_mm: 2.5, domain_mode: "external".to_string(), bl_layers: 8, bl_growth_ratio: 1.15, bl_first_layer_um: 25.0 }),
+            refinement_zones: vec![ProjectRefinementZone { target_patch: "throat".to_string(), level: 3, radius_m: 0.02, size_m: Some(0.0005) }],
+            field_presets: vec![ProjectFieldPreset { field: "Pressure".to_string(), colormap: "CoolWarm".to_string(), discrete_bands: 16, reverse_lut: false, log_scale: false, zero_lock: true }],
+            ui_theme: Some("t1".to_string()),
+            cad_path: Some("C:\\models\\nozzle_v4.step".to_string()),
+            case_dir: Some("C:\\cases\\nozzle_run1".to_string()),
+            solver_mode: Some("multiphysics".to_string()),
+            mpi_ranks: Some(8),
+            end_time: Some(250.0),
+            write_interval: Some(25.0),
+            target_residual: Some(1.0e-6),
+            display_units: Some(["C".to_string(), "kPa".to_string(), "mm".to_string()]),
+            module_params: vec![
+                ("turbulence_model".to_string(), "Flow".to_string(), "kOmegaSST".to_string()),
+                ("radiation".to_string(), "Energy".to_string(), "P1".to_string()),
+            ],
+        };
+        let toml_v4 = v4.to_toml_string();
+        assert!(toml_v4.contains("[solver]") && toml_v4.contains("[display]") && toml_v4.contains("[[module_params]]"));
+        let parsed = ProjectIntent::from_toml_string(&toml_v4).expect("parse v4 TOML");
+        assert_eq!(parsed, v4);
+        assert_eq!(parsed.to_toml_string(), toml_v4);
     }
 }

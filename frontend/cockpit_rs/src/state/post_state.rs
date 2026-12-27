@@ -213,6 +213,7 @@ pub struct PostState {
     pub insitu_slice_scalars: Vec<f32>,
     pub loaded_field_raw: Vec<f32>,
     pub loaded_field_name: String,
+    pub has_real_field: bool,
     pub probe_from_backend: bool,
     pub viz: PostVizState,
     pub splines: SplineProbeStore,
@@ -271,6 +272,7 @@ impl PostState {
             cell_vectors: Vec::new(), show_velocity_vectors: false,
             insitu_slice_points: Vec::new(), insitu_slice_scalars: Vec::new(),
             loaded_field_raw: Vec::new(), loaded_field_name: String::new(),
+            has_real_field: false,
             probe_from_backend: false,
             viz: PostVizState::from_surface_bounds(surf.aabb_min, surf.aabb_max),
             splines: SplineProbeStore::from_surface(surf),
@@ -299,8 +301,36 @@ impl PostState {
             self.min_val = lo;
             self.max_val = if (hi - lo).abs() < 1.0e-6_f32 { lo + 1.0_f32 } else { hi };
         }
+        self.has_real_field = false;
         self.rebuild_field_buffers(surf);
         self.viz.mark_all_dirty();
+    }
+
+    /// Stores a real backend-loaded field and protects its buffers from demo overwrite.
+    pub fn set_real_field(
+        &mut self,
+        field_name: String,
+        mapped_id: Option<ScalarFieldId>,
+        vert: Vec<f32>,
+        cell: Vec<f32>,
+        lo: f32,
+        hi: f32,
+    ) {
+        self.has_real_field = true;
+        self.loaded_field_name = field_name;
+        if let Some(id) = mapped_id {
+            self.active_field = id;
+        }
+        self.vertex_scalars = vert;
+        self.cell_scalars = cell;
+        self.min_val = lo;
+        self.max_val = if (hi - lo).abs() < 1.0e-6_f32 { lo + 1.0_f32 } else { hi };
+        self.auto_range = false;
+    }
+
+    /// Releases protection so subsequent rebuilds regenerate analytical demo fields.
+    pub fn clear_real_field(&mut self) {
+        self.has_real_field = false;
     }
 
     /// Applies a coordinated presentation look preset across scalar, volume, iso, and streamlines.
@@ -380,6 +410,7 @@ impl PostState {
                 self.auto_range = true;
             }
         }
+        self.has_real_field = false;
         self.rebuild_field_buffers(surf);
         self.viz.mark_all_dirty();
     }
@@ -395,6 +426,31 @@ impl PostState {
 
     /// Rebuilds per-vertex and per-triangle scalar buffers and refreshes `[min_val, max_val]`.
     pub fn rebuild_field_buffers(&mut self, surf: &SurfaceRenderData) {
+        if self.has_real_field && !self.vertex_scalars.is_empty() && !self.cell_scalars.is_empty() {
+            if self.auto_range {
+                let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+                for &val in &self.cell_scalars {
+                    if val.is_finite() {
+                        lo = lo.min(val);
+                        hi = hi.max(val);
+                    }
+                }
+                if !lo.is_finite() || !hi.is_finite() {
+                    lo = 0.0_f32;
+                    hi = 1.0_f32;
+                } else if (hi - lo).abs() < 1.0e-6_f32 {
+                    hi = lo + 1.0_f32;
+                }
+                self.min_val = lo;
+                self.max_val = hi;
+            }
+            if self.zero_lock {
+                let lim = self.min_val.abs().max(self.max_val.abs()).max(1.0e-6_f32);
+                self.min_val = -lim;
+                self.max_val = lim;
+            }
+            return;
+        }
         let n_verts = surf.positions_f64.len();
         let n_tris = surf.tri_group_id.len();
         self.vertex_scalars = Vec::with_capacity(n_verts);
@@ -685,5 +741,40 @@ mod tests {
         assert_eq!(detect_dominant_axis([0.0, 0.0, 0.0], [0.123, 0.129, 0.410]), 2);
         assert_eq!(detect_dominant_axis([0.0, 0.0, 0.0], [0.5, 0.1, 0.2]), 0);
         assert_eq!(detect_dominant_axis([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]), 1);
+    }
+
+    #[test]
+    fn rebuild_field_buffers_preserves_real_loaded_field() {
+        let surf = build_demo_turbine_blade();
+        let mut post = PostState::from_surface(&surf);
+        assert!(!post.has_real_field);
+
+        let vert = vec![410.0_f32; surf.positions_f64.len()];
+        let mut cell = vec![420.0_f32; surf.tri_group_id.len()];
+        cell[0] = 390.0_f32;
+        post.set_real_field("T".into(), Some(ScalarFieldId::Temperature), vert.clone(), cell.clone(), 390.0, 420.0);
+        assert!(post.has_real_field);
+        assert_eq!(post.loaded_field_name, "T");
+        assert!(!post.auto_range);
+
+        // With auto_range = false, range and buffers stay untouched.
+        post.min_val = 395.0;
+        post.max_val = 415.0;
+        post.rebuild_field_buffers(&surf);
+        assert_eq!(post.vertex_scalars, vert);
+        assert_eq!(post.cell_scalars, cell);
+        assert_eq!((post.min_val, post.max_val), (395.0, 415.0));
+
+        // With auto_range = true and zero_lock = true, range recomputes from cell_scalars without overwriting.
+        post.auto_range = true;
+        post.zero_lock = true;
+        post.rebuild_field_buffers(&surf);
+        assert_eq!(post.cell_scalars, cell);
+        assert!((post.min_val + 420.0).abs() < 1e-4 && (post.max_val - 420.0).abs() < 1e-4);
+
+        // Explicit preset switch clears real-field protection and restores demo values.
+        post.apply_field_preset(&surf, ScalarFieldId::Temperature);
+        assert!(!post.has_real_field);
+        assert!(post.max_val > 1072.0);
     }
 }

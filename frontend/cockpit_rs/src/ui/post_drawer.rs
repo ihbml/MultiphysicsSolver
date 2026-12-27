@@ -67,9 +67,28 @@ fn draw_field_card(
         let (mut d_hi, _) = units.si_to_display(unit_si, f64::from(state.post.max_val));
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Field: {} [{disp_unit}]", field.label())).strong().size(11.5_f32).color(t.text_primary));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (badge, col, tip) = if state.post.has_real_field {
+                    let name = if state.post.loaded_field_name.is_empty() {
+                        "Loaded or derived field"
+                    } else {
+                        state.post.loaded_field_name.as_str()
+                    };
+                    ("[Real]", t.ok_col, format!("Active real field: {name}"))
+                } else {
+                    ("[Demo]", t.warn_col, "Synthetic preview field".to_string())
+                };
+                ui.label(RichText::new(badge).monospace().size(9.5_f32).color(col))
+                    .on_hover_text(tip);
                 ui.label(RichText::new("Unlit").monospace().size(9.5_f32).color(t.text_muted));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let title = format!("Field: {} [{disp_unit}]", field.label());
+                    ui.add(
+                        egui::Label::new(RichText::new(&title).strong().size(11.5_f32).color(t.text_primary))
+                            .truncate(),
+                    )
+                    .on_hover_text(title);
+                });
             });
         });
 
@@ -103,7 +122,8 @@ fn draw_field_card(
                 } else if state.post.min_val >= state.post.max_val {
                     state.post.max_val = state.post.min_val + 1.0e-4_f32;
                 }
-                *field_dirty = true;
+                if !state.post.has_real_field { *field_dirty = true; }
+                *view_dirty = true;
             }
             ui.label(RichText::new("Max").size(10.0_f32).color(t.text_muted));
             if ui.add(egui::DragValue::new(&mut d_hi).speed(speed).max_decimals(3)).changed() {
@@ -116,7 +136,8 @@ fn draw_field_card(
                 } else if state.post.max_val <= state.post.min_val {
                     state.post.min_val = state.post.max_val - 1.0e-4_f32;
                 }
-                *field_dirty = true;
+                if !state.post.has_real_field { *field_dirty = true; }
+                *view_dirty = true;
             }
         });
 
@@ -124,7 +145,8 @@ fn draw_field_card(
             if matte_toggle(ui, state.post.auto_range, "Auto Range").clicked() {
                 state.post.auto_range = !state.post.auto_range;
                 state.post.rebuild_field_buffers(&state.surface);
-                *field_dirty = true;
+                if !state.post.has_real_field { *field_dirty = true; }
+                *view_dirty = true;
             }
             if matte_toggle(ui, state.post.zero_lock, "Zero-Lock").clicked() {
                 state.post.zero_lock = !state.post.zero_lock;
@@ -135,7 +157,8 @@ fn draw_field_card(
                     state.post.min_val = -lim;
                     state.post.max_val = lim;
                 }
-                *field_dirty = true;
+                if !state.post.has_real_field { *field_dirty = true; }
+                *view_dirty = true;
             }
         });
     });
@@ -194,7 +217,8 @@ fn draw_colormap_card(
             if ui.checkbox(&mut state.post.show_iso_lines, "Iso-Contour Lines").changed() { *view_dirty = true; }
             if ui.checkbox(&mut state.post.flat_per_cell, "Flat per Cell").changed() {
                 state.post.rebuild_field_buffers(&state.surface);
-                *field_dirty = true;
+                if !state.post.has_real_field { *field_dirty = true; }
+                *view_dirty = true;
             }
             if ui.checkbox(&mut state.post.oor_hatching, "OOR Hatching").changed() { *view_dirty = true; }
             if ui.checkbox(&mut state.post.inject_demo_nan, "Inject Demo NaN").changed() {

@@ -54,6 +54,7 @@ pub struct SolveState {
     pub shm_last_seq: u64,
     pub shm_fields: Vec<String>,
     pub shm_sim_time: f64,
+    pub is_demo_data: bool,
     pub residuals: Vec<ResidualPoint>,
     pub quality: MeshQualityMetrics,
 }
@@ -110,6 +111,7 @@ impl SolveState {
             shm_last_seq: 0,
             shm_fields: Vec::new(),
             shm_sim_time: 0.0_f64,
+            is_demo_data: true,
             residuals,
             quality,
         }
@@ -157,6 +159,16 @@ impl SolveState {
         self.quality.worst_cell_id = worst_cell_id;
         self.quality.worst_skew = worst_skew;
         self.quality.nan_count = nan_count;
+        self.is_demo_data = false;
+    }
+
+    /// Clears demo residuals and resets live counters before starting a real solver run.
+    pub fn clear_for_real_run(&mut self) {
+        self.residuals.clear();
+        self.iteration = 0;
+        self.mass_imbalance = 0.0_f64;
+        self.courant_max = 0.0_f64;
+        self.is_demo_data = false;
     }
 
     /// Advances the demo convergence history by one iteration when running and unpaused.
@@ -188,6 +200,7 @@ impl SolveState {
         self.iteration = iter;
         self.courant_max = courant_max;
         self.mass_imbalance = max_cont_err;
+        self.is_demo_data = false;
         let (prev_k, prev_omega) = self
             .residuals
             .last()

@@ -471,15 +471,17 @@ impl CockpitState {
                 self.show_right_panel = false;
                 self.show_flow_arrows = false;
                 self.shading = ShadingMode::UnlitScientific;
-                self.post.active_field = ScalarFieldId::Temperature;
-                self.post.colormap = ColormapId::Inferno;
-                self.post.flat_per_cell = false;
-                self.post.discrete_bands = 16;
+                if !self.post.has_real_field {
+                    self.post.active_field = ScalarFieldId::Temperature;
+                    self.post.colormap = ColormapId::Inferno;
+                    self.post.flat_per_cell = false;
+                    self.post.discrete_bands = 16;
+                    self.post.rebuild_field_buffers(&self.surface);
+                    self.sci_field_dirty = true;
+                }
                 self.post.section_plane.enabled = true;
                 self.post.line_probe.enabled = false;
-                self.post.rebuild_field_buffers(&self.surface);
                 self.sci_lut_dirty = true;
-                self.sci_field_dirty = true;
             }
             WorkspaceTab::Compare => {
                 self.show_graph_drawer = false;

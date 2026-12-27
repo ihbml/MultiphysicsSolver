@@ -146,14 +146,13 @@ pub fn apply_post_mode_preset(state: &mut CockpitState, camera: &mut CameraState
     state.viewport_dirty = true;
 }
 
-/// Synchronizes P1 section plane state from `PostState::section_plane` if UI mutated P1 directly.
+/// Synchronizes P1 section plane geometry from `PostState::section_plane` (preserving `show_contours` & `clip_surface`).
 pub fn sync_primary_plane_to_viz(state: &mut CockpitState) {
     let sp = &state.post.section_plane;
     let p0 = &mut state.post.viz.planes[0];
     p0.enabled = sp.enabled;
     p0.origin = sp.origin;
     p0.normal = sp.normal;
-    p0.show_contours = state.post.show_iso_lines;
 }
 
 /// Advances the post-processing animation controller while `playing == true`.
@@ -495,6 +494,8 @@ pub fn resolve_sample_cad_path(rel_or_abs: &std::path::Path, repo_root: Option<&
         .join(rel_or_abs)
 }
 
+static IMPORT_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Dispatches `geometry.import` using `"m"` automatically for Siemens NX `.prt` files.
 pub fn dispatch_geometry_import(
     state: &mut CockpitState,
@@ -506,7 +507,8 @@ pub fn dispatch_geometry_import(
         state.last_status_msg = "Backend IPC not connected - cannot import CAD".into();
         return None;
     };
-    let tmp = std::env::temp_dir().join("cfdsolver_import_latest.cfdgeo01");
+    let seq = IMPORT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("cfdsolver_import_{}_{seq}.cfdgeo01", std::process::id()));
     let is_prt = resolved
         .extension()
         .and_then(|e| e.to_str())
@@ -546,15 +548,25 @@ pub fn build_sci_uniforms(state: &CockpitState, vp_width_px: u32) -> crate::rend
     if p.flat_per_cell { flags |= 1; }
     if p.show_iso_lines { flags |= 2; }
     if p.oor_hatching { flags |= 4; }
-    if p.section_plane.enabled { flags |= 8; }
+    if p.section_plane.enabled && p.viz.planes[0].clip_surface { flags |= 8; }
     if p.section_plane.cap_hatched { flags |= 16; }
+    let cmp_mode = state.compare.mode;
     let wipe_on = state.tab == WorkspaceTab::Compare
-        && state.compare.mode == crate::state::compare_state::CompareMode::Wipe;
+        && matches!(
+            cmp_mode,
+            crate::state::compare_state::CompareMode::Wipe
+                | crate::state::compare_state::CompareMode::Split
+        );
     if wipe_on { flags |= 32; }
     if state.compare.show_surface_lic { flags |= 64; }
     if matches!(state.tab, WorkspaceTab::Solve | WorkspaceTab::Meshing) { flags |= 128; }
     if p.viz.log_scale { flags |= 256; }
-    let wipe_x_px = (state.compare.wipe_pos * (vp_width_px as f32)).round().max(1.0) as u32;
+    let split_frac = if cmp_mode == crate::state::compare_state::CompareMode::Split {
+        0.5_f32
+    } else {
+        state.compare.wipe_pos
+    };
+    let wipe_x_px = (split_frac * (vp_width_px as f32)).round().max(1.0) as u32;
     let ext = (state.surface.aabb_max[1] - state.surface.aabb_min[1]).max(0.01) as f32;
     let rim_w = if p.section_plane.amber_rim { ext * 0.012_f32 } else { 0.0_f32 };
     let n = glam::Vec3::from(p.section_plane.normal).normalize_or(glam::Vec3::Y);

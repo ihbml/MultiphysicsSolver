@@ -3,9 +3,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::app_backend_payloads::{
-    build_mesh_generate_params, build_module_configs_json, build_rich_patches_json,
-    extract_module_params_json,
+    apply_cell_scalars_to_post, build_mesh_generate_params, build_module_configs_json,
+    build_rich_patches_json, extract_field_scalars, extract_module_params_json,
+    fluid_rho_nu,
 };
+pub(crate) use crate::app_backend_payloads::field_id_from_name;
 use crate::io::{
     foam_mesh_to_surface, load_materials_db, parse_cfdgeo01, parse_cfdfld01,
     parse_cfdmsh02, SurfaceRenderData,
@@ -15,7 +17,7 @@ use crate::render::colormaps::ColormapId;
 use crate::render::CameraState;
 use crate::state::backend_session::{BackendAction, SolverExecMode};
 use crate::state::solve_state::ResidualPoint;
-use crate::state::{BackendStatus, CockpitState, ShadingMode, WorkspaceTab};
+use crate::state::{BackendStatus, CockpitState, WorkspaceTab};
 
 fn map_module_name(module_id: &str) -> String {
     match module_id {
@@ -41,6 +43,8 @@ fn trigger_generate_case(state: &mut CockpitState, ipc: Option<&IpcClient>) {
         "delta_t": state.solve.dt_s,
         "write_interval": state.backend.write_interval,
         "mpi_ranks": state.backend.mpi_ranks,
+        "fluid_material": state.selected_fluid_material,
+        "solid_material": state.selected_solid_material,
         "patches": build_rich_patches_json(state),
         "active_modules": active_backend_modules(state),
         "module_configs": build_module_configs_json(state),
@@ -82,57 +86,6 @@ fn load_case_polymesh(case_dir: &Path, state: &mut CockpitState, camera: &mut Ca
             false
         }
     }
-}
-
-fn fluid_rho_nu(state: &CockpitState) -> (f64, f64) {
-    if let Some(m) = state.materials.iter().find(|m| m.name == state.selected_fluid_material) {
-        let rho = m.density.max(1e-6);
-        (rho, (m.viscosity.unwrap_or(1.825e-5).max(1e-12) / rho).max(1e-9))
-    } else {
-        (1.225, 1.5e-5)
-    }
-}
-
-fn extract_field_scalars(val: &serde_json::Value) -> Vec<f32> {
-    match val {
-        serde_json::Value::Array(items) => items
-            .iter()
-            .map(|e| match e {
-                serde_json::Value::Number(n) => n.as_f64().unwrap_or(f64::NAN) as f32,
-                serde_json::Value::Array(c) => c.iter().filter_map(|x| x.as_f64()).map(|x| x * x).sum::<f64>().sqrt() as f32,
-                _ => f32::NAN,
-            })
-            .collect(),
-        serde_json::Value::Number(n) => vec![n.as_f64().unwrap_or(f64::NAN) as f32],
-        _ => Vec::new(),
-    }
-}
-
-fn apply_cell_scalars_to_post(state: &mut CockpitState, cell_scalars: Vec<f32>, colormap: Option<ColormapId>, zero_lock: bool) {
-    let (n_verts, n_tris) = (state.surface.positions_f64.len(), cell_scalars.len().min(state.surface.indices.len() / 3));
-    let (mut vert_sum, mut vert_cnt) = (vec![0.0_f64; n_verts], vec![0u32; n_verts]);
-    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
-    for (t, &v) in cell_scalars.iter().enumerate() {
-        if v.is_finite() { lo = lo.min(v); hi = hi.max(v); }
-        if t < n_tris && v.is_finite() {
-            for k in 0..3 {
-                let vi = state.surface.indices[t * 3 + k] as usize;
-                if vi < n_verts { vert_sum[vi] += f64::from(v); vert_cnt[vi] += 1; }
-            }
-        }
-    }
-    let vertex_scalars = vert_sum.into_iter().zip(vert_cnt)
-        .map(|(s, c)| if c > 0 { (s / f64::from(c)) as f32 } else { 0.0_f32 }).collect();
-    if !lo.is_finite() || !hi.is_finite() { lo = 0.0; hi = 1.0; }
-    else if (hi - lo).abs() < 1.0e-6 { hi = lo + 1.0; }
-    if zero_lock { let lim = lo.abs().max(hi.abs()).max(1.0e-6); lo = -lim; hi = lim; }
-    if let Some(cmap) = colormap { state.post.colormap = cmap; }
-    state.post.min_val = lo; state.post.max_val = hi; state.post.auto_range = false;
-    state.post.zero_lock = zero_lock; state.post.flat_per_cell = true;
-    state.post.cell_scalars = cell_scalars; state.post.vertex_scalars = vertex_scalars;
-    state.shading = ShadingMode::UnlitScientific;
-    state.sci_lut_dirty = true; state.custom_field_upload_pending = true;
-    state.previz_dirty = true; state.viewport_dirty = true;
 }
 
 /// Drains and executes all queued `BackendAction` commands from the UI.
@@ -333,6 +286,9 @@ pub fn dispatch_backend_actions(
                     state.last_status_msg = format!("Solver job poll failed: {e}");
                 }
             },
+            a @ (BackendAction::ExportSet | BackendAction::ImportSet | BackendAction::ExportIp | BackendAction::InterpolateIp) => {
+                crate::app_project::dispatch_setup_ip_action(state, ipc, a);
+            }
         }
     }
 }
@@ -391,7 +347,7 @@ fn dispatch_start_solver(state: &mut CockpitState, ipc: Option<&IpcClient>) {
             "shm_publish_every": 5,
             "write_results": state.backend.solver_write_results,
             "shm_ring_name": state.solve.shm_ring_name,
-            "solver_config": { "max_iters": state.backend.solver_max_iters, "target_residual": state.solve.target_residual },
+            "solver_config": { "max_iters": state.backend.solver_max_iters, "tol_rel": state.solve.target_residual },
         }))
     } else {
         ipc.request_solver_start(&case_dir, &state.backend.recommended_solver, mode.ipc_str(), state.backend.mpi_ranks, mode == SolverExecMode::OpenFoamSubprocess)
@@ -472,7 +428,7 @@ pub fn handle_ipc_event(
         IpcEvent::GlobePreview(res) => {
             let msg = format!("GLOBE: Cl={:+.3} · Cd_p={:.4} · Cd_f={:.4} · Re={:.2e} ({:.1} ms)", res.cl_est, res.cd_p_est, res.cd_f_est, res.reynolds_num, res.elapsed_ms);
             if res.cp_surf.len() == state.surface.triangle_count() && !res.cp_surf.is_empty() {
-                apply_cell_scalars_to_post(state, res.cp_surf.iter().map(|&v| v as f32).collect(), Some(ColormapId::MorelandCoolWarm), true);
+                apply_cell_scalars_to_post(state, res.cp_surf.iter().map(|&v| v as f32).collect(), Some(ColormapId::MorelandCoolWarm), true, Some(("Cp".into(), Some(crate::state::post_state::ScalarFieldId::Cp))));
             }
             state.backend.last_globe_preview = Some(res);
             state.last_status_msg = msg;
@@ -522,6 +478,9 @@ pub fn handle_ipc_event(
             if let Some(ring) = res.shm_ring_name.clone() {
                 state.solve.shm_ring_name = ring;
                 state.backend.shm_connect_requested = true;
+            }
+            if matches!(res.status.as_str(), "started" | "running") {
+                state.solve.clear_for_real_run();
             }
             if let Some(iters) = res.iterations {
                 state.solve.iteration = iters;
@@ -594,7 +553,7 @@ pub fn handle_ipc_event(
             let n_tris = state.surface.triangle_count();
             let mapped = if vals.len() == 1 && n_tris > 0 {
                 vec![vals[0]; n_tris]
-            } else if state.surface.tri_cell_id.len() == n_tris && n_tris > 0 && !vals.is_empty() && state.surface.tri_cell_id.iter().all(|&c| (c as usize) < vals.len()) {
+            } else if state.surface.tri_cell_id.len() == n_tris && n_tris > 0 && !vals.is_empty() && (n_tris <= 1 || state.surface.tri_cell_id.iter().any(|&c| c != 0)) && state.surface.tri_cell_id.iter().all(|&c| (c as usize) < vals.len()) {
                 state.surface.tri_cell_id.iter().map(|&c| vals[c as usize]).collect()
             } else if vals.len() == n_tris {
                 vals
@@ -602,7 +561,7 @@ pub fn handle_ipc_event(
                 state.last_status_msg = format!("Loaded '{}' ({} entries) - incompatible with {} surface tris", res.name, vals.len(), n_tris);
                 return;
             };
-            apply_cell_scalars_to_post(state, mapped, None, false);
+            apply_cell_scalars_to_post(state, mapped, None, false, Some((res.name.clone(), field_id_from_name(&res.name))));
             let tag = if used_cfdfld01 { " [CFDFLD01]" } else { "" };
             state.last_status_msg = format!("Loaded field '{}'{tag} ({} · [{:.3e}, {:.3e}])", res.name, res.location, state.post.min_val, state.post.max_val);
         }
@@ -783,7 +742,18 @@ pub fn handle_ipc_event(
                 state.backend.active_opt_job_id = if done { None } else { Some(job.job_id) };
             }
         }
-        IpcEvent::RpcError { method, message } => state.last_status_msg = format!("IPC error in {method}: {message}"),
+        IpcEvent::SetupExported(r) => state.last_status_msg = format!("Exported setup ({} modules) -> {}", r.n_modules, r.path),
+        IpcEvent::SetupImported(r) => {
+            let warn = if r.warnings.is_empty() { String::new() } else { format!(" ({} warnings)", r.warnings.len()) };
+            state.last_status_msg = format!("Imported setup: {} modules [{}]{warn}", r.n_modules, r.status);
+            if let Some(ipc) = ipc { let _ = ipc.request_schema(); }
+        }
+        IpcEvent::IpExported(r) => state.last_status_msg = format!("Exported .ip ({} cells, [{}]) -> {}", r.n_cells, r.fields.join(", "), r.path),
+        IpcEvent::FieldsInterpolated(r) => state.last_status_msg = format!("Interpolated .ip ({} cells, [{}]) [{}]", r.n_cells, r.fields.join(", "), r.status),
+        IpcEvent::RpcError { method, message } => {
+            if method == "geometry.import" { state.backend.last_import_failed = true; }
+            state.last_status_msg = format!("IPC error in {method}: {message}");
+        }
         IpcEvent::Disconnected(reason) => {
             state.backend_status = BackendStatus::Error(reason.clone());
             state.last_status_msg = format!("Backend IPC disconnected: {reason}");

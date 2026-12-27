@@ -14,8 +14,8 @@ use crate::state::workflow_graph::GraphSelection;
 use crate::state::{CockpitState, ParamValue, WorkspaceTab};
 use crate::ui::post_drawer::draw_post_operator_stack;
 use crate::ui::theme::{
-    category_stripe_color, current_tokens, ACID_LIME, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE,
-    ELECTRIC_BLUE_TINT, EMERALD_OK, ROSE_RED, VIBRANT_PINK,
+    category_stripe_color, current_tokens, ACID_LIME, ELECTRIC_BLUE, ELECTRIC_BLUE_TINT, ROSE_RED,
+    VIBRANT_PINK,
 };
 
 pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
@@ -112,9 +112,9 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 |ui| {
                                     let (badge_col, badge_txt) =
                                         if state.surface.open_edge_count == 0 {
-                                            (EMERALD_OK, "Watertight OK")
+                                            (t.ok_col, "Watertight OK")
                                         } else {
-                                            (CRIMSON_RED, "Open Edges!")
+                                            (t.err_col, "Open Edges!")
                                         };
                                     ui.label(
                                         RichText::new(badge_txt)
@@ -175,7 +175,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 }
                             });
                             if let Some(gp) = &state.backend.last_globe_preview {
-                                ui.label(RichText::new(format!("Cl {:+.3} · Cd {:.4} · Re {:.2e}", gp.cl_est, gp.cd_p_est + gp.cd_f_est, gp.reynolds_num)).monospace().size(9.0).color(EMERALD_OK));
+                                ui.label(RichText::new(format!("Cl {:+.3} | Cd {:.4} | Re {:.2e}", gp.cl_est, gp.cd_p_est + gp.cd_f_est, gp.reynolds_num)).monospace().size(9.0).color(t.ok_col));
                             }
                         }
                     });
@@ -245,7 +245,8 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 },
                             );
                         });
-                        draw_chips(ui, &["Strategy C", "16B Morton Octree", "y+ < 1.0"]);
+                        let yp_chip = format!("y+ = {target_y_plus:.2}");
+                        draw_chips(ui, &["Strategy C", "16B Morton Octree", yp_chip.as_str()]);
 
                         if mesh_expanded {
                             ui.add_space(4.0);
@@ -254,7 +255,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                                 ui.label(RichText::new("Domain").size(10.0).color(t.text_muted));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     egui::ComboBox::from_id_salt("blk_02_domain_mode").selected_text(state.backend.mesh_domain_mode.clone()).width(122.0).show_ui(ui, |ui| {
-                                        for m in ["internal_fluid", "external_aero", "cht_conjugate"] {
+                                        for m in ["internal_fluid", "external_fluid", "cht_coupled", "solid_only"] {
                                             ui.selectable_value(&mut state.backend.mesh_domain_mode, m.into(), m);
                                         }
                                     });
@@ -308,7 +309,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                     let stripe = category_stripe_color(&block.ui_category);
                     let schema = schemas.iter().find(|s| s.module_id == block.module_id);
                     let chips = block_summary_chips(block);
-                    let role = block_role_badge(&block.module_id, t.text_primary);
+                    let role = block_role_badge(&block.module_id, t);
 
                     draw_striped_card(ui, stripe, |ui| {
                         ui.horizontal(|ui| {
@@ -394,7 +395,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
 
                 // Human-readable Spatial BC Rules summary card (expandable to raw DSL expression)
                 let conflicts = state.spatial_rules.overlaps.len();
-                let rule_stripe = if conflicts > 0 { CRIMSON_RED } else { ELECTRIC_BLUE };
+                let rule_stripe = if conflicts > 0 { t.err_col } else { ELECTRIC_BLUE };
                 let bc_exp_id = ui.id().with("bc_rules_show_expr");
                 let mut show_expr = ui.data_mut(|d| *d.get_temp_mut_or(bc_exp_id, false));
 
@@ -429,9 +430,9 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let (txt, col) = if conflicts > 0 {
-                                (format!("{conflicts} overlap!"), CRIMSON_RED)
+                                (format!("{conflicts} overlap!"), t.err_col)
                             } else {
-                                (format!("{} active", state.spatial_rules.rules.len()), EMERALD_OK)
+                                (format!("{} active", state.spatial_rules.rules.len()), t.ok_col)
                             };
                             ui.label(RichText::new(txt).monospace().size(9.5).color(col));
                         });
@@ -470,7 +471,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                         ui.label(
                             RichText::new("Overlap faces highlighted in Crimson (#EF233C)")
                                 .size(9.5)
-                                .color(CRIMSON_RED),
+                                .color(t.err_col),
                         );
                     }
                 });
@@ -490,11 +491,11 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                 });
                 if let Some(v) = &state.backend.last_validation {
                     let (msg, col) = if v.is_valid && v.warnings.is_empty() {
-                        (format!("Valid · {}", v.selected_solver), EMERALD_OK)
+                        (format!("Valid | {}", v.selected_solver), t.ok_col)
                     } else if v.is_valid {
-                        (format!("Valid · {} ({} warn)", v.selected_solver, v.warnings.len()), AMBER_GOLD)
+                        (format!("Valid | {} ({} warn)", v.selected_solver, v.warnings.len()), t.warn_col)
                     } else {
-                        (format!("{} error(s) · {} warn(s)", v.errors.len(), v.warnings.len()), CRIMSON_RED)
+                        (format!("{} error(s) | {} warn(s)", v.errors.len(), v.warnings.len()), t.err_col)
                     };
                     ui.label(RichText::new(msg).monospace().size(9.5).color(col));
                 }
@@ -628,12 +629,12 @@ fn offline_param_meta(key: &str) -> (String, &'static str, Option<f64>, Option<f
     }
 }
 
-fn block_role_badge(module_id: &str, flow_col: Color32) -> (&'static str, Color32) {
+fn block_role_badge(module_id: &str, t: crate::ui::theme::ThemeTokens) -> (&'static str, Color32) {
     let l = module_id.to_ascii_lowercase();
     if l.contains("viscous") || l.contains("flow") {
-        ("FLOW", flow_col)
+        ("FLOW", t.text_primary)
     } else if l.contains("energy") || l.contains("cht") {
-        ("CHT", AMBER_GOLD)
+        ("CHT", t.warn_col)
     } else if l.contains("rad") {
         ("RAD", ROSE_RED)
     } else if l.contains("species") || l.contains("chem") {
@@ -675,16 +676,29 @@ fn block_summary_chips(block: &crate::state::ActivePhysicsBlock) -> Vec<String> 
     let id = block.module_id.to_ascii_lowercase();
     let mut chips = vec![block.variant.clone()];
     if id.contains("viscous") {
-        chips.push("I = 5.0%".into());
-        chips.push("y+ < 1.0".into());
+        if let Some(ParamValue::Float(ti)) = block.values.get("turbulence_intensity_pct") {
+            chips.push(format!("I = {ti:.1}%"));
+        }
+        if let Some(ParamValue::Float(yp)) = block.values.get("target_y_plus") {
+            chips.push(format!("y+ = {yp:.2}"));
+        }
     } else if id.contains("energy") || id.contains("cht") {
-        chips.push("Solid-Fluid".into());
-        chips.push("Robin-Robin".into());
+        if let Some(ParamValue::Text(mode)) = block.values.get("thermal_bc_mode") {
+            if !mode.is_empty() {
+                chips.push(mode.clone());
+            }
+        }
+        if let Some(ParamValue::Float(tw)) = block.values.get("wall_temp_k") {
+            chips.push(format!("Tw = {tw:.0} K"));
+        }
     } else if id.contains("rad") {
-        chips.push("ε = 0.85".into());
-        chips.push("1-Band".into());
+        if let Some(ParamValue::Float(eps)) = block.values.get("emissivity") {
+            chips.push(format!("eps = {eps:.2}"));
+        }
     } else if id.contains("species") || id.contains("chem") {
-        chips.push("Air, CO2, H2O".into());
+        if let Some(ParamValue::Float(ea)) = block.values.get("activation_ea_kj") {
+            chips.push(format!("Ea = {ea:.0} kJ/mol"));
+        }
     }
     chips
 }

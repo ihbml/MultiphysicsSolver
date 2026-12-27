@@ -11,10 +11,7 @@ use crate::render::camera::camera_relative_f32;
 use crate::render::CameraState;
 use crate::state::backend_session::{BackendAction, RefinementZoneSpec, SolverExecMode};
 use crate::state::{CockpitState, WorkspaceTab};
-use crate::ui::theme::{
-    current_tokens, ACID_LIME, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE_TINT, ELECTRIC_VIOLET,
-    EMERALD_OK, VIBRANT_PINK,
-};
+use crate::ui::theme::{current_tokens, ACID_LIME, ELECTRIC_VIOLET, VIBRANT_PINK};
 
 /// Bottom `Solve Monitor` drawer with `log10` residual curves and tabular diagnostics.
 pub fn draw_solve_monitor_drawer(ctx: &egui::Context, state: &mut CockpitState) {
@@ -38,16 +35,19 @@ pub fn draw_solve_monitor_drawer(ctx: &egui::Context, state: &mut CockpitState) 
                 ui.allocate_ui(egui::vec2(left_w, total_h), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Solve Monitor - Residual History").strong().size(11.5_f32).color(t.text_primary));
+                        if state.solve.is_demo_data {
+                            ui.label(RichText::new("[Demo]").monospace().size(9.5_f32).color(t.warn_col));
+                        }
                         let (badge, col) = if state.solve.running && !state.solve.paused {
-                            ("RUNNING", EMERALD_OK)
+                            ("RUNNING", t.ok_col)
                         } else if state.solve.paused {
-                            ("PAUSED", AMBER_GOLD)
+                            ("PAUSED", t.warn_col)
                         } else {
                             ("STANDBY", t.text_muted)
                         };
                         ui.label(RichText::new(badge).monospace().size(9.5_f32).color(col));
                         if state.backend.active_solver_job_id.is_some() {
-                            ui.label(RichText::new("ASYNC").monospace().size(9.5_f32).color(ELECTRIC_BLUE_TINT));
+                            ui.label(RichText::new("ASYNC").monospace().size(9.5_f32).color(t.info_col));
                         }
                     });
                     ui.add_space(2.0_f32);
@@ -68,11 +68,11 @@ pub fn draw_solve_monitor_drawer(ctx: &egui::Context, state: &mut CockpitState) 
                         .label_formatter(|name, pt| format!("{name}\niter {:.0}\nres {:.2e}", pt.x, 10.0_f64.powf(pt.y)))
                         .legend(Legend::default().position(Corner::RightTop).background_alpha(0.78_f32).text_style(egui::TextStyle::Small))
                         .show(ui, |plot_ui| {
-                            plot_ui.hline(HLine::new(target_log).color(EMERALD_OK.gamma_multiply(0.55_f32)).width(1.0_f32).style(LineStyle::dashed_dense()));
+                            plot_ui.hline(HLine::new(target_log).color(t.ok_col.gamma_multiply(0.55_f32)).width(1.0_f32).style(LineStyle::dashed_dense()));
                             plot_ui.vline(VLine::new(cur_iter).color(t.text_muted.gamma_multiply(0.7_f32)).width(1.0_f32).style(LineStyle::dashed_dense()));
                             plot_ui.line(Line::new(PlotPoints::new(ux)).color(t.text_primary).width(1.6_f32).name("Ux"));
-                            plot_ui.line(Line::new(PlotPoints::new(p)).color(ELECTRIC_BLUE_TINT).width(1.5_f32).name("p"));
-                            plot_ui.line(Line::new(PlotPoints::new(tv)).color(AMBER_GOLD).width(1.5_f32).name("T"));
+                            plot_ui.line(Line::new(PlotPoints::new(p)).color(t.info_col).width(1.5_f32).name("p"));
+                            plot_ui.line(Line::new(PlotPoints::new(tv)).color(t.warn_col).width(1.5_f32).name("T"));
                             plot_ui.line(Line::new(PlotPoints::new(k)).color(VIBRANT_PINK).width(1.4_f32).name("k"));
                             plot_ui.line(Line::new(PlotPoints::new(omega)).color(ELECTRIC_VIOLET).width(1.4_f32).name("omega"));
                         });
@@ -93,20 +93,20 @@ pub fn draw_solve_monitor_drawer(ctx: &egui::Context, state: &mut CockpitState) 
                             ui.set_min_width(ui.available_width());
                             egui::Grid::new("solve_diag_kv").num_columns(2).spacing([10.0_f32, 5.0_f32]).show(ui, |ui| {
                                 kv_row(ui, "Mass Imbalance", &format!("{:.2e} kg/s", state.solve.mass_imbalance), t.text_primary, t.text_muted);
-                                kv_row(ui, "Peak Temperature", &format!("{:.1} K", state.solve.peak_temp_k), AMBER_GOLD, t.text_muted);
+                                kv_row(ui, "Peak Temperature", &format!("{:.1} K", state.solve.peak_temp_k), t.warn_col, t.text_muted);
                                 let nan_cnt = state.solve.quality.nan_count;
-                                kv_row(ui, "NaN Cells", &format!("{nan_cnt}"), if nan_cnt > 0 { CRIMSON_RED } else { EMERALD_OK }, t.text_muted);
+                                kv_row(ui, "NaN Cells", &format!("{nan_cnt}"), if nan_cnt > 0 { t.err_col } else { t.ok_col }, t.text_muted);
                                 let (shm_txt, shm_col) = if state.solve.shm_connected {
-                                    (format!("LIVE #{}", state.solve.shm_last_seq), EMERALD_OK)
+                                    (format!("LIVE #{}", state.solve.shm_last_seq), t.ok_col)
                                 } else {
                                     ("STANDBY".to_string(), t.text_muted)
                                 };
                                 kv_row(ui, "SHM Ring", &shm_txt, shm_col, t.text_muted);
                                 kv_row(ui, "Iteration", &format!("{} / {}", state.solve.iteration, state.solve.max_iterations), t.text_primary, t.text_muted);
-                                kv_row(ui, "Courant Max", &format!("{:.2}", state.solve.courant_max), if state.solve.courant_max > 1.0_f64 { AMBER_GOLD } else { t.text_primary }, t.text_muted);
-                                kv_row(ui, "Worst Skew", &format!("{:.2}", state.solve.quality.worst_skew), if state.solve.quality.worst_skew > 4.0_f32 { AMBER_GOLD } else { EMERALD_OK }, t.text_muted);
+                                kv_row(ui, "Courant Max", &format!("{:.2}", state.solve.courant_max), if state.solve.courant_max > 1.0_f64 { t.warn_col } else { t.text_primary }, t.text_muted);
+                                kv_row(ui, "Worst Skew", &format!("{:.2}", state.solve.quality.worst_skew), if state.solve.quality.worst_skew > 4.0_f32 { t.warn_col } else { t.ok_col }, t.text_muted);
                                 let (oq_txt, oq_col) = match state.backend.min_ortho_quality {
-                                    Some(v) => (format!("{v:.3}"), if v >= 0.2 { EMERALD_OK } else { AMBER_GOLD }),
+                                    Some(v) => (format!("{v:.3}"), if v >= 0.2 { t.ok_col } else { t.warn_col }),
                                     None => ("n/a".to_string(), t.text_muted),
                                 };
                                 kv_row(ui, "Fluent OQ Min", &oq_txt, oq_col, t.text_muted);
@@ -135,22 +135,36 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
 
             egui::ScrollArea::vertical().id_salt("solve_inspector_scroll").show(ui, |ui| {
                 let q = &state.solve.quality;
-                draw_histogram_card(ui, "Non-Orthogonality", &q.non_ortho_hist, &format!("Mean: {:.1} deg | Max: {:.1} deg", q.mean_non_ortho, q.max_non_ortho), (q.max_non_ortho > 70.0_f32).then_some("Warn: > 70 deg"), ELECTRIC_BLUE_TINT);
+                draw_histogram_card(ui, "Non-Orthogonality", &q.non_ortho_hist, &format!("Mean: {:.1} deg | Max: {:.1} deg", q.mean_non_ortho, q.max_non_ortho), (q.max_non_ortho > 70.0_f32).then_some("Warn: > 70 deg"), t.info_col);
                 ui.add_space(5.0_f32);
-                draw_histogram_card(ui, "Skewness", &q.skew_hist, &format!("Mean: {:.2} | Max: {:.2}", q.mean_skew, q.max_skew), (q.max_skew > 4.0_f32).then_some("Warn: > 4.0"), ELECTRIC_BLUE_TINT);
+                draw_histogram_card(ui, "Skewness", &q.skew_hist, &format!("Mean: {:.2} | Max: {:.2}", q.mean_skew, q.max_skew), (q.max_skew > 4.0_f32).then_some("Warn: > 4.0"), t.info_col);
                 ui.add_space(5.0_f32);
-                draw_histogram_card(ui, "Aspect Ratio", &q.ar_hist, &format!("Mean: {:.1} | Max: {:.1}", q.mean_ar, q.max_ar), None, ELECTRIC_BLUE_TINT);
+                draw_histogram_card(ui, "Aspect Ratio", &q.ar_hist, &format!("Mean: {:.1} | Max: {:.1}", q.mean_ar, q.max_ar), None, t.info_col);
 
+                if state.tab == WorkspaceTab::Meshing {
+                    ui.add_space(8.0_f32);
+                    draw_yplus_calculator_card(ui, state);
+                }
+
+                if state.tab == WorkspaceTab::Solve {
                 ui.add_space(10.0_f32);
                 ui.label(RichText::new("Solver Controls").strong().size(12.0_f32).color(t.text_primary));
                 ui.separator();
 
                 ui.horizontal(|ui| {
-                    if action_button(ui, "Start/Run", Color32::WHITE, EMERALD_OK).clicked() {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Start/Run").strong().size(11.0_f32).color(t.text_primary))
+                                .fill(t.active_pill)
+                                .stroke(Stroke::new(1.5_f32, t.ok_col))
+                                .corner_radius(CornerRadius::same(2)),
+                        )
+                        .clicked()
+                    {
                         state.backend.push_action(BackendAction::StartSolver);
                     }
                     let is_active = state.solve.running && !state.solve.paused;
-                    let (lbl, border) = if is_active { ("Pause", AMBER_GOLD) } else { ("Resume", t.hairline) };
+                    let (lbl, border) = if is_active { ("Pause", t.warn_col) } else { ("Resume", t.hairline) };
                     if action_button(ui, lbl, t.text_primary, border).clicked() {
                         if is_active {
                             state.solve.paused = true;
@@ -167,10 +181,10 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                 });
                 ui.add_space(4.0_f32);
                 ui.horizontal(|ui| {
-                    if action_button(ui, "Stop", AMBER_GOLD, AMBER_GOLD.gamma_multiply(0.6_f32)).clicked() {
+                    if action_button(ui, "Stop", t.warn_col, t.warn_col.gamma_multiply(0.6_f32)).clicked() {
                         state.backend.push_action(BackendAction::StopGraceful);
                     }
-                    if action_button(ui, "Abort", CRIMSON_RED, CRIMSON_RED.gamma_multiply(0.6_f32)).clicked() {
+                    if action_button(ui, "Abort", t.err_col, t.err_col.gamma_multiply(0.6_f32)).clicked() {
                         state.backend.push_action(BackendAction::AbortSolver);
                     }
                     if action_button(ui, "Reset Solver", t.text_primary, t.hairline).clicked() {
@@ -213,7 +227,7 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.0_f32;
                         ui.add(egui::TextEdit::singleline(&mut state.solve.shm_ring_name).font(FontId::monospace(9.5_f32)).desired_width(136.0_f32));
-                        let border = if state.solve.shm_connected { EMERALD_OK } else { t.hairline };
+                        let border = if state.solve.shm_connected { t.ok_col } else { t.hairline };
                         if ui
                             .add(egui::Button::new(RichText::new("Connect").size(9.5_f32).color(t.text_primary)).fill(t.elevated).stroke(Stroke::new(1.0_f32, border)).corner_radius(CornerRadius::same(2)))
                             .on_hover_text("Attach lock-free CFDFLD03 OS shared memory ring")
@@ -229,7 +243,7 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                             RichText::new(format!("{} live (t={:.2e} s)", state.solve.shm_fields.len(), state.solve.shm_sim_time))
                                 .monospace()
                                 .size(9.5_f32)
-                                .color(EMERALD_OK),
+                                .color(t.ok_col),
                         );
                         ui.end_row();
                     }
@@ -250,6 +264,7 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                     state.sci_field_dirty = true;
                     state.viewport_dirty = true;
                 }
+                }
 
                 ui.add_space(8.0_f32);
                 egui::CollapsingHeader::new(RichText::new("Refinement Zones").strong().size(11.0_f32))
@@ -257,7 +272,7 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                     .default_open(state.tab == WorkspaceTab::Meshing)
                     .show(ui, |ui| {
                         let patch_names: Vec<String> = state.patches.iter().map(|p| p.name.clone()).collect();
-                        if action_button(ui, "+ Add Zone", t.text_primary, ELECTRIC_BLUE_TINT).clicked() {
+                        if action_button(ui, "+ Add Zone", t.text_primary, t.info_col).clicked() {
                             let target_patch = patch_names.first().cloned().unwrap_or_default();
                             state.backend.refinement_zones.push(RefinementZoneSpec {
                                 target_patch,
@@ -285,7 +300,7 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                                                     ui.selectable_value(&mut zone.target_patch, name.clone(), name);
                                                 }
                                             });
-                                        if ui.add(egui::Button::new(RichText::new("x").monospace().size(9.5_f32).color(CRIMSON_RED)).fill(t.panel).stroke(Stroke::new(1.0_f32, t.hairline)).corner_radius(CornerRadius::same(2))).clicked() {
+                                        if ui.add(egui::Button::new(RichText::new("x").monospace().size(9.5_f32).color(t.err_col)).fill(t.panel).stroke(Stroke::new(1.0_f32, t.hairline)).corner_radius(CornerRadius::same(2))).clicked() {
                                             remove_idx = Some(i);
                                         }
                                     });
@@ -302,6 +317,7 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                         }
                     });
 
+                if state.tab == WorkspaceTab::Solve {
                 ui.add_space(8.0_f32);
                 egui::CollapsingHeader::new(RichText::new("Phase-4 Optimization").strong().size(11.0_f32))
                     .default_open(false)
@@ -340,7 +356,7 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                         });
                         ui.add_space(4.0_f32);
                         ui.horizontal(|ui| {
-                            if action_button(ui, "Start Opt", t.text_primary, ELECTRIC_BLUE_TINT).clicked() {
+                            if action_button(ui, "Start Opt", t.text_primary, t.info_col).clicked() {
                                 state.backend.push_action(BackendAction::StartOptimization);
                             }
                             if state.backend.active_opt_job_id.is_some()
@@ -348,7 +364,7 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                             {
                                 state.backend.push_action(BackendAction::PollOptimizationJob);
                             }
-                            if action_button(ui, "Cancel", CRIMSON_RED, CRIMSON_RED.gamma_multiply(0.6_f32)).clicked() {
+                            if action_button(ui, "Cancel", t.err_col, t.err_col.gamma_multiply(0.6_f32)).clicked() {
                                 state.backend.push_action(BackendAction::CancelOptimizationJob);
                             }
                         });
@@ -364,12 +380,101 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                                 RichText::new(&state.backend.opt_live_summary)
                                     .monospace()
                                     .size(9.0_f32)
-                                    .color(EMERALD_OK),
+                                    .color(t.ok_col),
                             );
                         }
                     });
+                }
             });
         });
+}
+
+#[derive(Clone, Copy)]
+struct YPlusCalcState {
+    target_y_plus: f64,
+    u_inf_ms: f64,
+    l_ref_m: f64,
+    rho_kg_m3: f64,
+    mu_pa_s: f64,
+}
+
+impl Default for YPlusCalcState {
+    fn default() -> Self {
+        Self {
+            target_y_plus: 1.0_f64,
+            u_inf_ms: 100.0_f64,
+            l_ref_m: 0.1_f64,
+            rho_kg_m3: 1.225_f64,
+            mu_pa_s: 1.81e-5_f64,
+        }
+    }
+}
+
+fn draw_yplus_calculator_card(ui: &mut egui::Ui, state: &mut CockpitState) {
+    let t = current_tokens(ui.ctx());
+    let id = egui::Id::new("meshing_yplus_calc_state");
+    let mut cfg = ui.data_mut(|d| *d.get_temp_mut_or_default::<YPlusCalcState>(id));
+
+    egui::Frame::new()
+        .fill(t.elevated)
+        .stroke(Stroke::new(1.0_f32, t.hairline))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("y+ <-> 1st Layer Calculator").strong().size(11.0_f32).color(t.text_primary));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("Schlichting").monospace().size(9.0_f32).color(t.info_col));
+                });
+            });
+            ui.add_space(3.0_f32);
+            egui::Grid::new("yplus_calc_grid").num_columns(2).spacing([8.0_f32, 4.0_f32]).show(ui, |ui| {
+                ui.label(RichText::new("Target y+").size(10.0_f32).color(t.text_muted));
+                ui.add(egui::DragValue::new(&mut cfg.target_y_plus).range(0.05_f64..=300.0_f64).speed(0.05_f64).max_decimals(2));
+                ui.end_row();
+                ui.label(RichText::new("U_inf [m/s]").size(10.0_f32).color(t.text_muted));
+                ui.add(egui::DragValue::new(&mut cfg.u_inf_ms).range(0.01_f64..=2000.0_f64).speed(0.5_f64).max_decimals(2));
+                ui.end_row();
+                ui.label(RichText::new("L_ref [m]").size(10.0_f32).color(t.text_muted));
+                ui.add(egui::DragValue::new(&mut cfg.l_ref_m).range(1.0e-5_f64..=100.0_f64).speed(0.005_f64).max_decimals(4));
+                ui.end_row();
+                ui.label(RichText::new("rho [kg/m^3]").size(10.0_f32).color(t.text_muted));
+                ui.add(egui::DragValue::new(&mut cfg.rho_kg_m3).range(1.0e-4_f64..=20000.0_f64).speed(0.05_f64).max_decimals(4));
+                ui.end_row();
+                ui.label(RichText::new("mu [Pa*s]").size(10.0_f32).color(t.text_muted));
+                ui.add(egui::DragValue::new(&mut cfg.mu_pa_s).range(1.0e-7_f64..=10.0_f64).speed(1.0e-6_f64).custom_formatter(|v, _| format!("{v:.2e}")));
+                ui.end_row();
+            });
+
+            let re = (cfg.rho_kg_m3 * cfg.u_inf_ms * cfg.l_ref_m / cfg.mu_pa_s.max(1.0e-12_f64)).max(1.0_f64);
+            let cf = 0.058_f64 * re.powf(-0.2_f64);
+            let tau_w = 0.5_f64 * cf * cfg.rho_kg_m3 * cfg.u_inf_ms * cfg.u_inf_ms;
+            let u_tau = (tau_w / cfg.rho_kg_m3.max(1.0e-12_f64)).max(1.0e-12_f64).sqrt();
+            let dy1_um = (cfg.target_y_plus * cfg.mu_pa_s / (cfg.rho_kg_m3.max(1.0e-12_f64) * u_tau)) * 1.0e6_f64;
+
+            ui.add_space(4.0_f32);
+            ui.label(RichText::new(format!("Re = {re:.2e} | Cf = {cf:.4e}")).monospace().size(9.5_f32).color(t.text_muted));
+            ui.label(RichText::new(format!("u_tau = {u_tau:.3} m/s | dy1 = {dy1_um:.2} um")).monospace().size(9.5_f32).color(t.ok_col));
+            ui.add_space(4.0_f32);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Apply dy1 to BL").size(10.5_f32).color(t.text_primary))
+                        .min_size(egui::vec2(ui.available_width(), 22.0_f32))
+                        .fill(t.active_pill)
+                        .stroke(Stroke::new(1.0_f32, t.ok_col))
+                        .corner_radius(CornerRadius::same(2)),
+                )
+                .clicked()
+                && dy1_um.is_finite()
+                && dy1_um > 0.0_f64
+            {
+                state.backend.bl_first_layer_um = dy1_um;
+                state.last_status_msg = format!("Applied BL 1st layer dy1 = {dy1_um:.2} um");
+            }
+        });
+
+    ui.data_mut(|d| d.insert_temp(id, cfg));
 }
 
 /// Projects `state.solve.quality.worst_cell_pos` and paints an Acid-Lime (`#B9F500`)
@@ -440,7 +545,7 @@ fn draw_histogram_card(ui: &mut egui::Ui, title: &str, bins: &[u32; 16], stats_l
             ui.label(RichText::new(title).strong().size(10.5_f32).color(t.text_primary));
             if let Some(warn) = warning {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(warn).monospace().size(9.0_f32).color(AMBER_GOLD));
+                    ui.label(RichText::new(warn).monospace().size(9.0_f32).color(t.warn_col));
                 });
             }
         });
@@ -465,9 +570,9 @@ fn draw_histogram_card(ui: &mut egui::Ui, title: &str, bins: &[u32; 16], stats_l
             }
             let h = (((count as f32) / peak) * (rect.height() - 2.0_f32)).max(2.0_f32);
             let col = if is_hov {
-                if warning.is_some() && i >= 13 { Color32::WHITE } else { AMBER_GOLD }
+                if warning.is_some() && i >= 13 { t.text_primary } else { t.warn_col }
             } else if warning.is_some() && i >= 13 {
-                AMBER_GOLD
+                t.warn_col
             } else {
                 base_color
             };

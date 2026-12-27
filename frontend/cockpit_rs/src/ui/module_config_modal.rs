@@ -11,10 +11,7 @@ use crate::state::physics_catalog::{
 };
 use crate::state::{ActivePhysicsBlock, CockpitState, ParamValue};
 use crate::ui::display_units::DisplayUnitPrefs;
-use crate::ui::theme::{
-    category_stripe_color, ACTIVE_BORDER, ACTIVE_PILL, AMBER_GOLD, CARBON, CRIMSON_RED,
-    ELECTRIC_BLUE, EMERALD_OK, HAIRLINE, OBSIDIAN, TEXT_MUTED, TEXT_PRIMARY,
-};
+use crate::ui::theme::{category_stripe_color, current_tokens, ThemeTokens};
 
 #[derive(Default)]
 struct ModalActions {
@@ -28,8 +25,12 @@ struct ModalActions {
 }
 
 pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
-    let Some(module_id) = state.config_modal_module_id.clone() else { return };
+    let Some(module_id) = state.config_modal_module_id.clone() else {
+        clear_stale_open_draft(ctx);
+        return;
+    };
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        clear_modal_draft(ctx, &module_id);
         state.config_modal_module_id = None;
         return;
     }
@@ -38,15 +39,41 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
         Some(sc) => (sc, false),
         None => match build_fallback_schemas().into_iter().find(|s| s.module_id == module_id) {
             Some(sc) => (sc, true),
-            None => { state.config_modal_module_id = None; return; }
+            None => {
+                clear_modal_draft(ctx, &module_id);
+                state.config_modal_module_id = None;
+                return;
+            }
         },
     };
 
+    let t = current_tokens(ctx);
     let stripe = category_stripe_color(&schema.ui_category);
-    let block_idx = state.active_blocks.iter().position(|b| b.module_id == module_id);
-    if let Some(idx) = block_idx {
-        ensure_schema_defaults(&mut state.active_blocks[idx], &schema);
+    let open_mod_id = egui::Id::new("cfd_cfg_modal_open_mod");
+    let draft_id = egui::Id::new(("cfd_cfg_modal_draft", module_id.as_str()));
+    let prev_open = ctx.data(|d| d.get_temp::<String>(open_mod_id));
+    let switched_mod = prev_open.as_deref() != Some(module_id.as_str());
+    if switched_mod {
+        if let Some(prev) = prev_open {
+            clear_modal_draft(ctx, &prev);
+        }
+        ctx.data_mut(|d| {
+            d.remove::<ActivePhysicsBlock>(draft_id);
+            d.insert_temp(open_mod_id, module_id.clone());
+        });
     }
+
+    let block_idx = state.active_blocks.iter().position(|b| b.module_id == module_id);
+    let mut draft = block_idx.map(|idx| {
+        let mut blk = if switched_mod {
+            state.active_blocks[idx].clone()
+        } else {
+            ctx.data(|d| d.get_temp::<ActivePhysicsBlock>(draft_id))
+                .unwrap_or_else(|| state.active_blocks[idx].clone())
+        };
+        ensure_schema_defaults(&mut blk, &schema);
+        blk
+    });
 
     let mut is_open = true;
     let mut act = ModalActions::default();
@@ -55,9 +82,13 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
     let support_matrix = &state.backend.feature_support_matrix;
     let expr_check = state.backend.last_expression_check.as_ref();
     let display_units = state.backend.display_units;
-    let frame = egui::Frame::new().fill(CARBON).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::same(12));
+    let frame = egui::Frame::new()
+        .fill(t.panel)
+        .stroke(Stroke::new(1.0_f32, t.hairline))
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin::same(12));
 
-    egui::Window::new(format!("{} · Configuration", schema.display_name))
+    egui::Window::new(format!("{} - Configuration", schema.display_name))
         .id(egui::Id::new("cfd_module_config_modal"))
         .open(&mut is_open)
         .order(egui::Order::Foreground)
@@ -72,41 +103,41 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
         .show(ctx, |ui| {
             draw_header_card(
                 ui,
+                &t,
                 &schema,
                 stripe,
                 support_matrix,
-                block_idx.map(|i| &mut state.active_blocks[i]),
+                draft.as_mut(),
                 &mut act,
             );
             ui.add_space(8.0);
 
-            if let Some(idx) = block_idx {
+            if let Some(block) = draft.as_mut() {
                 let tabs = collect_tabs(&schema);
                 let tab_id = egui::Id::new(("cfd_cfg_modal_tab", module_id.as_str()));
                 let mut active_tab = ctx.data_mut(|d| d.get_temp::<String>(tab_id)).unwrap_or_else(|| tabs[0].clone());
                 if !tabs.contains(&active_tab) { active_tab = tabs[0].clone(); }
 
-                draw_tab_strip(ui, &tabs, &mut active_tab);
+                draw_tab_strip(ui, &t, &tabs, &mut active_tab);
                 ctx.data_mut(|d| d.insert_temp(tab_id, active_tab.clone()));
                 active_tab_name = Some(active_tab.clone());
                 ui.separator();
 
-                let block = &mut state.active_blocks[idx];
-                draw_tab_body(ui, &module_id, &schema, &active_tab, block, display_units, &mut act);
+                draw_tab_body(ui, &t, &module_id, &schema, &active_tab, block, display_units, &mut act);
                 if module_id == "Expressions" {
                     ui.add_space(4.0);
-                    if let Some(req) = draw_expressions_validate_bar(ui, block, expr_check) {
+                    if let Some(req) = draw_expressions_validate_bar(ui, &t, block, expr_check) {
                         pending_expr_validate = Some(req);
                     }
                 }
             } else {
-                draw_inactive_card(ui, &schema, &mut act);
+                draw_inactive_card(ui, &t, &schema, &mut act);
             }
 
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(2.0);
-            draw_footer_bar(ui, block_idx.is_some(), &mut act);
+            draw_footer_bar(ui, &t, block_idx.is_some(), &mut act);
         });
 
     if let Some((expression, target_unit_si)) = pending_expr_validate {
@@ -115,11 +146,36 @@ pub fn draw_module_config_modal(ctx: &egui::Context, state: &mut CockpitState) {
             target_unit_si,
         });
     }
-    apply_modal_actions(ctx, state, &module_id, &schema, from_fallback, active_tab_name.as_deref(), is_open, act);
+    apply_modal_actions(
+        ctx,
+        state,
+        &module_id,
+        &schema,
+        from_fallback,
+        active_tab_name.as_deref(),
+        draft,
+        is_open,
+        act,
+    );
+}
+
+fn clear_modal_draft(ctx: &egui::Context, module_id: &str) {
+    ctx.data_mut(|d| {
+        d.remove::<ActivePhysicsBlock>(egui::Id::new(("cfd_cfg_modal_draft", module_id)));
+        d.remove::<String>(egui::Id::new("cfd_cfg_modal_open_mod"));
+    });
+}
+
+fn clear_stale_open_draft(ctx: &egui::Context) {
+    let open_mod_id = egui::Id::new("cfd_cfg_modal_open_mod");
+    if let Some(prev) = ctx.data(|d| d.get_temp::<String>(open_mod_id)) {
+        clear_modal_draft(ctx, &prev);
+    }
 }
 
 fn draw_header_card(
     ui: &mut egui::Ui,
+    t: &ThemeTokens,
     schema: &ModuleSchema,
     stripe: Color32,
     support_matrix: &BTreeMap<String, String>,
@@ -131,20 +187,20 @@ fn draw_header_card(
         .as_deref()
         .or_else(|| support_matrix.get(&schema.module_id).map(String::as_str));
     let hdr = egui::Frame::new()
-        .fill(OBSIDIAN)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .fill(t.canvas)
+        .stroke(Stroke::new(1.0_f32, t.hairline))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin { left: 12, right: 10, top: 8, bottom: 8 })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&schema.display_name).strong().size(14.0).color(TEXT_PRIMARY));
-                    egui::Frame::new().fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, ACTIVE_BORDER)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::symmetric(5, 1)).show(ui, |ui| {
-                        ui.label(RichText::new(&schema.module_id).monospace().size(9.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(&schema.display_name).strong().size(14.0).color(t.text_primary));
+                    egui::Frame::new().fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.active_border)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::symmetric(5, 1)).show(ui, |ui| {
+                        ui.label(RichText::new(&schema.module_id).monospace().size(9.5).color(t.text_muted));
                     });
                     if let Some(status) = support_status {
-                        draw_support_badge(ui, status);
+                        draw_support_badge(ui, t, status);
                     }
                     if let Some(blk) = block {
                         if !schema.variants.is_empty() {
@@ -157,13 +213,13 @@ fn draw_header_card(
                                         for v in &schema.variants { ui.selectable_value(&mut blk.variant, v.clone(), v); }
                                     });
                                 if blk.variant != prev { act.dirty = true; act.vis_trigger = true; }
-                                ui.label(RichText::new("Model").size(10.5).color(TEXT_MUTED));
+                                ui.label(RichText::new("Model").size(10.5).color(t.text_muted));
                             });
                         }
                     }
                 });
                 if !schema.description.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&schema.description).size(10.5).color(TEXT_MUTED)).wrap_mode(egui::TextWrapMode::Wrap));
+                    ui.add(egui::Label::new(RichText::new(&schema.description).size(10.5).color(t.text_muted)).wrap_mode(egui::TextWrapMode::Wrap));
                 }
             });
         });
@@ -171,25 +227,27 @@ fn draw_header_card(
     ui.painter().rect_filled(egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 4.0, r.max.y)), 1.0, stripe);
 }
 
-fn draw_tab_strip(ui: &mut egui::Ui, tabs: &[String], active_tab: &mut String) {
+fn draw_tab_strip(ui: &mut egui::Ui, t: &ThemeTokens, tabs: &[String], active_tab: &mut String) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for name in tabs {
             let active = name.as_str() == active_tab.as_str();
-            let fill = if active { ACTIVE_PILL } else { Color32::TRANSPARENT };
-            let txt = RichText::new(name).size(11.5).color(if active { TEXT_PRIMARY } else { TEXT_MUTED });
+            let fill = if active { t.active_pill } else { Color32::TRANSPARENT };
+            let txt = RichText::new(name).size(11.5).color(if active { t.text_primary } else { t.text_muted });
             let resp = ui.add(egui::Button::new(txt).fill(fill).stroke(Stroke::NONE).corner_radius(CornerRadius::same(2)));
             if active {
                 let r = resp.rect;
-                ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x + 2.0, r.max.y - 2.0), egui::pos2(r.max.x - 2.0, r.max.y)), 0.0, ELECTRIC_BLUE);
+                ui.painter().rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x + 2.0, r.max.y - 2.0), egui::pos2(r.max.x - 2.0, r.max.y)), 0.0, t.primary_cta);
             }
             if resp.clicked() { *active_tab = name.clone(); }
         }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_tab_body(
     ui: &mut egui::Ui,
+    t: &ThemeTokens,
     module_id: &str,
     schema: &ModuleSchema,
     active_tab: &str,
@@ -205,21 +263,21 @@ fn draw_tab_body(
         .show(ui, |ui| {
             if groups.is_empty() {
                 ui.add_space(12.0);
-                ui.label(RichText::new(format!("No tunable parameters apply for variant \"{}\".", block.variant)).size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(format!("No tunable parameters apply for variant \"{}\".", block.variant)).size(11.0).color(t.text_muted));
                 ui.add_space(12.0);
                 return;
             }
             for (group_name, entries) in groups {
-                egui::Frame::new().fill(OBSIDIAN).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::same(10)).show(ui, |ui| {
+                egui::Frame::new().fill(t.canvas).stroke(Stroke::new(1.0_f32, t.hairline)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::same(10)).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.label(RichText::new(&group_name).strong().size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new(&group_name).strong().size(10.5).color(t.text_muted));
                     ui.add_space(4.0);
                     let col_w = ((ui.available_width() - 16.0) * 0.5).max(220.0);
                     egui::Grid::new(("cfg_grid", module_id, group_name.as_str())).num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
                         for chunk in entries.chunks(2) {
                             for (key, p) in chunk {
                                 if let Some(val) = block.values.get_mut(*key) {
-                                    if draw_modal_param_cell(ui, col_w, module_id, key.as_str(), p, val, display_units) {
+                                    if draw_modal_param_cell(ui, t, col_w, module_id, key.as_str(), p, val, display_units) {
                                         act.dirty = true;
                                         if matches!(p.param_type.as_str(), "bool" | "select") { act.vis_trigger = true; }
                                     }
@@ -237,34 +295,34 @@ fn draw_tab_body(
         });
 }
 
-fn draw_inactive_card(ui: &mut egui::Ui, schema: &ModuleSchema, act: &mut ModalActions) {
-    egui::Frame::new().fill(OBSIDIAN).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::same(16)).show(ui, |ui| {
+fn draw_inactive_card(ui: &mut egui::Ui, t: &ThemeTokens, schema: &ModuleSchema, act: &mut ModalActions) {
+    egui::Frame::new().fill(t.canvas).stroke(Stroke::new(1.0_f32, t.hairline)).corner_radius(CornerRadius::same(2)).inner_margin(Margin::same(16)).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        ui.label(RichText::new(format!("\"{}\" is not yet enabled in the active simulation pipeline.", schema.display_name)).size(12.0).color(TEXT_PRIMARY));
+        ui.label(RichText::new(format!("\"{}\" is not yet enabled in the active simulation pipeline.", schema.display_name)).size(12.0).color(t.text_primary));
         if !schema.requires_modules.is_empty() {
             ui.add_space(4.0);
-            ui.label(RichText::new(format!("Requires modules: {}", schema.requires_modules.join(", "))).monospace().size(10.0).color(TEXT_MUTED));
+            ui.label(RichText::new(format!("Requires modules: {}", schema.requires_modules.join(", "))).monospace().size(10.0).color(t.text_muted));
         }
         ui.add_space(10.0);
-        let btn = egui::Button::new(RichText::new("Enable & Add Module").strong().size(11.5).color(Color32::WHITE)).fill(ELECTRIC_BLUE).stroke(Stroke::NONE).corner_radius(CornerRadius::same(2));
+        let btn = egui::Button::new(RichText::new("Enable & Add Module").strong().size(11.5).color(t.primary_cta_fg)).fill(t.primary_cta).stroke(Stroke::NONE).corner_radius(CornerRadius::same(2));
         if ui.add(btn).clicked() { act.enable_add = true; }
     });
 }
 
-fn draw_footer_bar(ui: &mut egui::Ui, has_block: bool, act: &mut ModalActions) {
+fn draw_footer_bar(ui: &mut egui::Ui, t: &ThemeTokens, has_block: bool, act: &mut ModalActions) {
     ui.horizontal(|ui| {
         if has_block {
-            let rst_mod = egui::Button::new(RichText::new("Reset Module Defaults").size(11.0).color(TEXT_MUTED)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2));
+            let rst_mod = egui::Button::new(RichText::new("Reset Module Defaults").size(11.0).color(t.text_muted)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.hairline)).corner_radius(CornerRadius::same(2));
             if ui.add(rst_mod).clicked() { act.reset = true; }
-            let rst_tab = egui::Button::new(RichText::new("Reset Tab").size(11.0).color(TEXT_MUTED)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2));
+            let rst_tab = egui::Button::new(RichText::new("Reset Tab").size(11.0).color(t.text_muted)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.hairline)).corner_radius(CornerRadius::same(2));
             if ui.add(rst_tab).clicked() { act.reset_tab = true; }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if has_block {
-                let apply = egui::Button::new(RichText::new("Apply & Close").strong().size(11.5).color(Color32::WHITE)).fill(ELECTRIC_BLUE).stroke(Stroke::NONE).corner_radius(CornerRadius::same(2));
+                let apply = egui::Button::new(RichText::new("Apply & Close").strong().size(11.5).color(t.primary_cta_fg)).fill(t.primary_cta).stroke(Stroke::NONE).corner_radius(CornerRadius::same(2));
                 if ui.add(apply).clicked() { act.apply_close = true; }
             }
-            let close = egui::Button::new(RichText::new("Close").size(11.0).color(TEXT_PRIMARY)).fill(ACTIVE_PILL).stroke(Stroke::new(1.0_f32, HAIRLINE)).corner_radius(CornerRadius::same(2));
+            let close = egui::Button::new(RichText::new("Close").size(11.0).color(t.text_primary)).fill(t.active_pill).stroke(Stroke::new(1.0_f32, t.hairline)).corner_radius(CornerRadius::same(2));
             if ui.add(close).clicked() { act.close = true; }
         });
     });
@@ -278,6 +336,7 @@ fn apply_modal_actions(
     schema: &ModuleSchema,
     from_fallback: bool,
     active_tab: Option<&str>,
+    mut draft: Option<ActivePhysicsBlock>,
     is_open: bool,
     act: ModalActions,
 ) {
@@ -292,7 +351,7 @@ fn apply_modal_actions(
         ctx.request_repaint();
     }
     if act.reset {
-        if let Some(block) = state.active_blocks.iter_mut().find(|b| b.module_id == module_id) {
+        if let Some(block) = draft.as_mut() {
             if from_fallback {
                 reset_block_defaults(block);
             } else {
@@ -300,16 +359,12 @@ fn apply_modal_actions(
                 block.variant = fresh.variant;
                 block.values = fresh.values;
             }
-            state.sync_graph();
-            state.previz_dirty = true;
-            state.viewport_dirty = true;
-            state.last_status_msg = format!("Reset {} to factory defaults", schema.display_name);
             ctx.request_repaint();
         }
     }
     if act.reset_tab {
         if let Some(tab_name) = active_tab {
-            if let Some(block) = state.active_blocks.iter_mut().find(|b| b.module_id == module_id) {
+            if let Some(block) = draft.as_mut() {
                 reset_block_tab_defaults(block, tab_name);
                 if !from_fallback {
                     let fresh = ActivePhysicsBlock::from_schema(schema);
@@ -321,28 +376,32 @@ fn apply_modal_actions(
                         }
                     }
                 }
-                state.sync_graph();
-                state.previz_dirty = true;
-                state.viewport_dirty = true;
-                state.last_status_msg = format!("Reset {} · {} to defaults", schema.display_name, tab_name);
                 ctx.request_repaint();
             }
         }
     }
-    if act.dirty {
-        state.sync_graph();
-        state.previz_dirty = true;
-        if act.vis_trigger { ctx.request_repaint(); }
+    if act.dirty && act.vis_trigger {
+        ctx.request_repaint();
     }
     if act.apply_close {
-        let v = state.active_blocks.iter().find(|b| b.module_id == module_id).map(|b| b.variant.clone()).unwrap_or_default();
+        let mut applied_variant = String::new();
+        if let Some(draft_block) = draft.take() {
+            applied_variant = draft_block.variant.clone();
+            if let Some(live) = state.active_blocks.iter_mut().find(|b| b.module_id == module_id) {
+                *live = draft_block;
+            }
+        }
         state.sync_graph();
         state.previz_dirty = true;
         state.viewport_dirty = true;
-        state.last_status_msg = format!("Updated {} ({})", schema.display_name, v);
+        state.last_status_msg = format!("Updated {} ({})", schema.display_name, applied_variant);
+        clear_modal_draft(ctx, module_id);
         state.config_modal_module_id = None;
     } else if act.close || !is_open {
+        clear_modal_draft(ctx, module_id);
         state.config_modal_module_id = None;
+    } else if let Some(draft_block) = draft {
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(("cfd_cfg_modal_draft", module_id)), draft_block));
     }
 }
 
@@ -450,8 +509,10 @@ fn collect_visible_groups<'a>(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_modal_param_cell(
     ui: &mut egui::Ui,
+    t: &ThemeTokens,
     col_w: f32,
     module_id: &str,
     key: &str,
@@ -474,7 +535,7 @@ fn draw_modal_param_cell(
     ui.allocate_ui_with_layout(egui::vec2(col_w, 22.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.set_max_width(col_w);
         if show_unit {
-            ui.add_sized([44.0, 18.0], egui::Label::new(RichText::new(unit).monospace().size(9.0).color(TEXT_MUTED)).truncate()).on_hover_text(unit);
+            ui.add_sized([44.0, 18.0], egui::Label::new(RichText::new(unit).monospace().size(9.0).color(t.text_muted)).truncate()).on_hover_text(unit);
         }
         match val {
             ParamValue::Float(f) => {
@@ -531,25 +592,25 @@ fn draw_modal_param_cell(
         }
         if let Some(status) = p.support_status.as_deref() {
             if status.eq_ignore_ascii_case("planned") {
-                ui.label(RichText::new("[PLANNED]").monospace().size(8.5).color(AMBER_GOLD))
+                ui.label(RichText::new("[PLANNED]").monospace().size(8.5).color(t.warn_col))
                     .on_hover_text("Planned parameter (not yet active in solver backend)");
             } else if status.eq_ignore_ascii_case("unsupported") {
-                ui.label(RichText::new("[N/A]").monospace().size(8.5).color(TEXT_MUTED))
+                ui.label(RichText::new("[N/A]").monospace().size(8.5).color(t.text_muted))
                     .on_hover_text("Unsupported parameter in current backend");
             }
         }
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(&p.label).size(10.5).color(TEXT_PRIMARY)).truncate()).on_hover_text(&p.description);
+            ui.add(egui::Label::new(RichText::new(&p.label).size(10.5).color(t.text_primary)).truncate()).on_hover_text(&p.description);
         });
     });
     changed
 }
 
-fn draw_support_badge(ui: &mut egui::Ui, status: &str) {
+fn draw_support_badge(ui: &mut egui::Ui, t: &ThemeTokens, status: &str) {
     let (label, color) = match status.to_ascii_lowercase().as_str() {
-        "supported" => ("SUPPORTED", EMERALD_OK),
-        "planned" => ("PLANNED", AMBER_GOLD),
-        "unsupported" => ("UNSUPPORTED", TEXT_MUTED),
+        "supported" => ("SUPPORTED", t.ok_col),
+        "planned" => ("PLANNED", t.warn_col),
+        "unsupported" => ("UNSUPPORTED", t.text_muted),
         _ => return,
     };
     egui::Frame::new()
@@ -564,6 +625,7 @@ fn draw_support_badge(ui: &mut egui::Ui, status: &str) {
 
 fn draw_expressions_validate_bar(
     ui: &mut egui::Ui,
+    t: &ThemeTokens,
     block: &ActivePhysicsBlock,
     expr_check: Option<&(bool, String)>,
 ) -> Option<(String, String)> {
@@ -582,23 +644,23 @@ fn draw_expressions_validate_bar(
     let mut trigger = None;
 
     egui::Frame::new()
-        .fill(OBSIDIAN)
-        .stroke(Stroke::new(1.0_f32, HAIRLINE))
+        .fill(t.canvas)
+        .stroke(Stroke::new(1.0_f32, t.hairline))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                let fg = if can_validate { TEXT_PRIMARY } else { TEXT_MUTED };
+                let fg = if can_validate { t.text_primary } else { t.text_muted };
                 let btn = egui::Button::new(RichText::new("Validate via Backend").size(10.5).color(fg))
-                    .fill(ACTIVE_PILL)
-                    .stroke(Stroke::new(1.0_f32, if can_validate { ACTIVE_BORDER } else { HAIRLINE }))
+                    .fill(t.active_pill)
+                    .stroke(Stroke::new(1.0_f32, if can_validate { t.active_border } else { t.hairline }))
                     .corner_radius(CornerRadius::same(2));
                 if ui.add_enabled(can_validate, btn).clicked() {
                     trigger = Some((expression, target_unit_si));
                 }
                 if let Some((ok, msg)) = expr_check {
-                    let (prefix, col) = if *ok { ("OK", EMERALD_OK) } else { ("ERR", CRIMSON_RED) };
+                    let (prefix, col) = if *ok { ("OK", t.ok_col) } else { ("ERR", t.err_col) };
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!("{prefix}: {msg}"))

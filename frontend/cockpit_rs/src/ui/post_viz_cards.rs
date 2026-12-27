@@ -330,7 +330,12 @@ fn draw_multi_plane_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirty
                         } else {
                             plane_changed |= slider_row(ui, "Opacity", &mut p.opacity, 0.2_f32..=1.0_f32, 88.0_f32);
                         }
-                        plane_changed |= ui.checkbox(&mut p.show_contours, "Contours").changed();
+                        if ui.checkbox(&mut p.show_contours, "Contours").changed() {
+                            if idx == 0 {
+                                state.post.show_iso_lines = p.show_contours;
+                            }
+                            plane_changed = true;
+                        }
                     });
                 }
 
@@ -378,6 +383,9 @@ fn draw_iso_surfaces_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirt
             .show(ui, |ui| {
                 let mut changed = false;
                 for i in 0..3 {
+                    let cur_field = state.post.viz.iso.layers[i].field;
+                    let (lo, hi) = iso_range_for(cur_field, state);
+                    let mut picked_field: Option<ScalarFieldId> = None;
                     let layer = &mut state.post.viz.iso.layers[i];
                     egui::Frame::new()
                         .fill(t.panel)
@@ -401,14 +409,10 @@ fn draw_iso_surfaces_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirt
                                     });
                                 if next_field != layer.field {
                                     layer.field = next_field;
-                                    let (lo, hi) = iso_range_for(next_field);
-                                    if !(lo..=hi).contains(&layer.iso_value) {
-                                        layer.iso_value = 0.5_f32 * (lo + hi);
-                                    }
+                                    picked_field = Some(next_field);
                                     changed = true;
                                 }
                             });
-                            let (lo, hi) = iso_range_for(layer.field);
                             let sw = (ui.available_width() - 56.0_f32).max(56.0_f32);
                             changed |= slider_row(ui, "Val", &mut layer.iso_value, lo..=hi, sw);
                             ui.horizontal(|ui| {
@@ -431,6 +435,13 @@ fn draw_iso_surfaces_card(ui: &mut egui::Ui, state: &mut CockpitState, view_dirt
                             });
                             changed |= slider_row(ui, "Alpha", &mut layer.opacity, 0.05_f32..=1.0_f32, sw);
                         });
+                    if let Some(nf) = picked_field {
+                        let (nlo, nhi) = iso_range_for(nf, state);
+                        let layer = &mut state.post.viz.iso.layers[i];
+                        if !(nlo..=nhi).contains(&layer.iso_value) {
+                            layer.iso_value = 0.5_f32 * (nlo + nhi);
+                        }
+                    }
                     if i < 2 {
                         ui.add_space(3.0_f32);
                     }
@@ -684,10 +695,25 @@ pub fn draw_post_animation_bar(ui: &egui::Ui, vp_rect: Rect, state: &mut Cockpit
                             format!("{:3.0}%", anim.phase * 100.0_f32)
                         };
                         ui.label(RichText::new(readout).monospace().size(9.5_f32).color(t.text_muted));
+                        let anim_mode = anim.mode;
+                        let anim_phase = anim.phase;
                         if changed {
-                            match anim.mode {
-                                AnimationMode::PlaneSweep => state.post.viz.dirty_planes = true,
-                                AnimationMode::IsoSweep => state.post.viz.dirty_iso = true,
+                            match anim_mode {
+                                AnimationMode::PlaneSweep => {
+                                    let axis = crate::state::post_state::detect_dominant_axis(state.surface.aabb_min, state.surface.aabb_max);
+                                    let span = (state.surface.aabb_max[axis] - state.surface.aabb_min[axis]).abs().max(1.0e-3_f64) as f32;
+                                    let s = (anim_phase * 2.0_f32 - 1.0_f32) * 0.38_f32 * span;
+                                    let nu = unit_normal(state.post.section_plane.normal);
+                                    let origin = [nu[0] * s, nu[1] * s, nu[2] * s];
+                                    state.post.section_plane.origin = origin;
+                                    state.post.viz.planes[0].origin = origin;
+                                    state.post.viz.dirty_planes = true;
+                                }
+                                AnimationMode::IsoSweep => {
+                                    let (lo, hi) = iso_range_for(state.post.viz.iso.layers[0].field, state);
+                                    state.post.viz.iso.layers[0].iso_value = lo + (hi - lo) * anim_phase;
+                                    state.post.viz.dirty_iso = true;
+                                }
                                 _ => {}
                             }
                             state.viewport_dirty = true;
@@ -697,7 +723,10 @@ pub fn draw_post_animation_bar(ui: &egui::Ui, vp_rect: Rect, state: &mut Cockpit
         });
 }
 
-fn iso_range_for(field: ScalarFieldId) -> (f32, f32) {
+fn iso_range_for(field: ScalarFieldId, state: &CockpitState) -> (f32, f32) {
+    if state.post.has_real_field && field == state.post.active_field && state.post.max_val > state.post.min_val {
+        return (state.post.min_val, state.post.max_val);
+    }
     match field {
         ScalarFieldId::Temperature => (1070.0_f32, 1415.0_f32),
         ScalarFieldId::Pressure => (-45_000.0_f32, 35_000.0_f32),

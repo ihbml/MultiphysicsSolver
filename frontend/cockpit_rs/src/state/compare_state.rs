@@ -163,6 +163,7 @@ impl CompareState {
         }
 
         let use_cell_ids = surf.tri_cell_id.len() == n_tris
+            && (n_tris <= 1 || surf.tri_cell_id.iter().any(|&cid| cid != 0))
             && surf
                 .tri_cell_id
                 .iter()
@@ -537,5 +538,22 @@ mod tests {
         cmp.push_opt_pareto_point("Opt-New".into(), 160.0, 5.0);
         assert_eq!(cmp.runs.len(), before + 1);
         assert!(!cmp.runs.last().unwrap().pareto_optimal);
+    }
+
+    #[test]
+    fn apply_real_delta_ignores_all_zero_tri_cell_ids() {
+        let mut surf = build_demo_turbine_blade();
+        let n_tris = surf.indices.len() / 3;
+        assert!(n_tris > 1);
+        surf.tri_cell_id = vec![0u32; n_tris];
+        let mut deltas: Vec<f32> = (0..n_tris).map(|i| (i as f32) * 0.1_f32 - 5.0_f32).collect();
+        deltas[0] = -2.0_f32;
+        deltas[1] = 8.5_f32;
+
+        let mut cmp = CompareState::from_surface(&surf);
+        cmp.apply_real_delta_scalars(&surf, &deltas, "cell_id_or_direct");
+        assert!((cmp.delta_cell_scalars[0] - (-2.0_f32)).abs() < 1.0e-5_f32);
+        assert!((cmp.delta_cell_scalars[1] - 8.5_f32).abs() < 1.0e-5_f32);
+        assert!(cmp.delta_max_k >= 8.5_f32);
     }
 }

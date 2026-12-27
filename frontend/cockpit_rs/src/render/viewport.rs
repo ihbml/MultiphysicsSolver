@@ -418,7 +418,7 @@ impl ViewportRenderer {
         self.post_viz.write_uniforms(queue, post);
     }
 
-    pub fn volume_grid(&self) -> Option<&VolumeGrid3D> {
+    pub fn volume_grid(&self) -> Option<std::sync::Arc<VolumeGrid3D>> {
         self.post_viz.volume_grid()
     }
 

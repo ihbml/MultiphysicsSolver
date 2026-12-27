@@ -7,8 +7,8 @@ use glam::Vec2;
 
 use crate::app_backend::{dispatch_backend_actions, handle_ipc_event};
 use crate::app_post_viz::{
-    apply_post_mode_preset, apply_project_field_presets, build_sci_uniforms,
-    collect_project_field_presets, dispatch_geometry_import, export_sample_report_to_path,
+    apply_post_mode_preset, build_sci_uniforms,
+    dispatch_geometry_import, export_sample_report_to_path,
     handle_post_export_actions, handle_post_viewport_pick, save_color_image_png,
     sync_primary_plane_to_viz, tick_post_animation,
 };
@@ -70,6 +70,7 @@ pub struct CfdCockpitApp {
     render_state: Option<egui_wgpu::RenderState>,
     ipc: Option<IpcClient>,
     shm_consumer: Option<crate::io::ShmConsumer>,
+    shm_retry_count: u8,
     pending_import_file: Option<PathBuf>,
     awaiting_initial_cad: bool,
     screenshot_path: Option<PathBuf>,
@@ -173,6 +174,7 @@ impl CfdCockpitApp {
             render_state,
             ipc,
             shm_consumer: None,
+            shm_retry_count: 0,
             pending_import_file,
             awaiting_initial_cad,
             screenshot_path: cfg.screenshot_path,
@@ -198,19 +200,39 @@ impl CfdCockpitApp {
     }
 
     fn poll_shm(&mut self) {
-        if self.state.backend.shm_connect_requested {
-            self.state.backend.shm_connect_requested = false;
+        if self.state.backend.active_solver_job_id.is_none()
+            && !self.state.solve.running
+            && self.shm_consumer.is_some()
+        {
+            self.shm_consumer = None;
+            self.state.solve.shm_connected = false;
+            self.shm_retry_count = 0;
+        }
+        let should_retry = self.state.backend.active_solver_job_id.is_some()
+            && self.shm_consumer.is_none()
+            && self.shm_retry_count < 15
+            && self.frame_counter % 15 == 0;
+        if self.state.backend.shm_connect_requested || should_retry {
+            if self.state.backend.shm_connect_requested {
+                self.state.backend.shm_connect_requested = false;
+                self.shm_retry_count = 0;
+            } else {
+                self.shm_retry_count = self.shm_retry_count.saturating_add(1);
+            }
             let ring = self.state.solve.shm_ring_name.clone();
             match crate::io::ShmConsumer::open(&ring) {
                 Ok(c) => {
                     self.shm_consumer = Some(c);
                     self.state.solve.shm_connected = true;
+                    self.shm_retry_count = 0;
                     self.state.last_status_msg = format!("Connected SHM ring '{ring}'");
                 }
                 Err(e) => {
                     self.shm_consumer = None;
                     self.state.solve.shm_connected = false;
-                    self.state.last_status_msg = format!("SHM ring '{ring}' not ready: {e}");
+                    if !should_retry {
+                        self.state.last_status_msg = format!("SHM ring '{ring}' not ready: {e}");
+                    }
                 }
             }
         }
@@ -231,10 +253,15 @@ impl CfdCockpitApp {
         if !snap.vectors.is_empty() { self.state.post.cell_vectors = snap.vectors; }
         if !snap.scalars.is_empty() {
             let n_tris = self.state.surface.triangle_count();
-            let mapped = if self.state.surface.tri_cell_id.len() == n_tris && n_tris > 0 && self.state.surface.tri_cell_id.iter().all(|&c| (c as usize) < snap.scalars.len()) {
+            let valid_ids = self.state.surface.tri_cell_id.len() == n_tris
+                && n_tris > 0
+                && (n_tris <= 1 || self.state.surface.tri_cell_id.iter().any(|&c| c != 0))
+                && self.state.surface.tri_cell_id.iter().all(|&c| (c as usize) < snap.scalars.len());
+            let mapped = if valid_ids {
                 self.state.surface.tri_cell_id.iter().map(|&c| snap.scalars[c as usize]).collect()
             } else if snap.scalars.len() == n_tris { snap.scalars.clone() } else { Vec::new() };
             self.state.post.loaded_field_raw = snap.scalars;
+            let active_nm = snap.active_field_name.clone().unwrap_or_else(|| self.state.post.loaded_field_name.clone());
             if let Some(nm) = snap.active_field_name { self.state.post.loaded_field_name = nm; }
             if let Some(m) = Some(mapped).filter(|v| !v.is_empty()) {
                 let n_verts = self.state.surface.positions_f64.len();
@@ -250,12 +277,11 @@ impl CfdCockpitApp {
                         }
                     }
                 }
-                self.state.post.vertex_scalars = vsum.into_iter().zip(vcnt).map(|(s, c)| if c > 0 { (s / f64::from(c)) as f32 } else { 0.0_f32 }).collect();
-                self.state.post.cell_scalars = m;
-                if lo.is_finite() && hi.is_finite() {
-                    self.state.post.min_val = lo;
-                    self.state.post.max_val = if (hi - lo).abs() < 1.0e-6 { lo + 1.0 } else { hi };
-                }
+                let v_scalars = vsum.into_iter().zip(vcnt).map(|(s, c)| if c > 0 { (s / f64::from(c)) as f32 } else { 0.0_f32 }).collect();
+                let lo_ok = if lo.is_finite() && hi.is_finite() { lo } else { self.state.post.min_val };
+                let hi_ok = if lo.is_finite() && hi.is_finite() { hi } else { self.state.post.max_val };
+                let mapped_id = crate::app_backend::field_id_from_name(&active_nm);
+                self.state.post.set_real_field(active_nm, mapped_id, v_scalars, m, lo_ok, hi_ok);
                 self.state.custom_field_upload_pending = true;
                 self.state.previz_dirty = true;
                 self.state.viewport_dirty = true;
@@ -263,106 +289,9 @@ impl CfdCockpitApp {
         }
     }
 
-    fn trigger_open_project(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("CFDSolver Project Intent", &["toml"]).pick_file() else { return };
-        let intent = match crate::io::ProjectIntent::load_from_path(&path) {
-            Ok(i) => i,
-            Err(e) => { self.state.last_status_msg = format!("Open project.toml failed: {e}"); return; }
-        };
-        self.state.import_unit = intent.import_unit;
-        self.state.selected_fluid_material = intent.fluid_material;
-        self.state.selected_solid_material = intent.solid_material;
-        let fallbacks = crate::state::physics_catalog::build_fallback_schemas();
-        let blocks: Vec<_> = intent.active_modules.into_iter().filter_map(|(id, var)| {
-            let sc = self.state.schema_catalog.iter().find(|s| s.module_id == id).or_else(|| fallbacks.iter().find(|s| s.module_id == id))?;
-            let mut b = crate::state::ActivePhysicsBlock::from_schema(sc);
-            crate::state::physics_catalog::hydrate_block_defaults(&mut b);
-            if !var.is_empty() { b.variant = var; }
-            Some(b)
-        }).collect();
-        if !blocks.is_empty() { self.state.active_blocks = blocks; }
-        self.state.graph.cht_params.scheme = intent.cht_scheme;
-        self.state.graph.cht_params.r_contact_m2kw = intent.cht_r_contact;
-        self.state.gizmos.farfield.upstream_l = intent.farfield_multipliers[0];
-        self.state.gizmos.farfield.downstream_l = intent.farfield_multipliers[1];
-        self.state.gizmos.farfield.lateral_l = intent.farfield_multipliers[2];
-        self.state.gizmos.mrf.rpm = intent.mrf_rpm;
-        if let Some(m) = intent.mesh {
-            self.state.backend.mesh_base_cell_mm = m.base_cell_mm;
-            self.state.backend.mesh_domain_mode = m.domain_mode;
-            self.state.backend.bl_layers = m.bl_layers;
-            self.state.backend.bl_growth_ratio = m.bl_growth_ratio;
-            self.state.backend.bl_first_layer_um = m.bl_first_layer_um;
-        }
-        self.state.backend.refinement_zones = intent.refinement_zones.into_iter().map(|z| {
-            crate::state::backend_session::RefinementZoneSpec { target_patch: z.target_patch, level: z.level, radius_m: z.radius_m, size_m: z.size_m }
-        }).collect();
-        apply_project_field_presets(&mut self.state, intent.field_presets);
-        if let Some(th) = intent.ui_theme.as_deref().and_then(CockpitThemeId::from_id_str) {
-            self.state.ui_theme = th;
-            self.state.theme_dirty = true;
-        }
-        self.state.sync_graph();
-        self.state.previz_dirty = true;
-        self.state.viewport_dirty = true;
-        self.state.last_status_msg = format!("Loaded {}", path.display());
-    }
-
     fn trigger_open_case_dialog(&mut self) {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
             self.state.backend.push_action(BackendAction::OpenCaseDir(dir));
-        }
-    }
-
-    fn trigger_save_project(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("CFDSolver Project Intent", &["toml"])
-            .set_file_name("project.toml")
-            .save_file()
-        else {
-            return;
-        };
-        let intent = crate::io::ProjectIntent {
-            schema_version: 3,
-            geometry_name: self.state.surface.name.clone(),
-            import_unit: self.state.import_unit.clone(),
-            fluid_material: self.state.selected_fluid_material.clone(),
-            solid_material: self.state.selected_solid_material.clone(),
-            active_modules: self
-                .state
-                .active_blocks
-                .iter()
-                .map(|b| (b.module_id.clone(), b.variant.clone()))
-                .collect(),
-            cht_scheme: self.state.graph.cht_params.scheme.clone(),
-            cht_r_contact: self.state.graph.cht_params.r_contact_m2kw,
-            spatial_rules_count: self.state.spatial_rules.rules.len(),
-            farfield_multipliers: [
-                self.state.gizmos.farfield.upstream_l,
-                self.state.gizmos.farfield.downstream_l,
-                self.state.gizmos.farfield.lateral_l,
-            ],
-            mrf_rpm: self.state.gizmos.mrf.rpm,
-            mesh: Some(crate::io::ProjectMeshConfig {
-                base_cell_mm: self.state.backend.mesh_base_cell_mm,
-                domain_mode: self.state.backend.mesh_domain_mode.clone(),
-                bl_layers: self.state.backend.bl_layers,
-                bl_growth_ratio: self.state.backend.bl_growth_ratio,
-                bl_first_layer_um: self.state.backend.bl_first_layer_um,
-            }),
-            refinement_zones: self.state.backend.refinement_zones.iter().map(|z| {
-                crate::io::ProjectRefinementZone { target_patch: z.target_patch.clone(), level: z.level, radius_m: z.radius_m, size_m: z.size_m }
-            }).collect(),
-            field_presets: collect_project_field_presets(&self.state),
-            ui_theme: Some(self.state.ui_theme.id_str().to_string()),
-        };
-        match intent.save_to_path(&path) {
-            Ok(()) => {
-                self.state.last_status_msg = format!("Saved {}", path.display());
-            }
-            Err(e) => {
-                self.state.last_status_msg = format!("Save project.toml failed: {e}");
-            }
         }
     }
 
@@ -382,6 +311,14 @@ impl CfdCockpitApp {
     }
 
     fn reconnect_ipc(&mut self) {
+        self.state.backend.active_geometry_id = None;
+        self.state.backend.active_mesh_id = None;
+        self.state.backend.active_run_id = None;
+        self.state.backend.active_solver_job_id = None;
+        self.state.backend.active_opt_job_id = None;
+        self.shm_consumer = None;
+        self.shm_retry_count = 0;
+        self.state.solve.shm_connected = false;
         match IpcClient::spawn_default() {
             Ok(client) => {
                 let _ = client.request_hello();
@@ -429,6 +366,10 @@ impl eframe::App for CfdCockpitApp {
         }
         let _ = &self.post_mode_init;
 
+        if self.state.backend.last_import_failed {
+            self.awaiting_initial_cad = false;
+            self.state.backend.last_import_failed = false;
+        }
         // Built-in self-screenshot mode (`--screenshot <out.png>`) for automated visual comparison
         if let Some(out_path) = self.screenshot_path.clone() {
             let captured = ctx.input(|i| {
@@ -495,8 +436,12 @@ impl eframe::App for CfdCockpitApp {
             self.state.last_status_msg = "Reset to built-in Demo Turbine Blade".into();
         }
         if top_actions.open_case_clicked { self.trigger_open_case_dialog(); }
-        if top_actions.open_project_clicked { self.trigger_open_project(); }
-        if top_actions.save_project_clicked { self.trigger_save_project(); }
+        if top_actions.open_project_clicked { crate::app_project::trigger_open_project(&mut self.state); }
+        if top_actions.save_project_clicked { crate::app_project::trigger_save_project(&mut self.state); }
+        if top_actions.export_set_clicked { self.state.backend.push_action(BackendAction::ExportSet); }
+        if top_actions.import_set_clicked { self.state.backend.push_action(BackendAction::ImportSet); }
+        if top_actions.export_ip_clicked { self.state.backend.push_action(BackendAction::ExportIp); }
+        if top_actions.interpolate_ip_clicked { self.state.backend.push_action(BackendAction::InterpolateIp); }
         if top_actions.validate_case_clicked { self.state.backend.push_action(BackendAction::ValidateCase); }
         if top_actions.generate_case_clicked { self.state.backend.push_action(BackendAction::GenerateCase); }
         if top_actions.sync_patches_clicked { self.state.backend.push_action(BackendAction::SyncPatchesToBackend); }
@@ -678,10 +623,10 @@ impl eframe::App for CfdCockpitApp {
                     let resp = ui.add(img);
                     let vp_rect = resp.rect;
                     let render_origin = vp.render_origin();
-                    let vol_grid_opt = vp.volume_grid().cloned();
+                    let vol_grid_opt = vp.volume_grid();
                     let gizmo_dragging = draw_and_handle_post_gizmos(
                         &mut self.ux, ui, vp_rect, &self.camera, render_origin,
-                        vol_grid_opt.as_ref(), &mut self.state,
+                        vol_grid_opt.as_deref(), &mut self.state,
                     );
 
                     // Camera interaction (locked while dragging a 3D plane/spline handle)
@@ -722,8 +667,8 @@ impl eframe::App for CfdCockpitApp {
                         if let Some(pos) = resp.interact_pointer_pos() {
                             if self.state.tab == WorkspaceTab::Post && self.state.post.splines.pick_mode != ProbePickMode::None {
                                 let ro = vp.render_origin();
-                                let grid = vp.volume_grid().cloned();
-                                handle_post_viewport_pick(&mut self.state, &self.camera, vp_rect, pos, ro, grid.as_ref());
+                                let grid = vp.volume_grid();
+                                handle_post_viewport_pick(&mut self.state, &self.camera, vp_rect, pos, ro, grid.as_deref());
                             } else {
                                 let local = pos - vp_rect.min;
                                 let px = (local.x * ppp).round().max(0.0) as u32;

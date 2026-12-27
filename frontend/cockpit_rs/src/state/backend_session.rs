@@ -79,6 +79,10 @@ pub enum BackendAction {
     ResetAllDefaults,
     ReconnectBackend,
     CancelActiveJob,
+    ExportSet,
+    ImportSet,
+    ExportIp,
+    InterpolateIp,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +142,7 @@ pub struct BackendSessionState {
 
     pub last_validation: Option<CaseValidateResult>,
     pub last_globe_preview: Option<GlobePreviewResult>,
+    pub last_import_failed: bool,
 
     pub pending_actions: Vec<BackendAction>,
 }
@@ -200,6 +205,7 @@ impl Default for BackendSessionState {
 
             last_validation: None,
             last_globe_preview: None,
+            last_import_failed: false,
 
             pending_actions: Vec::new(),
         }

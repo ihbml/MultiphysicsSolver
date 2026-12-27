@@ -11,10 +11,7 @@ use crate::render::camera::camera_relative_f32;
 use crate::render::CameraState;
 use crate::state::spatial_rules::{BcKind, BoundaryRule};
 use crate::state::{CockpitState, OverlayMode};
-use crate::ui::theme::{
-    AMBER_GOLD, CARBON, CRIMSON_RED, ELECTRIC_BLUE, ELECTRIC_BLUE_TINT, HAIRLINE, ROSE_RED,
-    TEXT_MUTED, TEXT_PRIMARY,
-};
+use crate::ui::theme::{current_tokens, ThemeTokens, ELECTRIC_BLUE, ROSE_RED};
 
 fn project_to_vp(vp_mat: glam::Mat4, vp_rect: Rect, p_rel: [f32; 3]) -> Option<Pos2> {
     let clip = vp_mat * Vec4::new(p_rel[0], p_rel[1], p_rel[2], 1.0);
@@ -30,16 +27,28 @@ fn project_to_vp(vp_mat: glam::Mat4, vp_rect: Rect, p_rel: [f32; 3]) -> Option<P
     Some(Pos2::new(sx, sy))
 }
 
-fn bc_accent(kind: BcKind, conflict: bool) -> Color32 {
+fn bc_accent(kind: BcKind, conflict: bool, t: &ThemeTokens) -> Color32 {
     if conflict {
-        return CRIMSON_RED;
+        return t.err_col;
     }
     match kind {
-        BcKind::Inlet => ELECTRIC_BLUE,
-        BcKind::Outlet => ELECTRIC_BLUE_TINT,
-        BcKind::ChtWall => AMBER_GOLD,
-        BcKind::RadiationWall => ROSE_RED,
-        _ => TEXT_MUTED,
+        BcKind::Inlet => {
+            if t.is_light {
+                t.info_col
+            } else {
+                ELECTRIC_BLUE
+            }
+        }
+        BcKind::Outlet => t.info_col,
+        BcKind::ChtWall => t.warn_col,
+        BcKind::RadiationWall => {
+            if t.is_light {
+                t.err_col
+            } else {
+                ROSE_RED
+            }
+        }
+        _ => t.text_muted,
     }
 }
 
@@ -139,6 +148,7 @@ pub fn draw_bc_hud_overlays(
         return;
     }
 
+    let t = current_tokens(ui.ctx());
     let aspect = vp_rect.width() / vp_rect.height().max(1.0);
     let (_, vp_mat, _) = camera.view_proj_relative(aspect, render_origin);
     let painter = ui.painter_at(vp_rect);
@@ -180,7 +190,7 @@ pub fn draw_bc_hud_overlays(
             tag,
             title,
             values,
-            accent: bc_accent(kind, conflict),
+            accent: bc_accent(kind, conflict, &t),
             conflict,
             expanded,
         });
@@ -238,7 +248,7 @@ pub fn draw_bc_hud_overlays(
         painter.rect_filled(
             badge_rect,
             CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(17, 18, 23, 240),
+            Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 240),
         );
         painter.rect_stroke(
             badge_rect,
@@ -251,8 +261,8 @@ pub fn draw_bc_hud_overlays(
             egui::Align2::CENTER_CENTER,
             pin.tag,
             egui::FontId::monospace(9.5),
-            if pin.accent == ELECTRIC_BLUE {
-                ELECTRIC_BLUE_TINT
+            if !t.is_light && pin.accent == ELECTRIC_BLUE {
+                t.info_col
             } else {
                 pin.accent
             },
@@ -275,12 +285,12 @@ pub fn draw_bc_hud_overlays(
         painter.rect_filled(
             rect,
             CornerRadius::same(2),
-            Color32::from_rgba_unmultiplied(CARBON.r(), CARBON.g(), CARBON.b(), 238),
+            Color32::from_rgba_unmultiplied(t.panel.r(), t.panel.g(), t.panel.b(), 238),
         );
         painter.rect_stroke(
             rect,
             CornerRadius::same(2),
-            Stroke::new(1.0_f32, if pin.conflict { CRIMSON_RED } else { HAIRLINE }),
+            Stroke::new(1.0_f32, if pin.conflict { t.err_col } else { t.hairline }),
             egui::StrokeKind::Inside,
         );
         // 3px semantic left accent stripe
@@ -294,14 +304,14 @@ pub fn draw_bc_hud_overlays(
             egui::Align2::LEFT_TOP,
             &pin.title,
             egui::FontId::proportional(10.5),
-            TEXT_PRIMARY,
+            t.text_primary,
         );
         painter.text(
             Pos2::new(rect.left() + 8.0, rect.top() + 20.0),
             egui::Align2::LEFT_TOP,
             &pin.values,
             egui::FontId::monospace(9.5),
-            TEXT_MUTED,
+            t.text_muted,
         );
         if pin.conflict {
             painter.text(
@@ -309,7 +319,7 @@ pub fn draw_bc_hud_overlays(
                 egui::Align2::LEFT_TOP,
                 "OVERLAP CONFLICT",
                 egui::FontId::monospace(9.0),
-                CRIMSON_RED,
+                t.err_col,
             );
         }
 

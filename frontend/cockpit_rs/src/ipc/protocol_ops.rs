@@ -359,6 +359,48 @@ pub struct TelemetryHistoryResult {
     pub events: Vec<TelemetryEventEntry>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SetupExportResult {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub n_modules: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct SetupImportResult {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub n_modules: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ResultsExportIpResult {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub n_cells: usize,
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ResultsInterpolateResult {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub n_cells: usize,
+    #[serde(default)]
+    pub fields: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

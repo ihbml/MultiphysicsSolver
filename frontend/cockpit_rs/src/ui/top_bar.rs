@@ -7,10 +7,7 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Shape, Stroke};
 
 use crate::state::{BackendStatus, CockpitState, WorkspaceTab};
 use crate::ui::display_units::{LengthUnit, PressureUnit, TempUnit};
-use crate::ui::theme::{
-    apply_cockpit_theme, current_tokens, matte_toggle, CockpitThemeId, AMBER_GOLD, CRIMSON_RED,
-    EMERALD_OK,
-};
+use crate::ui::theme::{apply_cockpit_theme, current_tokens, matte_toggle, CockpitThemeId};
 use crate::ui::toasts::draw_active_job_pill;
 
 #[derive(Debug, Default)]
@@ -19,6 +16,10 @@ pub struct TopBarActions {
     pub open_case_clicked: bool,
     pub open_project_clicked: bool,
     pub save_project_clicked: bool,
+    pub export_set_clicked: bool,
+    pub import_set_clicked: bool,
+    pub export_ip_clicked: bool,
+    pub interpolate_ip_clicked: bool,
     pub validate_case_clicked: bool,
     pub generate_case_clicked: bool,
     pub sync_patches_clicked: bool,
@@ -67,8 +68,13 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
         )
         .show(ctx, |ui| {
             let full_rect = ui.max_rect();
+            let narrow = full_rect.width() < 1160.0_f32;
 
             ui.horizontal_centered(|ui| {
+                if narrow {
+                    ui.spacing_mut().item_spacing.x = 3.0_f32;
+                    ui.spacing_mut().button_padding.x = 4.5_f32;
+                }
                 // Left zone: Hex brand mark + CFDSolver + version + File/View menus
                 let (mark_rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
                 draw_hex_brand_mark(ui.painter(), mark_rect.center(), t.primary_cta, t.primary_cta_fg);
@@ -122,6 +128,25 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                         actions.save_project_clicked = true;
                         ui.close_menu();
                     }
+                    ui.menu_button("Setup (.set) & Warm-Start (.ip)", |ui| {
+                        if ui.button("Export Setup (.set)...").clicked() {
+                            actions.export_set_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Import Setup (.set)...").clicked() {
+                            actions.import_set_clicked = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Export Warm-Start (.ip)...").clicked() {
+                            actions.export_ip_clicked = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Interpolate Fields (.ip)...").clicked() {
+                            actions.interpolate_ip_clicked = true;
+                            ui.close_menu();
+                        }
+                    });
                     ui.separator();
                     if ui.button("Validate Case").clicked() {
                         actions.validate_case_clicked = true;
@@ -234,21 +259,21 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match &state.backend_status {
                         BackendStatus::Ready(_) => {
-                            ui.label(RichText::new("Ready").size(11.0).color(EMERALD_OK));
+                            ui.label(RichText::new("Ready").size(11.0).color(t.ok_col));
                             let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot_rect.center(), 3.5, EMERALD_OK);
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, t.ok_col);
                         }
                         BackendStatus::Connecting => {
-                            ui.label(RichText::new("Connecting").size(11.0).color(AMBER_GOLD));
+                            ui.label(RichText::new("Connecting").size(11.0).color(t.warn_col));
                             let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot_rect.center(), 3.5, AMBER_GOLD);
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, t.warn_col);
                         }
                         BackendStatus::Error(err) => {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("Reconnect").size(10.0).color(CRIMSON_RED))
+                                    egui::Button::new(RichText::new("Reconnect").size(10.0).color(t.err_col))
                                         .fill(t.active_pill)
-                                        .stroke(Stroke::new(1.0_f32, CRIMSON_RED.gamma_multiply(0.7_f32)))
+                                        .stroke(Stroke::new(1.0_f32, t.err_col.gamma_multiply(0.7_f32)))
                                         .corner_radius(CornerRadius::same(2)),
                                 )
                                 .on_hover_text(format!("Backend offline: {err}. Click to reconnect."))
@@ -257,7 +282,7 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                                 actions.reconnect_clicked = true;
                             }
                             let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(dot_rect.center(), 3.5, CRIMSON_RED);
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, t.err_col);
                         }
                     }
 
@@ -288,26 +313,44 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                 });
             });
 
-            // Truly centered workflow tabs strip measured dynamically from actual text widths.
-            let tab_font = FontId::proportional(11.5);
-            let h_pad = 14.0_f32;
-            let gap = 2.0_f32;
+            // Truly centered workflow tabs strip clamped strictly between left and right zones.
+            let tab_font = FontId::proportional(if narrow { 11.0_f32 } else { 11.5_f32 });
+            let btn_pad_x = if narrow { 4.5_f32 } else { 7.0_f32 };
+            let h_pad = btn_pad_x * 2.0_f32 + 1.0_f32;
+            let gap = if narrow { 1.0_f32 } else { 2.0_f32 };
             let mut total_tabs_w = 0.0_f32;
             for (i, tab) in WorkspaceTab::ALL.iter().enumerate() {
-                let g = ui.painter().layout_no_wrap(tab.label().to_string(), tab_font.clone(), t.text_primary);
+                let lbl = if narrow && *tab == WorkspaceTab::CadDomain {
+                    "CAD"
+                } else {
+                    tab.label()
+                };
+                let g = ui.painter().layout_no_wrap(lbl.to_string(), tab_font.clone(), t.text_primary);
                 total_tabs_w += g.size().x + h_pad + if i > 0 { gap } else { 0.0 };
             }
-            let tabs_rect = Rect::from_center_size(
-                full_rect.center(),
-                egui::vec2(total_tabs_w.ceil(), full_rect.height()),
+            let min_x = full_rect.left() + 260.0_f32;
+            let max_x = (full_rect.right() - 210.0_f32).max(min_x + 40.0_f32);
+            let avail_w = (max_x - min_x).max(40.0_f32);
+            let strip_w = total_tabs_w.ceil().min(avail_w);
+            let clamped_left = (full_rect.center().x - strip_w * 0.5_f32)
+                .clamp(min_x, (max_x - strip_w).max(min_x));
+            let tabs_rect = Rect::from_min_size(
+                Pos2::new(clamped_left, full_rect.top()),
+                egui::vec2(strip_w, full_rect.height()),
             );
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(tabs_rect), |ui| {
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = gap;
+                    ui.spacing_mut().button_padding.x = btn_pad_x;
                     for (i, tab) in WorkspaceTab::ALL.iter().enumerate() {
                         let active = state.tab == *tab;
                         let fill = if active { t.active_pill } else { Color32::TRANSPARENT };
-                        let txt = RichText::new(tab.label()).size(11.5).color(if active {
+                        let lbl = if narrow && *tab == WorkspaceTab::CadDomain {
+                            "CAD"
+                        } else {
+                            tab.label()
+                        };
+                        let txt = RichText::new(lbl).font(tab_font.clone()).color(if active {
                             t.text_primary
                         } else {
                             t.text_muted

@@ -194,6 +194,84 @@ pub fn build_mesh_generate_params(state: &CockpitState, case_dir: &Path, out_buf
     params
 }
 
+/// Maps backend OpenFOAM field names to canonical viewport `ScalarFieldId` presets.
+pub fn field_id_from_name(name: &str) -> Option<crate::state::post_state::ScalarFieldId> {
+    use crate::state::post_state::ScalarFieldId as F;
+    match name {
+        "T" | "Temperature" => Some(F::Temperature),
+        "p" | "p_rgh" | "Pressure" => Some(F::Pressure),
+        "U" | "VelocityMag" => Some(F::VelocityMag),
+        "Cp" => Some(F::Cp),
+        "yPlus" | "y+" => Some(F::YPlus),
+        "Q_criterion" | "Q" => Some(F::QCriterion),
+        _ => None,
+    }
+}
+
+/// Returns `(rho [kg/m^3], nu [m^2/s])` for the selected fluid material (air fallback).
+pub fn fluid_rho_nu(state: &CockpitState) -> (f64, f64) {
+    if let Some(m) = state.materials.iter().find(|m| m.name == state.selected_fluid_material) {
+        let rho = m.density.max(1e-6);
+        (rho, (m.viscosity.unwrap_or(1.825e-5).max(1e-12) / rho).max(1e-9))
+    } else {
+        (1.225, 1.5e-5)
+    }
+}
+
+/// Extracts scalar magnitudes from a JSON array/number payload (vectors become L2 norms).
+pub fn extract_field_scalars(val: &Value) -> Vec<f32> {
+    match val {
+        Value::Array(items) => items
+            .iter()
+            .map(|e| match e {
+                Value::Number(n) => n.as_f64().unwrap_or(f64::NAN) as f32,
+                Value::Array(c) => c.iter().filter_map(|x| x.as_f64()).map(|x| x * x).sum::<f64>().sqrt() as f32,
+                _ => f32::NAN,
+            })
+            .collect(),
+        Value::Number(n) => vec![n.as_f64().unwrap_or(f64::NAN) as f32],
+        _ => Vec::new(),
+    }
+}
+
+/// Averages cell scalars to vertices, updates colormap/range, and marks viewport dirty.
+pub fn apply_cell_scalars_to_post(
+    state: &mut CockpitState,
+    cell_scalars: Vec<f32>,
+    colormap: Option<crate::render::colormaps::ColormapId>,
+    zero_lock: bool,
+    real_meta: Option<(String, Option<crate::state::post_state::ScalarFieldId>)>,
+) {
+    let (n_verts, n_tris) = (state.surface.positions_f64.len(), cell_scalars.len().min(state.surface.indices.len() / 3));
+    let (mut vert_sum, mut vert_cnt) = (vec![0.0_f64; n_verts], vec![0u32; n_verts]);
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for (t, &v) in cell_scalars.iter().enumerate() {
+        if v.is_finite() { lo = lo.min(v); hi = hi.max(v); }
+        if t < n_tris && v.is_finite() {
+            for k in 0..3 {
+                let vi = state.surface.indices[t * 3 + k] as usize;
+                if vi < n_verts { vert_sum[vi] += f64::from(v); vert_cnt[vi] += 1; }
+            }
+        }
+    }
+    let vertex_scalars = vert_sum.into_iter().zip(vert_cnt)
+        .map(|(s, c)| if c > 0 { (s / f64::from(c)) as f32 } else { 0.0_f32 }).collect();
+    if !lo.is_finite() || !hi.is_finite() { lo = 0.0; hi = 1.0; }
+    else if (hi - lo).abs() < 1.0e-6 { hi = lo + 1.0; }
+    if zero_lock { let lim = lo.abs().max(hi.abs()).max(1.0e-6); lo = -lim; hi = lim; }
+    if let Some(cmap) = colormap { state.post.colormap = cmap; }
+    state.post.zero_lock = zero_lock; state.post.flat_per_cell = true;
+    if let Some((nm, id)) = real_meta {
+        state.post.set_real_field(nm, id, vertex_scalars, cell_scalars, lo, hi);
+    } else {
+        state.post.min_val = lo; state.post.max_val = hi; state.post.auto_range = false;
+        state.post.cell_scalars = cell_scalars; state.post.vertex_scalars = vertex_scalars;
+    }
+    state.shading = crate::state::ShadingMode::UnlitScientific;
+    state.sci_lut_dirty = true; state.custom_field_upload_pending = true;
+    state.previz_dirty = true; state.viewport_dirty = true;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

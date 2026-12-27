@@ -46,6 +46,10 @@ pub struct ThemeTokens {
     pub primary_cta: Color32,
     pub primary_cta_fg: Color32,
     pub tab_underline: Color32,
+    pub ok_col: Color32,
+    pub warn_col: Color32,
+    pub err_col: Color32,
+    pub info_col: Color32,
     pub is_light: bool,
 }
 
@@ -143,6 +147,10 @@ impl CockpitThemeId {
                 primary_cta: ELECTRIC_BLUE,
                 primary_cta_fg: Color32::WHITE,
                 tab_underline: ELECTRIC_BLUE,
+                ok_col: EMERALD_OK,
+                warn_col: AMBER_GOLD,
+                err_col: CRIMSON_RED,
+                info_col: ELECTRIC_BLUE_TINT,
                 is_light: false,
             },
             Self::CarbonCyberT4 => ThemeTokens {
@@ -157,6 +165,10 @@ impl CockpitThemeId {
                 primary_cta: ELECTRIC_VIOLET,
                 primary_cta_fg: Color32::WHITE,
                 tab_underline: ACID_LIME,
+                ok_col: EMERALD_OK,
+                warn_col: AMBER_GOLD,
+                err_col: CRIMSON_RED,
+                info_col: ELECTRIC_BLUE_TINT,
                 is_light: false,
             },
             Self::ElectricPrecisionT2 => ThemeTokens {
@@ -171,6 +183,10 @@ impl CockpitThemeId {
                 primary_cta: ELECTRIC_BLUE,
                 primary_cta_fg: Color32::WHITE,
                 tab_underline: VIBRANT_PINK,
+                ok_col: EMERALD_OK,
+                warn_col: AMBER_GOLD,
+                err_col: CRIMSON_RED,
+                info_col: ELECTRIC_BLUE_TINT,
                 is_light: false,
             },
             Self::ThermalGoldT5 => ThemeTokens {
@@ -185,6 +201,10 @@ impl CockpitThemeId {
                 primary_cta: AMBER_GOLD,
                 primary_cta_fg: Color32::from_rgb(0x18, 0x13, 0x0B),
                 tab_underline: AMBER_GOLD,
+                ok_col: EMERALD_OK,
+                warn_col: AMBER_GOLD,
+                err_col: CRIMSON_RED,
+                info_col: ELECTRIC_BLUE_TINT,
                 is_light: false,
             },
             Self::HighEnergyRoseT6 => ThemeTokens {
@@ -199,6 +219,10 @@ impl CockpitThemeId {
                 primary_cta: ROSE_RED,
                 primary_cta_fg: Color32::WHITE,
                 tab_underline: Color32::from_rgb(0xF4, 0xEB, 0x06),
+                ok_col: EMERALD_OK,
+                warn_col: AMBER_GOLD,
+                err_col: CRIMSON_RED,
+                info_col: ELECTRIC_BLUE_TINT,
                 is_light: false,
             },
             Self::WarmEditorialT1 => ThemeTokens {
@@ -213,6 +237,10 @@ impl CockpitThemeId {
                 primary_cta: Color32::from_rgb(0x47, 0x43, 0x26),
                 primary_cta_fg: Color32::from_rgb(0xF8, 0xF2, 0xEC),
                 tab_underline: VIBRANT_PINK,
+                ok_col: Color32::from_rgb(0x04, 0x78, 0x57),
+                warn_col: Color32::from_rgb(0xB4, 0x53, 0x09),
+                err_col: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+                info_col: Color32::from_rgb(0x1D, 0x4E, 0xD8),
                 is_light: true,
             },
         }

@@ -221,6 +221,8 @@ impl Default for UnitRegistry {
         add("gamma", Typed::scalar(Dim::ZERO), "—", "Ratio of specific heats");
         add("yPlus", Typed::scalar(Dim::ZERO), "—", "Wall y+");
         add("x", Typed::scalar(LENGTH), "m", "Axial coordinate");
+        add("y", Typed::scalar(LENGTH), "m", "Radial coordinate");
+        add("z", Typed::scalar(LENGTH), "m", "Spanwise coordinate");
         Self { symbols }
     }
 }
@@ -394,31 +396,18 @@ impl Parser {
     }
 
     fn term(&mut self) -> Result<Ast, UnitError> {
-        let mut a = self.power()?;
+        let mut a = self.unary()?;
         while let Some(c @ ('*' | '/')) = self.peek().and_then(|t| match t {
             Token::Op(c) => Some(*c),
             _ => None,
         }) {
             self.pos += 1;
-            let b = self.power()?;
+            let b = self.unary()?;
             a = Ast::Bin {
                 op: c,
                 a: Box::new(a),
                 b: Box::new(b),
             };
-        }
-        Ok(a)
-    }
-
-    fn power(&mut self) -> Result<Ast, UnitError> {
-        let a = self.unary()?;
-        if self.op('^').is_some() {
-            let b = self.power()?;
-            return Ok(Ast::Bin {
-                op: '^',
-                a: Box::new(a),
-                b: Box::new(b),
-            });
         }
         Ok(a)
     }
@@ -430,7 +419,20 @@ impl Parser {
         if self.op('+').is_some() {
             return self.unary();
         }
-        self.atom()
+        self.power()
+    }
+
+    fn power(&mut self) -> Result<Ast, UnitError> {
+        let a = self.atom()?;
+        if self.op('^').is_some() {
+            let b = self.unary()?;
+            return Ok(Ast::Bin {
+                op: '^',
+                a: Box::new(a),
+                b: Box::new(b),
+            });
+        }
+        Ok(a)
     }
 
     fn atom(&mut self) -> Result<Ast, UnitError> {
@@ -506,9 +508,8 @@ fn check_ast(ast: &Ast, reg: &UnitRegistry) -> Result<Typed, UnitError> {
             let right = check_ast(b, reg)?;
             match *op {
                 '+' | '-' => {
-                    if left.shape != Shape::Any
-                        && right.shape != Shape::Any
-                        && left.shape != right.shape
+                    if (left.shape == Shape::Vector && right.shape != Shape::Vector)
+                        || (right.shape == Shape::Vector && left.shape != Shape::Vector)
                     {
                         return Err(UnitError::Shape(format!(
                             "cannot {} {} and {}",
@@ -587,6 +588,14 @@ fn check_ast(ast: &Ast, reg: &UnitRegistry) -> Result<Typed, UnitError> {
                     if right.shape == Shape::Vector {
                         return Err(UnitError::Shape("exponent must be a scalar".to_string()));
                     }
+                    if !right.literal && !right.dim.is_zero() {
+                        return Err(UnitError::Mismatch {
+                            op: "raise",
+                            left: describe(&left),
+                            right: describe(&right),
+                            hint: "exponent must be dimensionless".to_string(),
+                        });
+                    }
                     let dim = if let Some(exp) = const_scalar(b) {
                         if left.literal {
                             Dim::ZERO
@@ -658,6 +667,21 @@ fn check_ast(ast: &Ast, reg: &UnitRegistry) -> Result<Typed, UnitError> {
                         ));
                     }
                     Ok(typed[0])
+                }
+                "ln" | "exp" | "sin" | "cos" => {
+                    expect_arity(name, &typed, 1)?;
+                    if typed[0].shape == Shape::Vector {
+                        return Err(UnitError::Shape(format!("{name}() expects a scalar")));
+                    }
+                    if !typed[0].literal && !typed[0].dim.is_zero() {
+                        return Err(UnitError::Mismatch {
+                            op: "apply",
+                            left: name.clone(),
+                            right: describe(&typed[0]),
+                            hint: "argument must be dimensionless".to_string(),
+                        });
+                    }
+                    Ok(Typed::scalar(Dim::ZERO))
                 }
                 "min" | "max" => {
                     expect_arity(name, &typed, 2)?;

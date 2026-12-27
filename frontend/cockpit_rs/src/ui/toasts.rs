@@ -3,9 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align2, Color32, CornerRadius, Id, LayerId, Order, Pos2, Rect, RichText, Stroke};
+use egui::{Align2, Color32, CornerRadius, Id, Order, Pos2, Rect, RichText, Stroke};
 
-use crate::ui::theme::{current_tokens, AMBER_GOLD, CRIMSON_RED, ELECTRIC_BLUE_TINT, EMERALD_OK};
+use crate::ui::theme::{current_tokens, ThemeTokens};
 
 const MAX_TOASTS: usize = 4;
 
@@ -18,12 +18,12 @@ pub enum ToastKind {
 }
 
 impl ToastKind {
-    fn accent(self) -> Color32 {
+    fn accent(self, t: &ThemeTokens) -> Color32 {
         match self {
-            Self::Info => ELECTRIC_BLUE_TINT,
-            Self::Success => EMERALD_OK,
-            Self::Warn => AMBER_GOLD,
-            Self::Error => CRIMSON_RED,
+            Self::Info => t.info_col,
+            Self::Success => t.ok_col,
+            Self::Warn => t.warn_col,
+            Self::Error => t.err_col,
         }
     }
 
@@ -63,17 +63,24 @@ pub fn prune_expired_toasts(list: &mut Vec<ToastEntry>, now: Instant) -> bool {
     !list.is_empty()
 }
 
-/// Paints a matte dark backdrop scrim beneath foreground modals with zero layout side-effects.
+/// Paints a matte dark backdrop scrim beneath foreground modals and blocks pointer pass-through.
 pub fn draw_modal_scrim(ctx: &egui::Context, visible: bool) {
     if !visible {
         return;
     }
     let rect = ctx.screen_rect();
-    ctx.layer_painter(LayerId::new(Order::Middle, Id::new("modal_scrim_layer"))).rect_filled(
-        rect,
-        CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(8, 9, 12, 132),
-    );
+    egui::Area::new(Id::new("modal_scrim_area"))
+        .order(Order::Middle)
+        .fixed_pos(rect.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(rect.size(), egui::Sense::click_and_drag());
+            ui.painter().rect_filled(
+                r,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(8, 9, 12, 132),
+            );
+        });
 }
 
 /// Renders active toasts top-center below the header (`y = 66.0`). Clicking any toast dismisses it.
@@ -96,7 +103,7 @@ pub fn draw_toast_stack(ctx: &egui::Context, toasts: &mut Vec<ToastEntry>) {
                     let remain = (entry.duration_s - age).max(0.0_f32);
                     let fade = (remain / 0.45_f32).clamp(0.0_f32, 1.0_f32);
                     let alpha = (fade * 242.0_f32).round() as u8;
-                    let accent = entry.kind.accent().gamma_multiply(fade);
+                    let accent = entry.kind.accent(&t).gamma_multiply(fade);
                     let fill = Color32::from_rgba_unmultiplied(t.elevated.r(), t.elevated.g(), t.elevated.b(), alpha);
                     let border = t.active_border.gamma_multiply(fade);
                     let text_col = t.text_primary.gamma_multiply(fade);
@@ -145,21 +152,21 @@ pub fn draw_active_job_pill(ui: &mut egui::Ui, label: &str, can_cancel: bool) ->
     let mut cancel_clicked = false;
     egui::Frame::new()
         .fill(t.active_pill)
-        .stroke(Stroke::new(1.0_f32, AMBER_GOLD.gamma_multiply(0.65_f32)))
+        .stroke(Stroke::new(1.0_f32, t.warn_col.gamma_multiply(0.65_f32)))
         .corner_radius(CornerRadius::same(2))
         .inner_margin(egui::Margin::symmetric(6, 1))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0_f32;
                 let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(6.0_f32, 6.0_f32), egui::Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 2.5_f32, AMBER_GOLD);
+                ui.painter().circle_filled(dot_rect.center(), 2.5_f32, t.warn_col);
                 ui.label(RichText::new(label).monospace().size(9.5_f32).color(t.text_primary));
                 if can_cancel
                     && ui
                         .add(
-                            egui::Button::new(RichText::new("Cancel").size(9.0_f32).color(CRIMSON_RED))
+                            egui::Button::new(RichText::new("Cancel").size(9.0_f32).color(t.err_col))
                                 .fill(t.elevated)
-                                .stroke(Stroke::new(1.0_f32, CRIMSON_RED.gamma_multiply(0.6_f32)))
+                                .stroke(Stroke::new(1.0_f32, t.err_col.gamma_multiply(0.6_f32)))
                                 .corner_radius(CornerRadius::same(2)),
                         )
                         .on_hover_text("Cancel active backend job")

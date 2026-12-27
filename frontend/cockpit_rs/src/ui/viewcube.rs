@@ -5,7 +5,7 @@ use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke};
 use glam::{DVec3, Vec3};
 
 use crate::render::{CameraPreset, CameraState};
-use crate::ui::theme::{CARBON, ELECTRIC_BLUE, ELECTRIC_BLUE_TINT, HAIRLINE, TEXT_PRIMARY};
+use crate::ui::theme::{current_tokens, ELECTRIC_BLUE, ELECTRIC_BLUE_TINT, HAIRLINE, TEXT_PRIMARY};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewCubeAction {
@@ -91,7 +91,7 @@ fn cube_faces() -> [CubeFace; 6] {
     ]
 }
 
-pub const FACE_LABEL_MIN_NZ: f32 = 0.24_f32;
+pub const FACE_LABEL_MIN_NZ: f32 = 0.40_f32;
 
 /// Returns whether a ViewCube face label should be drawn for camera-space normal `nz`.
 pub fn should_draw_face_label(nz: f32) -> bool {
@@ -138,6 +138,7 @@ pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Opti
     );
 
     // Home button (vector house icon) tucked beside top-left of ViewCube
+    let t = current_tokens(ui.ctx());
     let home_rect = Rect::from_center_size(
         Pos2::new(center.x - 44.0_f32, center.y - 34.0_f32),
         egui::vec2(22.0_f32, 22.0_f32),
@@ -146,16 +147,16 @@ pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Opti
         .interact(home_rect, ui.id().with("viewcube_home"), egui::Sense::click())
         .on_hover_text("Home View (ISO + Fit)");
     let home_hov = home_resp.hovered();
-    painter.rect_filled(home_rect, CornerRadius::same(2), CARBON);
+    painter.rect_filled(home_rect, CornerRadius::same(2), t.panel);
     painter.rect_stroke(
         home_rect,
         CornerRadius::same(2),
         Stroke::new(
             1.0_f32,
             if home_hov {
-                ELECTRIC_BLUE_TINT
+                t.info_col
             } else {
-                HAIRLINE
+                t.hairline
             },
         ),
         egui::StrokeKind::Inside,
@@ -167,9 +168,9 @@ pub fn draw_viewcube(ui: &egui::Ui, vp_rect: Rect, camera: &CameraState) -> Opti
         Pos2::new(hc.x - 6.5_f32, hc.y - 0.5_f32),
     ];
     let icon_col = if home_hov {
-        ELECTRIC_BLUE_TINT
+        t.info_col
     } else {
-        TEXT_PRIMARY
+        t.text_primary
     };
     painter.add(Shape::convex_polygon(roof, icon_col, Stroke::NONE));
     painter.rect_filled(

@@ -203,7 +203,12 @@ fn emit_oriented_tri(
     let v2 = Vec3::from(p2);
     let geo = (v1 - v0).cross(v2 - v0);
     let geo_len2 = geo.length_squared();
-    if geo_len2 < 1e-20 {
+    let span = grid.span();
+    let min_cell_h = (span[0] / (grid.dims[0].saturating_sub(1).max(1) as f32))
+        .min(span[1] / (grid.dims[1].saturating_sub(1).max(1) as f32))
+        .min(span[2] / (grid.dims[2].saturating_sub(1).max(1) as f32));
+    let area2_eps = (min_cell_h * min_cell_h * 1.0e-6_f32).max(1.0e-30_f32);
+    if geo_len2 < area2_eps {
         return;
     }
     let geo_n = geo / geo_len2.sqrt();

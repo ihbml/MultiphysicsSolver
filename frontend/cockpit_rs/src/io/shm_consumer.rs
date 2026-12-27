@@ -56,7 +56,7 @@ impl ShmConsumer {
             return None;
         }
 
-        let field_names: Vec<String> = meta.into_iter().map(|(name, _, _, _)| name).collect();
+        let field_names: Vec<String> = meta.iter().map(|(name, _, _, _)| name.clone()).collect();
         let residuals = if field_names.iter().any(|n| n == "residuals") {
             match self
                 .ring
@@ -94,14 +94,46 @@ impl ShmConsumer {
         let mut scalars = Vec::new();
         let mut vectors = Vec::new();
         if let Some(ref fname) = active_field_name {
-            if let Ok(Some((_st, _tm, _count, comps))) =
-                self.ring.read_field_typed(fname, SHM_DTYPE_F32, &mut self.scratch)
-            {
-                let vals: Vec<f32> = self
-                    .scratch
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
+            let meta_dtype = meta
+                .iter()
+                .find(|(name, _, _, _)| name == fname)
+                .map(|(_, dtype, _, _)| *dtype);
+            let read_out = if meta_dtype == Some(SHM_DTYPE_F64) {
+                self.ring
+                    .read_field_typed(fname, SHM_DTYPE_F64, &mut self.scratch)
+                    .ok()
+                    .flatten()
+                    .map(|(_st, _tm, _count, comps)| (SHM_DTYPE_F64, comps))
+            } else {
+                match self
+                    .ring
+                    .read_field_typed(fname, SHM_DTYPE_F32, &mut self.scratch)
+                {
+                    Ok(Some((_st, _tm, _count, comps))) => Some((SHM_DTYPE_F32, comps)),
+                    Ok(None) => self
+                        .ring
+                        .read_field_typed(fname, SHM_DTYPE_F64, &mut self.scratch)
+                        .ok()
+                        .flatten()
+                        .map(|(_st, _tm, _count, comps)| (SHM_DTYPE_F64, comps)),
+                    Err(_) => None,
+                }
+            };
+            if let Some((dtype, comps)) = read_out {
+                let vals: Vec<f32> = if dtype == SHM_DTYPE_F64 {
+                    self.scratch
+                        .chunks_exact(8)
+                        .map(|c| {
+                            f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+                                as f32
+                        })
+                        .collect()
+                } else {
+                    self.scratch
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect()
+                };
                 if comps == 3 && vals.len() % 3 == 0 {
                     let n_vecs = vals.len() / 3;
                     scalars.reserve(n_vecs);
@@ -202,5 +234,48 @@ mod tests {
 
         assert_eq!(consumer.last_step_id(), 7);
         assert!(consumer.poll_latest("U").is_none());
+    }
+
+    #[test]
+    fn shm_consumer_reads_f64_fields_and_residuals() {
+        let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let ring_name = format!("shm_consumer_f64_test_{}_{}_{}", std::process::id(), seq, ts);
+
+        let mut writer = ShmFieldRing::create(&ring_name, 65_536).expect("create f64 ring");
+        let t = [300.25_f64, 312.5, 325.75];
+        let u = [3.0_f64, 4.0, 0.0, 0.0, 5.0, 12.0];
+        let res = [12.0_f64, 5.0e-5, 6.0e-5, 7.0e-6, 0.35, 1.2e-10];
+
+        let slot = writer.begin_publish(12, 0.25).expect("begin publish T");
+        writer.append_field_bytes(slot, "T", SHM_DTYPE_F64, 1, 3, &f64_to_le_bytes(&t)).expect("append T f64");
+        writer.append_field_bytes(slot, "U", SHM_DTYPE_F64, 3, 6, &f64_to_le_bytes(&u)).expect("append U f64");
+        writer.append_field_bytes(slot, "residuals", SHM_DTYPE_F64, 1, 6, &f64_to_le_bytes(&res)).expect("append res");
+        writer.commit_publish(slot).expect("commit T");
+
+        let mut consumer = ShmConsumer::open(&ring_name).expect("open f64 consumer");
+        let snap_t = consumer.poll_latest("T").expect("expected f64 scalar snapshot");
+        assert_eq!(snap_t.active_field_name.as_deref(), Some("T"));
+        assert!(snap_t.vectors.is_empty());
+        assert_eq!(snap_t.scalars.len(), 3);
+        assert!((snap_t.scalars[0] - 300.25).abs() < 1e-5);
+        assert!((snap_t.scalars[2] - 325.75).abs() < 1e-5);
+        let r = snap_t.residuals.expect("expected residuals");
+        assert_eq!(r.iter, 12);
+        assert!((r.courant_max - 0.35).abs() < 1e-15);
+
+        let slot2 = writer.begin_publish(13, 0.50).expect("begin publish U");
+        writer.append_field_bytes(slot2, "U", SHM_DTYPE_F64, 3, 6, &f64_to_le_bytes(&u)).expect("append U f64");
+        writer.commit_publish(slot2).expect("commit U");
+
+        let snap_u = consumer.poll_latest("U").expect("expected f64 vector snapshot");
+        assert_eq!(snap_u.active_field_name.as_deref(), Some("U"));
+        assert_eq!(snap_u.vectors, vec![[3.0, 4.0, 0.0], [0.0, 5.0, 12.0]]);
+        assert_eq!(snap_u.scalars.len(), 2);
+        assert!((snap_u.scalars[0] - 5.0).abs() < 1e-5);
+        assert!((snap_u.scalars[1] - 13.0).abs() < 1e-5);
     }
 }

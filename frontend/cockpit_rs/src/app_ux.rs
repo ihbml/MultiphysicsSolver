@@ -31,6 +31,12 @@ pub fn handle_extended_shortcuts(
 ) {
     let wants_kb = ctx.wants_keyboard_input();
     ctx.input(|i| {
+        if i.key_pressed(egui::Key::F1) {
+            state.howto_open = !state.howto_open;
+        }
+        if wants_kb {
+            return;
+        }
         if i.modifiers.ctrl && i.key_pressed(egui::Key::K) {
             state.command_palette_open = !state.command_palette_open;
             state.command_palette_query.clear();
@@ -48,12 +54,6 @@ pub fn handle_extended_shortcuts(
         }
         if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
             state.redo();
-        }
-        if i.key_pressed(egui::Key::F1) {
-            state.howto_open = !state.howto_open;
-        }
-        if wants_kb {
-            return;
         }
         if i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift {
             let target_tab = [

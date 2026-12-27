@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 
@@ -19,7 +20,8 @@ use crate::ipc::protocol_ops::{
     CaseGenerateResult, CaseKpisResult, CaseValidateResult, DiffFieldsResult,
     ExpressionValidateResult, GlobePreviewResult, InsituSliceResult, JobStatusResult,
     MaterialSummary, MaterialUpsertResult, MeshGenerateResult, OptCapabilitiesResult,
-    PatchesUpdateResult, ResultsFieldsResult, ResultsLoadResult, ResultsTimesResult,
+    PatchesUpdateResult, ResultsExportIpResult, ResultsFieldsResult, ResultsInterpolateResult,
+    ResultsLoadResult, ResultsTimesResult, SetupExportResult, SetupImportResult,
     SolverActionResult, SolverStartResult, TelemetryHistoryResult,
 };
 
@@ -47,6 +49,10 @@ pub enum IpcEvent {
     CaseKpis(CaseKpisResult),
     DiffFields(DiffFieldsResult),
     TelemetryHistory(TelemetryHistoryResult),
+    SetupExported(SetupExportResult),
+    SetupImported(SetupImportResult),
+    IpExported(ResultsExportIpResult),
+    FieldsInterpolated(ResultsInterpolateResult),
     JobStatus(JobStatusResult),
     RpcError { method: String, message: String },
     Disconnected(String),
@@ -55,7 +61,7 @@ pub enum IpcEvent {
 pub struct IpcClient {
     tx_raw: Sender<String>,
     rx_events: Receiver<IpcEvent>,
-    pending_methods: Arc<Mutex<HashMap<u64, String>>>,
+    pending_methods: Arc<Mutex<HashMap<u64, (String, Instant)>>>,
     stderr_logs: Arc<Mutex<VecDeque<String>>>,
     next_id: AtomicU64,
     child: Mutex<Option<Child>>,
@@ -106,7 +112,7 @@ impl IpcClient {
 
         let (tx_raw, rx_raw) = mpsc::channel::<String>();
         let (tx_events, rx_events) = mpsc::channel::<IpcEvent>();
-        let pending_methods = Arc::new(Mutex::new(HashMap::<u64, String>::new()));
+        let pending_methods = Arc::new(Mutex::new(HashMap::<u64, (String, Instant)>::new()));
         let stderr_logs = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(256)));
 
         // Writer thread
@@ -142,7 +148,7 @@ impl IpcClient {
                         if let Ok(resp) = serde_json::from_str::<JsonRpcResponse>(&raw) {
                             let req_id = resp.id.as_ref().and_then(|v| v.as_u64());
                             let method = req_id
-                                .and_then(|id| pending_ref.lock().ok()?.remove(&id))
+                                .and_then(|id| pending_ref.lock().ok()?.remove(&id).map(|(m, _)| m))
                                 .unwrap_or_else(|| "unknown".into());
                             let ev = decode_response(&method, resp);
                             if tx_events.send(ev).is_err() {
@@ -178,7 +184,7 @@ impl IpcClient {
     pub fn send_request(&self, method: &str, params: serde_json::Value) -> Result<u64, String> {
         let id = self.next_id.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.pending_methods.lock() {
-            guard.insert(id, method.to_string());
+            guard.insert(id, (method.to_string(), Instant::now()));
         }
         let req = JsonRpcRequest::new(id, method, params);
         let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
@@ -480,6 +486,25 @@ impl IpcClient {
         self.send_request("jobs.cancel", serde_json::json!({ "job_id": job_id }))
     }
 
+    pub fn request_setup_export(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("setup.export", params)
+    }
+
+    pub fn request_setup_import(&self, file_path: &Path) -> Result<u64, String> {
+        self.send_request(
+            "setup.import",
+            serde_json::json!({ "file_path": file_path.to_string_lossy() }),
+        )
+    }
+
+    pub fn request_results_export_ip(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("results.export_ip", params)
+    }
+
+    pub fn request_results_interpolate_fields(&self, params: serde_json::Value) -> Result<u64, String> {
+        self.send_request("results.interpolate_fields", params)
+    }
+
     pub fn poll_events(&self) -> Vec<IpcEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx_events.try_recv() {
@@ -500,9 +525,14 @@ impl IpcClient {
     }
 
     pub fn has_pending(&self) -> bool {
+        const PENDING_TTL: Duration = Duration::from_secs(15);
         self.pending_methods
             .lock()
-            .map(|g| !g.is_empty())
+            .map(|mut g| {
+                let now = Instant::now();
+                g.retain(|_, (_, sent_at)| now.saturating_duration_since(*sent_at) < PENDING_TTL);
+                !g.is_empty()
+            })
             .unwrap_or(false)
     }
 }
@@ -616,6 +646,10 @@ fn decode_response(method: &str, resp: JsonRpcResponse) -> IpcEvent {
         "results.compute_kpis" => decode_typed::<CaseKpisResult>(method, val, IpcEvent::CaseKpis),
         "results.diff_fields" => decode_typed::<DiffFieldsResult>(method, val, IpcEvent::DiffFields),
         "telemetry.history" => decode_typed::<TelemetryHistoryResult>(method, val, IpcEvent::TelemetryHistory),
+        "setup.export" => decode_typed::<SetupExportResult>(method, val, IpcEvent::SetupExported),
+        "setup.import" => decode_typed::<SetupImportResult>(method, val, IpcEvent::SetupImported),
+        "results.export_ip" => decode_typed::<ResultsExportIpResult>(method, val, IpcEvent::IpExported),
+        "results.interpolate_fields" => decode_typed::<ResultsInterpolateResult>(method, val, IpcEvent::FieldsInterpolated),
         "optimization.start" | "jobs.status" | "jobs.cancel" | "job.cancel" => decode_typed::<JobStatusResult>(method, val, IpcEvent::JobStatus),
         "jobs.list" => IpcEvent::JobStatus(JobStatusResult {
             job_id: "jobs.list".into(),

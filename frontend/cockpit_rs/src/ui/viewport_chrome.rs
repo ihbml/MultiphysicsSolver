@@ -7,7 +7,7 @@ use glam::{DVec3, Vec3};
 
 use crate::render::{CameraPreset, CameraState};
 use crate::state::{CockpitState, OverlayMode, ScalePreset, ShadingMode};
-use crate::ui::theme::{current_tokens, matte_toggle, CRIMSON_RED};
+use crate::ui::theme::{current_tokens, matte_toggle};
 
 #[derive(Debug, Default)]
 pub struct ViewportHeaderActions {
@@ -29,71 +29,127 @@ pub fn draw_viewport_header(
         .stroke(Stroke::new(1.0_f32, t.hairline))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for mode in [
-                    ShadingMode::MatCap,
-                    ShadingMode::MatCapEdges,
-                    ShadingMode::Wireframe,
-                    ShadingMode::XRay,
-                    ShadingMode::UnlitScientific,
-                ] {
-                    if matte_toggle(ui, state.shading == mode, mode.label()).clicked() {
-                        state.shading = mode;
-                        state.viewport_dirty = true;
-                    }
-                }
-                ui.separator();
-
-                if matte_toggle(ui, state.show_grid, "Grid").on_hover_text("Toggle floor grid (G)").clicked() {
-                    state.show_grid = !state.show_grid;
-                    state.viewport_dirty = true;
-                }
-                if matte_toggle(ui, state.show_open_edge_warnings, "Open Edges").clicked() {
-                    state.show_open_edge_warnings = !state.show_open_edge_warnings;
-                    state.viewport_dirty = true;
-                }
-                if matte_toggle(ui, state.show_flow_arrows, "Arrows").clicked() {
-                    state.show_flow_arrows = !state.show_flow_arrows;
-                    state.viewport_dirty = true;
-                }
-                if matte_toggle(ui, state.gizmos.show_any, "Gizmos").clicked() {
-                    state.gizmos.show_any = !state.gizmos.show_any;
-                    state.previz_dirty = true;
-                    state.viewport_dirty = true;
-                }
-                ui.separator();
-
-                for (lbl, preset) in [
-                    ("Front", CameraPreset::Front),
-                    ("Top", CameraPreset::Top),
-                    ("Right", CameraPreset::Right),
-                    ("ISO", CameraPreset::Iso),
-                ] {
-                    if matte_toggle(ui, false, lbl).clicked() {
-                        actions.preset = Some(preset);
-                    }
-                }
-                if matte_toggle(ui, false, "Fit").on_hover_text("Fit camera to geometry (F)").clicked() {
-                    actions.fit_requested = true;
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if matte_toggle(ui, state.zen_mode, "Zen").on_hover_text("Toggle Zen mode (Shift+Space)").clicked() {
-                        state.zen_mode = !state.zen_mode;
-                        state.viewport_dirty = true;
-                    }
-                    if !state.zen_mode && matte_toggle(ui, state.show_right_panel, "Outliner").clicked() {
-                        state.show_right_panel = !state.show_right_panel;
-                    }
-                    let ov_active = state.overlay_mode != OverlayMode::Off;
-                    if matte_toggle(ui, ov_active, state.overlay_mode.label()).clicked() {
-                        state.overlay_mode = state.overlay_mode.cycle();
-                    }
+            let avail_w = ui.available_width();
+            let compact = avail_w < 1120.0_f32;
+            let wrap = avail_w < 820.0_f32;
+            if compact {
+                ui.spacing_mut().item_spacing.x = 3.0_f32;
+                ui.spacing_mut().button_padding.x = 4.0_f32;
+            }
+            if wrap {
+                ui.horizontal_wrapped(|ui| {
+                    draw_header_left(ui, state, &mut actions, compact);
+                    ui.separator();
+                    draw_header_right(ui, state, compact);
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    draw_header_left(ui, state, &mut actions, compact);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        draw_header_right(ui, state, compact);
+                    });
+                });
+            }
         });
 
     actions
+}
+
+fn draw_header_left(
+    ui: &mut egui::Ui,
+    state: &mut CockpitState,
+    actions: &mut ViewportHeaderActions,
+    compact: bool,
+) {
+    for mode in [
+        ShadingMode::MatCap,
+        ShadingMode::MatCapEdges,
+        ShadingMode::Wireframe,
+        ShadingMode::XRay,
+        ShadingMode::UnlitScientific,
+    ] {
+        let lbl = if compact { compact_shading_label(mode) } else { mode.label() };
+        let resp = matte_toggle(ui, state.shading == mode, lbl);
+        let clicked = if compact { resp.on_hover_text(mode.label()).clicked() } else { resp.clicked() };
+        if clicked {
+            state.shading = mode;
+            state.viewport_dirty = true;
+        }
+    }
+    ui.separator();
+
+    if matte_toggle(ui, state.show_grid, "Grid").on_hover_text("Toggle floor grid (G)").clicked() {
+        state.show_grid = !state.show_grid;
+        state.viewport_dirty = true;
+    }
+    let edges_lbl = if compact { "Edges" } else { "Open Edges" };
+    let edges_resp = matte_toggle(ui, state.show_open_edge_warnings, edges_lbl);
+    let edges_clicked = if compact { edges_resp.on_hover_text("Open Edges").clicked() } else { edges_resp.clicked() };
+    if edges_clicked {
+        state.show_open_edge_warnings = !state.show_open_edge_warnings;
+        state.viewport_dirty = true;
+    }
+    if matte_toggle(ui, state.show_flow_arrows, "Arrows").clicked() {
+        state.show_flow_arrows = !state.show_flow_arrows;
+        state.viewport_dirty = true;
+    }
+    if matte_toggle(ui, state.gizmos.show_any, "Gizmos").clicked() {
+        state.gizmos.show_any = !state.gizmos.show_any;
+        state.previz_dirty = true;
+        state.viewport_dirty = true;
+    }
+    ui.separator();
+
+    for (lbl, preset) in [
+        ("Front", CameraPreset::Front),
+        ("Top", CameraPreset::Top),
+        ("Right", CameraPreset::Right),
+        ("ISO", CameraPreset::Iso),
+    ] {
+        if matte_toggle(ui, false, lbl).clicked() {
+            actions.preset = Some(preset);
+        }
+    }
+    if matte_toggle(ui, false, "Fit").on_hover_text("Fit camera to geometry (F)").clicked() {
+        actions.fit_requested = true;
+    }
+}
+
+fn draw_header_right(ui: &mut egui::Ui, state: &mut CockpitState, compact: bool) {
+    if matte_toggle(ui, state.zen_mode, "Zen").on_hover_text("Toggle Zen mode (Shift+Space)").clicked() {
+        state.zen_mode = !state.zen_mode;
+        state.viewport_dirty = true;
+    }
+    if !state.zen_mode && matte_toggle(ui, state.show_right_panel, "Outliner").clicked() {
+        state.show_right_panel = !state.show_right_panel;
+    }
+    let ov_active = state.overlay_mode != OverlayMode::Off;
+    let ov_lbl = if compact {
+        compact_overlay_label(state.overlay_mode)
+    } else {
+        state.overlay_mode.label()
+    };
+    let ov_resp = matte_toggle(ui, ov_active, ov_lbl);
+    let ov_clicked = if compact { ov_resp.on_hover_text(state.overlay_mode.label()).clicked() } else { ov_resp.clicked() };
+    if ov_clicked {
+        state.overlay_mode = state.overlay_mode.cycle();
+    }
+}
+
+fn compact_shading_label(mode: ShadingMode) -> &'static str {
+    match mode {
+        ShadingMode::MatCapEdges => "Shaded",
+        ShadingMode::UnlitScientific => "Unlit",
+        _ => mode.label(),
+    }
+}
+
+fn compact_overlay_label(mode: OverlayMode) -> &'static str {
+    match mode {
+        OverlayMode::Off => "Ov: Off",
+        OverlayMode::Pins => "Ov: On",
+        OverlayMode::ExpandedBcs => "Ov: BCs",
+    }
 }
 
 /// Compact unobtrusive top-left legend pill clarifying 3D arrow colors in Physics / X-Ray mode.
@@ -294,68 +350,91 @@ pub fn draw_status_bar(ctx: &egui::Context, state: &mut CockpitState, ipc_logs: 
             ui.horizontal_centered(|ui| {
                 let graph_ok = state.graph.is_valid();
                 let domain_cnt = state.active_blocks.len();
-                ui.label(
-                    RichText::new(if graph_ok {
-                        format!(
-                            "Mesh: {} tris | Graph valid ({domain_cnt} domains) | {}",
-                            state.surface.triangle_count(),
-                            state.last_status_msg
-                        )
-                    } else {
-                        format!(
-                            "Mesh: {} tris | Graph: {} issue(s) | {}",
-                            state.surface.triangle_count(),
-                            state.graph.error_count(),
-                            state.last_status_msg
-                        )
-                    })
-                    .monospace()
-                    .size(10.5)
-                    .color(if graph_ok { t.text_primary } else { CRIMSON_RED }),
+                let is_active = state.post.viz.anim.playing
+                    || (state.solve.running && !state.solve.paused)
+                    || state.backend.active_solver_job_id.is_some();
+                let gpu_lbl = if is_active { "Active" } else { "0% Idle-GPU" };
+                let right_gpu = format!(
+                    "{} | {} tris | {gpu_lbl}",
+                    state.adapter_name,
+                    state.surface.triangle_count()
                 );
-                if state.surface.open_edge_count > 0 {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("{} open edges", state.surface.open_edge_count))
-                            .monospace()
-                            .size(10.5)
-                            .color(CRIMSON_RED),
-                    );
-                }
+                let hint_txt = if ui.available_width() < 1060.0_f32 {
+                    "F1: Help"
+                } else {
+                    "Right-click: Menu | F1: How-To"
+                };
+                let cursor_txt = state.cursor_world_pos.map(|[x, y, z]| {
+                    let units = state.backend.display_units;
+                    let (dx, unit_lbl) = units.si_to_display("m", x);
+                    let (dy, _) = units.si_to_display("m", y);
+                    let (dz, _) = units.si_to_display("m", z);
+                    format!("Cursor: X {dx:+.1} Y {dy:+.1} Z {dz:+.1} {unit_lbl}")
+                });
+                let mono_105 = egui::FontId::monospace(10.5);
+                let mono_100 = egui::FontId::monospace(10.0);
+                let right_w = ui.painter().layout_no_wrap(right_gpu.clone(), mono_105.clone(), t.text_muted).size().x
+                    + ui.painter().layout_no_wrap(hint_txt.to_string(), mono_100.clone(), t.text_muted).size().x
+                    + cursor_txt.as_ref().map_or(0.0, |c| {
+                        ui.painter().layout_no_wrap(c.clone(), mono_100.clone(), t.text_primary).size().x + 22.0
+                    })
+                    + 96.0_f32;
+                let left_max_w = (ui.available_width() - right_w).max(100.0_f32);
+                let left_msg = if graph_ok {
+                    format!(
+                        "Mesh: {} tris | Graph valid ({domain_cnt} domains) | {}",
+                        state.surface.triangle_count(),
+                        state.last_status_msg
+                    )
+                } else {
+                    format!(
+                        "Mesh: {} tris | Graph: {} issue(s) | {}",
+                        state.surface.triangle_count(),
+                        state.graph.error_count(),
+                        state.last_status_msg
+                    )
+                };
+                let open_edge_extra = if state.surface.open_edge_count > 0 { 112.0_f32 } else { 0.0_f32 };
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_max_w, ui.available_height()),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(left_max_w);
+                        let msg_w = (left_max_w - open_edge_extra).max(60.0_f32);
+                        ui.add_sized(
+                            [msg_w, ui.available_height()],
+                            egui::Label::new(
+                                RichText::new(&left_msg)
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(if graph_ok { t.text_primary } else { t.err_col }),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&left_msg);
+                        if state.surface.open_edge_count > 0 {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(format!("{} open edges", state.surface.open_edge_count))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(t.err_col),
+                            );
+                        }
+                    },
+                );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.toggle_value(&mut state.show_log_drawer, "IPC Log");
                     ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "{} | {} tris | 0% Idle-GPU",
-                            state.adapter_name,
-                            state.surface.triangle_count()
-                        ))
-                        .monospace()
-                        .size(10.5)
-                        .color(t.text_muted),
-                    );
-                    if let Some([x, y, z]) = state.cursor_world_pos {
-                        let units = state.backend.display_units;
-                        let (dx, unit_lbl) = units.si_to_display("m", x);
-                        let (dy, _) = units.si_to_display("m", y);
-                        let (dz, _) = units.si_to_display("m", z);
+                    ui.label(RichText::new(right_gpu).monospace().size(10.5).color(t.text_muted));
+                    if let Some(c_txt) = cursor_txt {
                         ui.separator();
-                        ui.label(
-                            RichText::new(format!("Cursor: X {dx:+.1} Y {dy:+.1} Z {dz:+.1} {unit_lbl}"))
-                                .monospace()
-                                .size(10.0)
-                                .color(t.text_primary),
-                        );
+                        ui.label(RichText::new(c_txt).monospace().size(10.0).color(t.text_primary));
                     }
                     ui.separator();
-                    ui.label(
-                        RichText::new("Right-click: Menu | F1: How-To")
-                            .monospace()
-                            .size(10.0)
-                            .color(t.text_muted),
-                    );
+                    ui.label(RichText::new(hint_txt).monospace().size(10.0).color(t.text_muted));
                 });
             });
         });

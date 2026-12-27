@@ -4,6 +4,8 @@
 //! - Crossed-ribbon RK4 streamlines with travelling comet pulses
 //! - Extra multi-plane slices P2 (Cyan) & P3 (Violet) + optional bounds wireframe
 
+use std::sync::Arc;
+
 use bytemuck::{Pod, Zeroable};
 use eframe::wgpu;
 use eframe::wgpu::util::DeviceExt;
@@ -199,10 +201,10 @@ pub struct PostVizPass {
     extra_slice_vert_count: u32,
     vol_box_vb: wgpu::Buffer,
     vol_wire_vb: wgpu::Buffer,
-    grid: Option<VolumeGrid3D>,
+    grid: Option<Arc<VolumeGrid3D>>,
     grid_field: Option<ScalarFieldId>,
     grid_hash_tag: u64,
-    extra_grids: Vec<(ScalarFieldId, VolumeGrid3D)>,
+    extra_grids: Vec<(ScalarFieldId, Arc<VolumeGrid3D>)>,
     vol_box_min: [f32; 3],
     vol_box_max: [f32; 3],
     vol_enabled: bool,
@@ -429,21 +431,24 @@ impl PostVizPass {
         );
     }
 
-    fn get_or_build_field_grid<'a>(
-        primary: &'a VolumeGrid3D,
+    fn get_or_build_field_grid(
+        primary: &Arc<VolumeGrid3D>,
         primary_field: ScalarFieldId,
-        cache: &'a mut Vec<(ScalarFieldId, VolumeGrid3D)>,
+        cache: &mut Vec<(ScalarFieldId, Arc<VolumeGrid3D>)>,
         surf: &SurfaceRenderData,
         post: &PostState,
         render_origin: DVec3,
         field: ScalarFieldId,
-    ) -> &'a VolumeGrid3D {
-        if field == primary_field { return primary; }
-        if let Some(pos) = cache.iter().position(|(f, _)| *f == field) {
-            return &cache[pos].1;
+    ) -> Arc<VolumeGrid3D> {
+        if field == primary_field {
+            return Arc::clone(primary);
         }
-        cache.push((field, VolumeGrid3D::build(surf, post, render_origin, field)));
-        &cache.last().unwrap().1
+        if let Some(pos) = cache.iter().position(|(f, _)| *f == field) {
+            return Arc::clone(&cache[pos].1);
+        }
+        let g = Arc::new(VolumeGrid3D::build(surf, post, render_origin, field));
+        cache.push((field, Arc::clone(&g)));
+        g
     }
 
     fn upload_volume_grid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, grid: &VolumeGrid3D) {
@@ -513,7 +518,7 @@ impl PostVizPass {
             } else { [0.0, 1.0] };
             self.vol_box_min = built.min_rel;
             self.vol_box_max = built.max_rel;
-            self.grid = Some(built);
+            self.grid = Some(Arc::new(built));
             self.grid_field = Some(post.active_field);
             self.grid_hash_tag = hash_tag;
             self.extra_grids.clear();
@@ -527,14 +532,14 @@ impl PostVizPass {
         let need_planes = need_grid || post.viz.dirty_planes;
         if !need_vol_tex && !need_iso && !need_stream && !need_planes { return; }
 
-        let primary_grid = self.grid.clone().expect("grid built above");
+        let primary_grid = self.grid.as_ref().map(Arc::clone).expect("grid built above");
         let primary_field = post.active_field;
 
         if need_vol_tex {
             let vg = Self::get_or_build_field_grid(
                 &primary_grid, primary_field, &mut self.extra_grids,
                 surf, post, render_origin, post.viz.volume.field,
-            ).clone();
+            );
             self.upload_volume_grid(device, queue, &vg);
             self.vol_uploaded_field = Some(post.viz.volume.field);
         }
@@ -545,17 +550,17 @@ impl PostVizPass {
                 let iso_g = Self::get_or_build_field_grid(
                     &primary_grid, primary_field, &mut self.extra_grids,
                     surf, post, render_origin, layer.field,
-                ).clone();
+                );
                 let color_g = layer.color_by.map(|cf| {
                     Self::get_or_build_field_grid(
                         &primary_grid, primary_field, &mut self.extra_grids,
                         surf, post, render_origin, cf,
-                    ).clone()
+                    )
                 });
-                self.iso_layer_ranges[idx] = color_g.as_ref()
+                self.iso_layer_ranges[idx] = color_g.as_deref()
                     .map(|cg| [cg.min_val, cg.max_val])
                     .unwrap_or([iso_g.min_val, iso_g.max_val]);
-                verts.extend_from_slice(&extract_isosurface(&iso_g, color_g.as_ref(), layer.iso_value, idx as u32));
+                verts.extend_from_slice(&extract_isosurface(&iso_g, color_g.as_deref(), layer.iso_value, idx as u32));
             }
             (self.iso_vb, self.iso_vert_count) = upload_vb(device, "cfd_pv_iso_vb", &verts);
         }
@@ -634,9 +639,10 @@ impl PostVizPass {
                 }
             }
         };
+        // Render opaque/pulsing streamlines BEFORE translucent slices, isosurfaces, and volume raymarch.
+        if self.stream_enabled { draw_opt(pass, &self.stream_pipeline, &self.stream_vb, self.stream_vert_count); }
         if self.extra_slice_enabled { draw_opt(pass, &self.extra_slice_pipeline, &self.extra_slice_vb, self.extra_slice_vert_count); }
         if self.iso_enabled { draw_opt(pass, &self.iso_pipeline, &self.iso_vb, self.iso_vert_count); }
-        if self.stream_enabled { draw_opt(pass, &self.stream_pipeline, &self.stream_vb, self.stream_vert_count); }
         if self.vol_enabled {
             pass.set_pipeline(&self.vol_pipeline);
             pass.set_vertex_buffer(0, self.vol_box_vb.slice(..));
@@ -649,8 +655,8 @@ impl PostVizPass {
         }
     }
 
-    pub fn volume_grid(&self) -> Option<&VolumeGrid3D> {
-        self.grid.as_ref()
+    pub fn volume_grid(&self) -> Option<Arc<VolumeGrid3D>> {
+        self.grid.as_ref().map(Arc::clone)
     }
 }
 
