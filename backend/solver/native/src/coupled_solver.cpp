@@ -348,9 +348,7 @@ int32_t run_coupled_impl_b(
     const double tol_rel = (cfg.tol_rel > 0.0) ? cfg.tol_rel : 1e-6;
     const double lin_tol = (cfg.linear_tol > 0.0) ? std::min(cfg.linear_tol, 1e-5) : 1e-5;
     double cfl_pseudo = std::max(cfg.pseudo_cfl, 2.0);
-    if (B == 5 && cfg.beta_thermal != 0.0) {
-        cfl_pseudo = std::min(cfl_pseudo, 5.0);
-    } else if (cfl_pseudo <= 50.0) {
+    if (cfl_pseudo <= 50.0) {
         cfl_pseudo = 1e4; // Near-Newton step default when caller omits pseudo_cfl boost
     }
 
@@ -362,7 +360,35 @@ int32_t run_coupled_impl_b(
     double res0_norm = -1.0, res_prev = 0.0;
     bool rolled_back_once = false;
     bool has_ho_good = false;
+    const bool need_gu_nonorth = (cfg.enable_nonorth_corr != 0) && (mesh.n_seg1() > 0 || mesh.n_seg3() > 0);
+    bool grads_ready = true;
+    bool gu_ready = need_gu_nonorth;
+    // Exact 2nd-order HO Newton momentum Jacobian + safeguarded Anderson Acceleration on 4x4 flow.
+    // On 5x5 coupled energy/CHT/buoyancy, keep Picard momentum LHS (exact energy Jacobian dRT_dm stays active).
+    const double newton_mom_w = (B == 4) ? 1.0 : 0.0;
+    constexpr int reuse_max = 8;
+    constexpr int aa_m = (B == 4) ? 5 : 0;
+    constexpr double ew_max = 0.05;
+    linear::AndersonAccelerator outer_aa(aa_m, 1.0);
+    std::vector<double> aa_x, aa_g;
+    if constexpr (B == 4) {
+        aa_x.assign(nc * B, 0.0);
+        aa_g.assign(nc * B, 0.0);
+    }
+    double aa_scale_u = 1.0, aa_scale_p = 1.0, aa_scale_t = 1.0;
+    bool aa_scales_set = false;
+    double eta_prev = ew_max;
     const double cfl_max = 1e6;
+
+    // Persistent preconditioners for reuse across outer steps when operator drift is small
+    linear::BlockJacobiSmoother<B> bj_cache;
+    linear::BlockTriangularPCD<B> pcd_cache;
+    linear::TwoStageCPR<B> cpr_cache;
+    bool precond_valid = false;
+    int precond_age = 0;
+    double precond_cfl = 0.0;
+    int precond_kit_ref = 0;
+    int last_kit = 0;
 
     // Pre-allocate all outer-loop scratch/snapshot buffers once (zero per-iter heap realloc)
     std::vector<double> ux_prev(nc), uy_prev(nc), uz_prev(nc), p_prev(nc), t_prev(nc);
@@ -380,11 +406,15 @@ int32_t run_coupled_impl_b(
         std::copy(temp.begin(), temp.end(), t_prev.begin());
 
         if (ws.has_aniso_faces) {
-            update_aniso_mobility<B>(mesh, pm, region, cfg, face_mass, ws, 0.1, 8);
+            const int mob_sweeps = (outer >= 2 && precond_valid && precond_age < reuse_max) ? 3 : 8;
+            update_aniso_mobility<B>(mesh, pm, region, cfg, face_mass, ws, 0.1, mob_sweeps);
         }
         assemble_coupled_defect_system<B>(
             mesh, sparsity, pm, region, kappa_cell, cfg,
-            ux, uy, uz, p, temp, face_mass, d_mob, cfl_pseudo, pa, ws, outer, true
+            ux, uy, uz, p, temp, face_mass, d_mob, cfl_pseudo, pa, ws, outer,
+            rolled_back_once,
+            grads_ready, gu_ready,
+            rolled_back_once ? 0.0 : newton_mom_w
         );
         std::copy(ws.d_mob.begin(), ws.d_mob.end(), d_mob.begin());
 
@@ -395,7 +425,7 @@ int32_t run_coupled_impl_b(
             res0_norm = std::max(ws.steady_res_norm, 1e-30);
             res_prev = res0_norm;
         } else if (!rolled_back_once && outer >= 1 && (!std::isfinite(ws.steady_res_norm) || ws.steady_res_norm > 2.5 * res_prev)) {
-            // Real state rollback: restore last accepted state, damp pseudo-CFL, and re-assemble
+            // Real state rollback: restore last accepted state, damp pseudo-CFL, disable Newton mom for recovery step
             std::copy(ux_good.begin(), ux_good.end(), ux.begin());
             std::copy(uy_good.begin(), uy_good.end(), uy.begin());
             std::copy(uz_good.begin(), uz_good.end(), uz.begin());
@@ -406,6 +436,10 @@ int32_t run_coupled_impl_b(
             std::copy(ho_good.begin(), ho_good.end(), ws.ho_corr_prev.begin());
             ws.has_ho_prev = has_ho_good;
             cfl_pseudo = std::max(0.5, cfl_pseudo * 0.25);
+            grads_ready = false;
+            gu_ready = false;
+            precond_valid = false;
+            outer_aa.reset();
             rolled_back_once = true;
             --outer;
             continue;
@@ -421,18 +455,33 @@ int32_t run_coupled_impl_b(
         std::copy(ws.ho_corr_prev.begin(), ws.ho_corr_prev.end(), ho_good.begin());
         has_ho_good = ws.has_ho_prev;
 
-        // Eisenstat-Walker adaptive Krylov tolerance
+        // Eisenstat-Walker Choice 2 adaptive Krylov forcing term (eliminates machine-precision oversolve cliff)
         const double rel_steady = ws.steady_res_norm / std::max(res0_norm, 1e-30);
-        const double lin_tol_k = (rel_steady < 1e-3)
-            ? lin_tol
-            : std::clamp(0.1 * rel_steady, lin_tol, 1e-2);
+        double lin_tol_k = lin_tol;
+        if (outer == 0) {
+            lin_tol_k = std::max(lin_tol, ew_max);
+        } else {
+            const double ratio_r = ws.steady_res_norm / std::max(res_prev, 1e-30);
+            double eta = 0.9 * ratio_r * ratio_r;
+            const double eta_safe = 0.9 * eta_prev * eta_prev;
+            if (eta_safe > 0.1) eta = std::max(eta, eta_safe);
+            const double eta_cap = std::clamp(0.1 * rel_steady, lin_tol, ew_max);
+            eta = std::min(eta, ew_max);
+            eta = std::max({eta, eta_cap * 0.25, lin_tol});
+            lin_tol_k = std::min(eta, ew_max);
+        }
+        eta_prev = lin_tol_k;
 
-        // Choose block preconditioner
+        // Choose & selectively reuse block preconditioner
+        const bool cfl_shifted = (!precond_valid) || (cfl_pseudo > 4.0 * precond_cfl) || (cfl_pseudo < 0.5 * precond_cfl);
+        const bool kit_grew = (precond_kit_ref > 0 && last_kit > std::max(precond_kit_ref + 8, (3 * precond_kit_ref) / 2));
+        const bool rebuild_prec = !precond_valid || precond_age >= reuse_max || cfl_shifted || kit_grew;
         std::fill(dx.begin(), dx.end(), 0.0);
         auto matvec = [&](const std::vector<double>& v, std::vector<double>& av) {
             ws.bsr.multiply_into(v, av);
         };
 
+        int k_it = 0;
         auto run_krylov = [&](auto&& pre_fn) {
             if (cfg.linear_solver == LINEAR_GCRO_DR) {
                 const int k_rec = std::clamp(cfg.gcro_dr_k > 0 ? cfg.gcro_dr_k : 8, 1, 16);
@@ -441,38 +490,51 @@ int32_t run_coupled_impl_b(
                     gcro_state, k_rec, lin_tol_k, 150, 30
                 );
                 total_linear_iters += rep.iterations;
+                k_it = rep.iterations;
             } else {
                 const auto rep = linear::solve_fgmres_generic(
                     static_cast<int>(n_cells) * B, ws.rhs_defect, dx, matvec, pre_fn,
                     lin_tol_k, 150, 30
                 );
                 total_linear_iters += rep.iterations;
+                k_it = rep.iterations;
             }
         };
 
         if (cfg.preconditioner_mode == PRECOND_BLOCK_JACOBI) {
-            const linear::BlockJacobiSmoother<B> bj(ws.bsr);
-            run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { bj.apply_sweeps(ws.bsr, r, z, 2, 0.85); });
-        } else if (cfg.preconditioner_mode == PRECOND_PCD_SCHUR || cfg.linear_solver == LINEAR_BLOCK_PCD_FGMRES) {
-            const Vec3 grav{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
-            const linear::BlockTriangularPCD<B> pcd(
-                ws.bsr, mesh, sparsity, region, face_mass, ws.dtau_cell, pm,
-                cfg.rho, cfg.mu, pa,
-                (B == 5) ? &ws.gt : nullptr, cfg.beta_thermal, cfg.cp, grav
-            );
-            run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { pcd.apply(r, z); });
-        } else {
-            if (ws.has_aniso_faces) {
-                const bool prefer_bilu0 = (n_cells <= 20000);
-                const linear::TwoStageCPR<B> cpr(
-                    ws.bsr, region, mesh, pm, pa, cfg.rho, ws.g_s_face, ws.aniso_lines, prefer_bilu0
-                );
-                run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { cpr.apply(r, z); });
-            } else {
-                const linear::TwoStageCPR<B> cpr(ws.bsr, region);
-                run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { cpr.apply(r, z); });
+            if (rebuild_prec) {
+                bj_cache = linear::BlockJacobiSmoother<B>(ws.bsr);
+                precond_valid = true; precond_age = 0; precond_cfl = cfl_pseudo;
             }
+            run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { bj_cache.apply_sweeps(ws.bsr, r, z, 2, 0.85); });
+        } else if (cfg.preconditioner_mode == PRECOND_PCD_SCHUR || cfg.linear_solver == LINEAR_BLOCK_PCD_FGMRES) {
+            if (rebuild_prec) {
+                const Vec3 grav{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
+                pcd_cache = linear::BlockTriangularPCD<B>(
+                    ws.bsr, mesh, sparsity, region, face_mass, ws.dtau_cell, pm,
+                    cfg.rho, cfg.mu, pa,
+                    (B == 5) ? &ws.gt : nullptr, cfg.beta_thermal, cfg.cp, grav
+                );
+                precond_valid = true; precond_age = 0; precond_cfl = cfl_pseudo;
+            }
+            run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { pcd_cache.apply(r, z); });
+        } else {
+            if (rebuild_prec) {
+                if (ws.has_aniso_faces) {
+                    const bool prefer_bilu0 = (n_cells <= 20000);
+                    cpr_cache = linear::TwoStageCPR<B>(
+                        ws.bsr, region, mesh, pm, pa, cfg.rho, ws.g_s_face, ws.aniso_lines, prefer_bilu0
+                    );
+                } else {
+                    cpr_cache = linear::TwoStageCPR<B>(ws.bsr, region);
+                }
+                precond_valid = true; precond_age = 0; precond_cfl = cfl_pseudo;
+            }
+            run_krylov([&](const std::vector<double>& r, std::vector<double>& z) { cpr_cache.apply(r, z); });
         }
+        if (precond_age == 0) precond_kit_ref = k_it;
+        last_kit = k_it;
+        ++precond_age;
 
         // Apply update with simple damped check against divergence
         double relax = 1.0;
@@ -504,6 +566,72 @@ int32_t run_coupled_impl_b(
                 }
             }
             if (all_finite) {
+                if constexpr (aa_m > 0) {
+                    if (relax == 1.0) {
+                        if (!aa_scales_set) {
+                            double u2 = 0.0, p2 = 0.0, t2 = 0.0;
+                            int64_t nf_c = 0;
+                            for (int64_t i = 0; i < n_cells; ++i) {
+                                const size_t si = static_cast<size_t>(i);
+                                if (region[si] == 0) {
+                                    u2 += ux_t[si] * ux_t[si] + uy_t[si] * uy_t[si] + uz_t[si] * uz_t[si];
+                                    p2 += p_t[si] * p_t[si];
+                                    ++nf_c;
+                                }
+                                if constexpr (B == 5) {
+                                    const double dt = t_t[si] - cfg.t_ref;
+                                    t2 += dt * dt;
+                                }
+                            }
+                            const double inv_nf = 1.0 / std::max<double>(static_cast<double>(nf_c), 1.0);
+                            aa_scale_u = std::max(std::sqrt(u2 * inv_nf), 1e-3);
+                            aa_scale_p = std::max(std::sqrt(p2 * inv_nf), cfg.rho * aa_scale_u * aa_scale_u);
+                            aa_scale_p = std::max(aa_scale_p, 1e-3);
+                            aa_scale_t = std::max(std::sqrt(t2 / std::max<double>(static_cast<double>(n_cells), 1.0)), 1.0);
+                            aa_scales_set = true;
+                        }
+                        const double inv_su = 1.0 / aa_scale_u;
+                        const double inv_sp = 1.0 / aa_scale_p;
+                        const double inv_st = 1.0 / aa_scale_t;
+                        for (int64_t i = 0; i < n_cells; ++i) {
+                            const size_t si = static_cast<size_t>(i);
+                            const size_t b0 = si * B;
+                            aa_x[b0 + 0] = ux[si] * inv_su;
+                            aa_x[b0 + 1] = uy[si] * inv_su;
+                            aa_x[b0 + 2] = uz[si] * inv_su;
+                            aa_x[b0 + 3] = p[si] * inv_sp;
+                            aa_g[b0 + 0] = ux_t[si] * inv_su;
+                            aa_g[b0 + 1] = uy_t[si] * inv_su;
+                            aa_g[b0 + 2] = uz_t[si] * inv_su;
+                            aa_g[b0 + 3] = p_t[si] * inv_sp;
+                            if constexpr (B == 5) {
+                                aa_x[b0 + 4] = (temp[si] - cfg.t_ref) * inv_st;
+                                aa_g[b0 + 4] = (t_t[si] - cfg.t_ref) * inv_st;
+                            }
+                        }
+                        const std::vector<double> x_aa = outer_aa.step(aa_x, aa_g);
+                        if (x_aa.size() == aa_g.size()) {
+                            bool aa_ok = true;
+                            for (int64_t i = 0; i < n_cells; ++i) {
+                                const size_t si = static_cast<size_t>(i);
+                                const size_t b0 = si * B;
+                                const bool fl = (region[si] == 0);
+                                const double nx = fl ? (x_aa[b0 + 0] * aa_scale_u) : 0.0;
+                                const double ny = fl ? (x_aa[b0 + 1] * aa_scale_u) : 0.0;
+                                const double nz = fl ? (x_aa[b0 + 2] * aa_scale_u) : 0.0;
+                                const double np = fl ? (x_aa[b0 + 3] * aa_scale_p) : 0.0;
+                                const double nt = (B == 5) ? (cfg.t_ref + x_aa[b0 + 4] * aa_scale_t) : temp[si];
+                                if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
+                                    !std::isfinite(np) || !std::isfinite(nt)) {
+                                    aa_ok = false;
+                                    break;
+                                }
+                                ux_t[si] = nx; uy_t[si] = ny; uz_t[si] = nz; p_t[si] = np; t_t[si] = nt;
+                            }
+                            if (!aa_ok) outer_aa.reset();
+                        }
+                    }
+                }
                 ux.swap(ux_t);
                 uy.swap(uy_t);
                 uz.swap(uz_t);
@@ -519,6 +647,8 @@ int32_t run_coupled_impl_b(
         update_coupled_face_mass_wb<B>(
             mesh, pm, region, cfg, ux, uy, uz, p, temp, d_mob, face_mass, ws
         );
+        grads_ready = true;
+        gu_ready = need_gu_nonorth;
 
         // SER pseudo-CFL evolution
         if (std::isfinite(ws.steady_res_norm) && ws.steady_res_norm < 0.9 * res_prev) {
@@ -588,7 +718,7 @@ int32_t run_coupled_impl_b(
         report_out->elapsed_ms = ms;
         report_out->mass_imbalance = mass_imb;
         report_out->linear_iters_total = total_linear_iters;
-        report_out->aa_steps_accepted = 0;
+        report_out->aa_steps_accepted = outer_aa.accepted_steps;
         report_out->final_cfl = cfl_pseudo;
     }
     return CFD_SOLVER_OK;

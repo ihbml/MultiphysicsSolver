@@ -595,23 +595,51 @@ inline void assemble_coupled_defect_system(
     const PressureAnchorState& pa,
     CoupledAssemblyWorkspace<B>& ws,
     int outer_iter = 0,
-    bool enable_hotr = true
+    bool enable_hotr = true,
+    bool reuse_grads = false,
+    bool gu_already_valid = false,
+    double newton_mom_weight = 0.0
 ) {
     const int64_t n_cells = mesh.n_cells;
     if (!ws.initialized || ws.n_cells != n_cells) {
         init_coupled_workspace<B>(mesh, sparsity, pm, region, cfg, ws);
+        reuse_grads = false;
+        gu_already_valid = false;
     }
 
     const bool use_nonorth = (cfg.enable_nonorth_corr != 0);
+    const bool need_nonorth_grads = use_nonorth && (mesh.n_seg1() > 0 || mesh.n_seg3() > 0);
     const bool enable_mrf = (cfg.enable_mrf != 0);
     const bool use_body_force = (enable_mrf || (B == 5 && cfg.beta_thermal != 0.0));
     const Vec3 omega{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]};
     const Vec3 mrf_orig{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]};
     const Vec3 grav{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
 
-    if (cfg.use_wls_grad) {
-        ops::compute_gradients_wls_cached(ws.wls_p, p, ws.gp);
-    } else {
+    if (!reuse_grads) {
+        if (cfg.use_wls_grad) {
+            ops::compute_gradients_wls_cached(ws.wls_p, p, ws.gp);
+        } else {
+            auto p_gg_bc = [&](int64_t f, double pv) -> double {
+                const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+                if (pi < 0) return pv;
+                const auto& bc = pm.patches[static_cast<size_t>(pi)];
+                if (bc.bc_type == BC_OUTLET_PRESSURE) return bc.p_val;
+                return pv;
+            };
+            ws.gp = ops::compute_gradients_gg(mesh, p, p_gg_bc, region.data(), 0);
+        }
+        if constexpr (B == 5) {
+            if (use_body_force || need_nonorth_grads) {
+                ops::compute_gradients_wls_cached(ws.wls_t, temp, ws.gt);
+            }
+        }
+        if (use_body_force) {
+            compute_wb_driving_state<B>(
+                mesh, pm, region, cfg, ws.wls_p_wb, p, temp, (B == 5) ? &ws.gt : nullptr,
+                ux, uy, uz, ws.b_work_f, ws.phi_f, ws.gstar
+            );
+        }
+    } else if (!cfg.use_wls_grad) {
         auto p_gg_bc = [&](int64_t f, double pv) -> double {
             const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
             if (pi < 0) return pv;
@@ -621,28 +649,25 @@ inline void assemble_coupled_defect_system(
         };
         ws.gp = ops::compute_gradients_gg(mesh, p, p_gg_bc, region.data(), 0);
     }
-    ops::compute_gradients_wls_cached(ws.wls_u[0], ux, ws.gux);
-    ops::compute_gradients_wls_cached(ws.wls_u[1], uy, ws.guy);
-    ops::compute_gradients_wls_cached(ws.wls_u[2], uz, ws.guz);
+    if (need_nonorth_grads && (!reuse_grads || !gu_already_valid)) {
+        ops::compute_gradients_wls_cached(ws.wls_u[0], ux, ws.gux);
+        ops::compute_gradients_wls_cached(ws.wls_u[1], uy, ws.guy);
+        ops::compute_gradients_wls_cached(ws.wls_u[2], uz, ws.guz);
+    }
     if constexpr (B == 5) {
-        ops::compute_gradients_wls_cached(ws.wls_t, temp, ws.gt);
-    }
-    if (use_body_force) {
-        compute_wb_driving_state<B>(
-            mesh, pm, region, cfg, ws.wls_p_wb, p, temp, (B == 5) ? &ws.gt : nullptr,
-            ux, uy, uz, ws.b_work_f, ws.phi_f, ws.gstar
-        );
+        if (reuse_grads && need_nonorth_grads && !use_body_force) {
+            ops::compute_gradients_wls_cached(ws.wls_t, temp, ws.gt);
+        }
     }
 
-    for (auto& blk : ws.bsr.val) blk.set_zero();
-    std::fill(ws.rhs_steady.begin(), ws.rhs_steady.end(), 0.0);
-    std::fill(ws.rhs_defect.begin(), ws.rhs_defect.end(), 0.0);
-    std::fill(ws.a_diag_steady.begin(), ws.a_diag_steady.end(), 1.0);
-    std::fill(ws.d_mob.begin(), ws.d_mob.end(), 0.0);
-    std::fill(ws.dtau_cell.begin(), ws.dtau_cell.end(), 1e30);
-    std::fill(ws.ho_curr.begin(), ws.ho_curr.end(), 0.0);
-
+    ws.bsr.set_zero_values();
     std::atomic<bool> failed{false};
+    const bool use_ho_prev = (enable_hotr && outer_iter >= 1 && ws.has_ho_prev);
+    const bool use_newton_mom = (newton_mom_weight > 0.0);
+    const bool has_anchors = pa.any_anchor;
+    const Vec3* gu_arr_base[3]{ws.gux.data(), ws.guy.data(), ws.guz.data()};
+    const double* u_ptrs[3]{ux.data(), uy.data(), uz.data()};
+
     #pragma omp parallel for schedule(static) if (n_cells > 1024)
     for (int64_t i = 0; i < n_cells; ++i) {
         if (failed.load(std::memory_order_relaxed)) continue;
@@ -683,14 +708,7 @@ inline void assemble_coupled_defect_system(
                 }
             }
 
-            const Vec3 bf_i = (is_fluid && use_body_force)
-                ? cell_body_force(cfg, mesh.cell(i), (B == 5) ? temp[si] : cfg.t_ref, B == 5)
-                : Vec3{};
-
             double sum_pos_diag = 0.0;
-            double sum_abs_m = 0.0;
-            double max_diff_cond = 0.0;
-            double sum_face_t_diff = 0.0;
 
             int64_t r0 = 0, r1 = 0;
             mesh.cell_faces.row_bounds(i, r0, r1);
@@ -712,7 +730,8 @@ inline void assemble_coupled_defect_system(
                     auto& nblk = ws.bsr.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])];
                     const bool other_fluid = (region[so] == 0);
                     const double beta_pn = mesh.faces.beta[sf];
-                    const double w_other = (pn == i) ? beta_pn : (1.0 - beta_pn);
+                    const double lam = 1.0 - beta_pn;
+                    const double w_other = (pn == i) ? beta_pn : lam;
                     const double w_self = 1.0 - w_other;
 
                     if (is_fluid && other_fluid) {
@@ -723,51 +742,47 @@ inline void assemble_coupled_defect_system(
                         }
                         const double m_pos = std::max(mf, 0.0);
                         const double diff = cfg.mu * alpha_f;
+                        const double conv_diff_self = std::max(-mf, 0.0) + diff;
                         sum_pos_diag += m_pos + diff;
-                        sum_abs_m += std::abs(mf);
-                        max_diff_cond = std::max(max_diff_cond, diff);
 
                         const double d_f = ws.has_aniso_faces
                             ? ws.d_eff_rc[sf]
-                            : ((1.0 - beta_pn) * d_mob_prev[spn] + beta_pn * d_mob_prev[snb]);
+                            : (lam * d_mob_prev[spn] + beta_pn * d_mob_prev[snb]);
                         const double rc_cond = cfg.rho * d_f * (ws.has_aniso_faces ? ws.face_omega[sf] : alpha_f);
 
                         // Continuity row 3 & Rhie-Chow stabilization
                         dblk.m[3][3] += rc_cond;
                         nblk.m[3][3] -= rc_cond;
                         const Vec3 d_vec = mesh.fdelta(f) * sign;
-                        const Vec3 gp_rc = ws.gp[spn] * (1.0 - beta_pn) + ws.gp[snb] * beta_pn;
+                        const Vec3 gp_rc = ws.gp[spn] * lam + ws.gp[snb] * beta_pn;
                         b_loc[3] -= rc_cond * dot(gp_rc, d_vec);
 
                         // Velocity-pressure coupling + momentum convection/diffusion
-                        const Vec3* gu_arr[3]{ws.gux.data(), ws.guy.data(), ws.guz.data()};
-                        const std::vector<double>* u_arr[3]{&ux, &uy, &uz};
+                        const bool face_corr = need_nonorth_grads && mesh.is_corrected(f);
                         Vec3 skew_out{};
                         Vec3 kcorr_out{};
-                        if (use_nonorth && mesh.is_corrected(f)) {
+                        if (face_corr) {
                             const size_t cidx = static_cast<size_t>(mesh.correction_index(f));
                             skew_out = Vec3{mesh.corr.skew_x[cidx], mesh.corr.skew_y[cidx], mesh.corr.skew_z[cidx]};
                             kcorr_out = Vec3{mesh.corr.kx[cidx], mesh.corr.ky[cidx], mesh.corr.kz[cidx]} * sign;
                         }
                         if (use_body_force) {
-                            const double lam = 1.0 - beta_pn;
-                            const double mu_w = beta_pn;
-                            const double skew_term = (use_nonorth && mesh.is_corrected(f))
-                                ? (lam * dot(ws.gstar[spn], skew_out) + mu_w * dot(ws.gstar[snb], skew_out))
+                            const double skew_term = face_corr
+                                ? (lam * dot(ws.gstar[spn], skew_out) + beta_pn * dot(ws.gstar[snb], skew_out))
                                 : 0.0;
-                            // Port fix for well_balanced.hpp#L85: lam on owner (pn), mu_w on nbr (nb)
-                            const double net_c = (pn == i) ? (mu_w * ws.phi_f[sf] + skew_term) : (-lam * ws.phi_f[sf] + skew_term);
+                            // Port fix for well_balanced.hpp#L85: lam on owner (pn), beta_pn on nbr (nb)
+                            const double net_c = (pn == i) ? (beta_pn * ws.phi_f[sf] + skew_term) : (-lam * ws.phi_f[sf] + skew_term);
                             for (int c = 0; c < 3; ++c) wb_force[c] += net_c * s_arr[c];
                             const Vec3 d_pn = mesh.fdelta(f);
-                            const double wide = lam * dot(ws.gstar[spn], d_pn) + mu_w * dot(ws.gstar[snb], d_pn);
+                            const double wide = lam * dot(ws.gstar[spn], d_pn) + beta_pn * dot(ws.gstar[snb], d_pn);
                             Vec3 u_bar_wb{
-                                lam * ux[spn] + mu_w * ux[snb],
-                                lam * uy[spn] + mu_w * uy[snb],
-                                lam * uz[spn] + mu_w * uz[snb]
+                                lam * ux[spn] + beta_pn * ux[snb],
+                                lam * uy[spn] + beta_pn * uy[snb],
+                                lam * uz[spn] + beta_pn * uz[snb]
                             };
-                            if (use_nonorth && mesh.is_corrected(f)) {
+                            if (face_corr) {
                                 for (int c = 0; c < 3; ++c) {
-                                    const Vec3 gf = gu_arr[c][spn] * lam + gu_arr[c][snb] * mu_w;
+                                    const Vec3 gf = gu_arr_base[c][spn] * lam + gu_arr_base[c][snb] * beta_pn;
                                     const double ds = dot(gf, skew_out);
                                     if (c == 0) u_bar_wb.x += ds;
                                     else if (c == 1) u_bar_wb.y += ds;
@@ -777,7 +792,6 @@ inline void assemble_coupled_defect_system(
                             wb_cont += cfg.rho * (dot(u_bar_wb, s_out) - sign * d_f * alpha_f * (ws.phi_f[sf] - wide));
                         }
                         for (int c = 0; c < 3; ++c) {
-                            const double conv_diff_self = std::max(-mf, 0.0) + diff;
                             dblk.m[c][c] += conv_diff_self;
                             nblk.m[c][c] += -conv_diff_self;
                             dblk.m[c][3] += w_self * s_arr[c];
@@ -785,13 +799,13 @@ inline void assemble_coupled_defect_system(
                             dblk.m[3][c] += cfg.rho * w_self * s_arr[c];
                             nblk.m[3][c] += cfg.rho * w_other * s_arr[c];
 
-                            const double u_self = (*u_arr[c])[si];
-                            const double u_oth = (*u_arr[c])[so];
+                            const double u_self = u_ptrs[c][si];
+                            const double u_oth = u_ptrs[c][so];
                             const double u_upw = (mf >= 0.0) ? u_self : u_oth;
                             double u_ho = w_self * u_self + w_other * u_oth;
                             double nonorth_f = 0.0;
-                            if (use_nonorth && mesh.is_corrected(f)) {
-                                const Vec3 gf = gu_arr[c][spn] * (1.0 - beta_pn) + gu_arr[c][snb] * beta_pn;
+                            if (face_corr) {
+                                const Vec3 gf = gu_arr_base[c][spn] * lam + gu_arr_base[c][snb] * beta_pn;
                                 u_ho += dot(gf, skew_out);
                                 nonorth_f = cfg.mu * dot(gf, kcorr_out);
                                 b_loc[3] -= cfg.rho * dot(gf, skew_out) * s_arr[c];
@@ -826,10 +840,9 @@ inline void assemble_coupled_defect_system(
                         const double inflow = std::max(-mf_cp, 0.0);
                         dblk.m[4][4] += t_diff + inflow;
                         nblk.m[4][4] += (-t_diff - inflow);
-                        sum_face_t_diff += t_diff;
-                        if (use_nonorth && mesh.is_corrected(f)) {
+                        if (need_nonorth_grads && mesh.is_corrected(f)) {
                             const size_t cidx = static_cast<size_t>(mesh.correction_index(f));
-                            const Vec3 gf = ws.gt[spn] * (1.0 - beta_pn) + ws.gt[snb] * beta_pn;
+                            const Vec3 gf = ws.gt[spn] * lam + ws.gt[snb] * beta_pn;
                             const Vec3 kcorr{mesh.corr.kx[cidx], mesh.corr.ky[cidx], mesh.corr.kz[cidx]};
                             b_loc[4] += sign * kf * dot(gf, kcorr);
                         }
@@ -941,7 +954,6 @@ inline void assemble_coupled_defect_system(
                             const double inflow = std::max(-mf_cp, 0.0);
                             dblk.m[4][4] += t_diff + inflow;
                             b_loc[4] += (t_diff + inflow) * bc.t_val;
-                            sum_face_t_diff += t_diff;
                         } else if (pi >= 0 && bc.t_bc_type == TBC_FIXED_FLUX) {
                             b_loc[4] += bc.q_val * mesh.faces.area_mag[sf];
                         } else if (pi >= 0 && bc.t_bc_type == TBC_ROBIN_CHT) {
@@ -950,12 +962,12 @@ inline void assemble_coupled_defect_system(
                             const double g_rob = h_eff * mesh.faces.area_mag[sf];
                             dblk.m[4][4] += g_rob;
                             b_loc[4] += g_rob * bc.t_val;
-                            sum_face_t_diff += g_rob;
                         }
                     }
                 }
             }
 
+            double dtau_i = 1e30;
             if (is_fluid) {
                 const double a_p = std::max(sum_pos_diag, 1e-15);
                 ws.a_diag_steady[si] = a_p;
@@ -973,28 +985,159 @@ inline void assemble_coupled_defect_system(
                     }
                 }
                 rate_scale = std::max(rate_scale, 1e-12);
-                ws.dtau_cell[si] = cfl_pseudo / rate_scale;
+                dtau_i = cfl_pseudo / rate_scale;
+                ws.dtau_cell[si] = dtau_i;
                 for (int c = 0; c < 3; ++c) {
                     ws.ho_curr[si * 3 + c] = ho_loc[c];
                 }
-            } else if constexpr (B == 5) {
-                // Solid thermal-diffusion pseudo-time (applied to LHS diagonal only)
-                const double rho_solid_cp = std::max(cfg.rho * cfg.cp, 1e-30);
-                const double rate_solid = std::max(sum_face_t_diff / std::max(rho_solid_cp * vol_i, 1e-30), 1e-12);
-                ws.dtau_cell[si] = std::max(cfl_pseudo * 10.0, 1e3) / rate_solid;
+            } else {
+                ws.a_diag_steady[si] = 1.0;
+                ws.d_mob[si] = 0.0;
+                ws.dtau_cell[si] = 1e30;
+                for (int c = 0; c < 3; ++c) {
+                    ws.ho_curr[si * 3 + c] = 0.0;
+                }
             }
             if constexpr (B == 5) {
                 dblk.m[4][4] = std::max(dblk.m[4][4], 1e-20);
             }
-            for (int d = 0; d < B; ++d) {
-                ws.rhs_steady[si * B + d] = b_loc[d];
-            }
+
+            // Fused L1-hot steady defect evaluation: r_steady = b_steady - A_steady * x_curr
+            // (strictly independent of PTC dtau, Newton flux derivatives, and HOTR).
+            const size_t base = si * B;
+            const bool is_anc = has_anchors && (pa.is_anchor[si] != 0);
             if (is_fluid && use_body_force) {
-                // Store exact cancellation-free well-balanced residual temporarily in ws.rhs_defect
                 for (int c = 0; c < 3; ++c) {
-                    ws.rhs_defect[si * B + c] = wb_cd[c] - wb_force[c];
+                    ws.rhs_defect[base + c] = wb_cd[c] - wb_force[c];
                 }
-                ws.rhs_defect[si * B + 3] = -wb_cont;
+                ws.rhs_defect[base + 3] = is_anc ? 0.0 : (-wb_cont);
+                if constexpr (B == 5) {
+                    double ax4 = 0.0;
+                    const int br0 = ws.bsr.row[si], br1 = ws.bsr.row[si + 1];
+                    for (int bk = br0; bk < br1; ++bk) {
+                        const size_t sj = static_cast<size_t>(ws.bsr.col[static_cast<size_t>(bk)]);
+                        const auto& blk = ws.bsr.val[static_cast<size_t>(bk)];
+                        ax4 += blk.m[4][0] * ux[sj] + blk.m[4][1] * uy[sj] + blk.m[4][2] * uz[sj]
+                             + blk.m[4][3] * p[sj] + blk.m[4][4] * temp[sj];
+                    }
+                    ws.rhs_defect[base + 4] = b_loc[4] - ax4;
+                }
+            } else {
+                double ax_loc[B]{};
+                const int br0 = ws.bsr.row[si], br1 = ws.bsr.row[si + 1];
+                for (int bk = br0; bk < br1; ++bk) {
+                    const size_t sj = static_cast<size_t>(ws.bsr.col[static_cast<size_t>(bk)]);
+                    const auto& blk = ws.bsr.val[static_cast<size_t>(bk)];
+                    const double xj0 = ux[sj], xj1 = uy[sj], xj2 = uz[sj], xj3 = p[sj];
+                    if constexpr (B == 5) {
+                        const double xj4 = temp[sj];
+                        for (int r = 0; r < 5; ++r) {
+                            ax_loc[r] += blk.m[r][0] * xj0 + blk.m[r][1] * xj1 + blk.m[r][2] * xj2
+                                       + blk.m[r][3] * xj3 + blk.m[r][4] * xj4;
+                        }
+                    } else {
+                        for (int r = 0; r < 4; ++r) {
+                            ax_loc[r] += blk.m[r][0] * xj0 + blk.m[r][1] * xj1 + blk.m[r][2] * xj2
+                                       + blk.m[r][3] * xj3;
+                        }
+                    }
+                }
+                for (int d = 0; d < B; ++d) {
+                    ws.rhs_defect[base + d] = b_loc[d] - ax_loc[d];
+                }
+                if (is_anc) {
+                    ws.rhs_defect[base + 3] = 0.0;
+                }
+            }
+
+            // Fused LHS-only terms (PTC diagonal, Newton momentum/energy flux derivatives, anchor row).
+            if (is_fluid) {
+                if (dtau_i < 1e20) {
+                    const double ptc_u = cfg.rho * vol_i / std::max(dtau_i, 1e-30);
+                    dblk.m[0][0] += ptc_u;
+                    dblk.m[1][1] += ptc_u;
+                    dblk.m[2][2] += ptc_u;
+                    if constexpr (B == 5) {
+                        dblk.m[4][4] += cfg.rho * cfg.cp * vol_i / std::max(dtau_i, 1e-30);
+                    }
+                }
+                if (use_newton_mom || B == 5) {
+                    for (int64_t k = r0; k < r1; ++k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        const int64_t f = mesh.cell_faces.faces[sk];
+                        const size_t sf = static_cast<size_t>(f);
+                        const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                        const int64_t other = (pn == i) ? nb : pn;
+                        if (other < 0) continue;
+                        const size_t so = static_cast<size_t>(other);
+                        if (region[so] != 0) continue;
+                        const double sign = static_cast<double>(mesh.cell_faces.signs[sk]);
+                        const double mf = sign * face_mass[sf];
+                        const double mf_rel = enable_mrf
+                            ? (mf - cfg.rho * dot(cross_vec(omega, mesh.fcenter(f) - mrf_orig), mesh.farea(f) * sign))
+                            : mf;
+                        const bool need_mom_j = use_newton_mom;
+                        const bool need_t_j = (B == 5) && (mf <= 0.0);
+                        if (!need_mom_j && !need_t_j) continue;
+
+                        const Vec3 s_out = mesh.farea(f) * sign;
+                        const double s_arr[3]{s_out.x, s_out.y, s_out.z};
+                        const double beta_pn = mesh.faces.beta[sf];
+                        const double w_other = (pn == i) ? beta_pn : (1.0 - beta_pn);
+                        const double w_self = 1.0 - w_other;
+                        const double d_f = ws.has_aniso_faces
+                            ? ws.d_eff_rc[sf]
+                            : ((1.0 - beta_pn) * d_mob_prev[static_cast<size_t>(pn)]
+                               + beta_pn * d_mob_prev[static_cast<size_t>(nb)]);
+                        const double rc_cond = cfg.rho * d_f * (ws.has_aniso_faces ? ws.face_omega[sf] : mesh.faces.alpha[sf]);
+                        auto& nblk = ws.bsr.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])];
+                        if (need_mom_j) {
+                            // Exact Jacobian of 2nd-order central convection mf * w_other * (u_other - u_i):
+                            // (1) deferred-correction delta replacing upwind LHS with central LHS,
+                            // (2) exact flux derivative d(mf)/d(u, p) * w_other * (u_other - u_i).
+                            const double delta_ho = newton_mom_weight * (
+                                (mf_rel >= 0.0) ? (-mf_rel * w_other) : (mf_rel * w_self)
+                            );
+                            for (int r = 0; r < 3; ++r) {
+                                dblk.m[r][r] += delta_ho;
+                                nblk.m[r][r] -= delta_ho;
+                                const double dRm_dm = newton_mom_weight * w_other * (u_ptrs[r][so] - u_ptrs[r][si]);
+                                if (dRm_dm != 0.0) {
+                                    for (int c = 0; c < 3; ++c) {
+                                        dblk.m[r][c] += dRm_dm * cfg.rho * w_self * s_arr[c];
+                                        nblk.m[r][c] += dRm_dm * cfg.rho * w_other * s_arr[c];
+                                    }
+                                    dblk.m[r][3] += dRm_dm * rc_cond;
+                                    nblk.m[r][3] -= dRm_dm * rc_cond;
+                                }
+                            }
+                        }
+                        if constexpr (B == 5) {
+                            if (need_t_j) {
+                                const double dRT_dm = (mf < 0.0)
+                                    ? (cfg.cp * (temp[so] - temp[si]))
+                                    : (0.5 * cfg.cp * (temp[so] - temp[si]));
+                                if (dRT_dm != 0.0) {
+                                    for (int c = 0; c < 3; ++c) {
+                                        dblk.m[4][c] += dRT_dm * cfg.rho * w_self * s_arr[c];
+                                        nblk.m[4][c] += dRT_dm * cfg.rho * w_other * s_arr[c];
+                                    }
+                                    dblk.m[4][3] += dRT_dm * rc_cond;
+                                    nblk.m[4][3] -= dRT_dm * rc_cond;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (is_anc) {
+                const int br0 = ws.bsr.row[si], br1 = ws.bsr.row[si + 1];
+                for (int bk = br0; bk < br1; ++bk) {
+                    for (int col_b = 0; col_b < B; ++col_b) {
+                        ws.bsr.val[static_cast<size_t>(bk)].m[3][col_b] = 0.0;
+                    }
+                }
+                dblk.m[3][3] = 1.0;
             }
         } catch (...) {
             failed.store(true, std::memory_order_relaxed);
@@ -1004,42 +1147,11 @@ inline void assemble_coupled_defect_system(
         throw std::runtime_error("assemble_coupled_defect_system failed in OpenMP region");
     }
 
-    // Evaluate exact steady defect r_steady = b_steady - A_steady * x_curr (independent of PTC dtau & HOTR!)
-    for (int64_t i = 0; i < n_cells; ++i) {
-        const size_t si = static_cast<size_t>(i);
-        ws.x_vec[si * B + 0] = ux[si];
-        ws.x_vec[si * B + 1] = uy[si];
-        ws.x_vec[si * B + 2] = uz[si];
-        ws.x_vec[si * B + 3] = p[si];
-        if constexpr (B == 5) ws.x_vec[si * B + 4] = temp[si];
-    }
-    ws.bsr.multiply_into(ws.x_vec, ws.ax_steady);
-    for (int64_t i = 0; i < n_cells; ++i) {
-        const size_t si = static_cast<size_t>(i);
-        const size_t base = si * B;
-        if (use_body_force && region[si] == 0) {
-            // Keep exact well-balanced momentum & continuity residuals (zero gauge/buoyancy cancellation)
-            if constexpr (B == 5) {
-                ws.rhs_defect[base + 4] = ws.rhs_steady[base + 4] - ws.ax_steady[base + 4];
-            }
-        } else {
-            for (int d = 0; d < B; ++d) {
-                ws.rhs_defect[base + d] = ws.rhs_steady[base + d] - ws.ax_steady[base + d];
-            }
-        }
-    }
-    if (pa.any_anchor) {
-        for (int64_t i = 0; i < n_cells; ++i) {
-            if (pa.is_anchor[static_cast<size_t>(i)] != 0) {
-                ws.rhs_defect[static_cast<size_t>(i) * B + 3] = 0.0;
-            }
-        }
-    }
     ws.steady_res_norm = tree_norm(ws.rhs_defect);
 
     // High-Order Term Relaxation (HOTR): blend deferred convection correction on linear-step RHS
     // while keeping steady_res_norm exact so the converged fixed point is exact 2nd-order DC.
-    if (enable_hotr && outer_iter >= 1 && ws.has_ho_prev) {
+    if (use_ho_prev) {
         constexpr double alpha_hotr = 0.75;
         constexpr double one_minus = 1.0 - alpha_hotr;
         for (int64_t i = 0; i < n_cells; ++i) {
@@ -1052,82 +1164,6 @@ inline void assemble_coupled_defect_system(
     }
     std::copy(ws.ho_curr.begin(), ws.ho_curr.end(), ws.ho_corr_prev.begin());
     ws.has_ho_prev = true;
-
-    // Add pseudo-transient continuation diagonal to the LHS Jacobian matrix ONLY
-    // (fixed point r_defect == 0 remains strictly independent of cfl_pseudo!).
-    for (int64_t i = 0; i < n_cells; ++i) {
-        const size_t si = static_cast<size_t>(i);
-        const double vol_i = std::max(mesh.volume[si], 1e-30);
-        auto& dblk = ws.bsr.val[static_cast<size_t>(ws.bsr.diag_pos[si])];
-        if (region[si] != 0) {
-            if constexpr (B == 5) {
-                if (ws.dtau_cell[si] < 1e20) {
-                    dblk.m[4][4] += cfg.rho * cfg.cp * vol_i / std::max(ws.dtau_cell[si], 1e-30);
-                }
-            }
-            continue;
-        }
-        if (ws.dtau_cell[si] < 1e20) {
-            const double ptc_u = cfg.rho * vol_i / std::max(ws.dtau_cell[si], 1e-30);
-            dblk.m[0][0] += ptc_u;
-            dblk.m[1][1] += ptc_u;
-            dblk.m[2][2] += ptc_u;
-            if constexpr (B == 5) {
-                dblk.m[4][4] += cfg.rho * cfg.cp * vol_i / std::max(ws.dtau_cell[si], 1e-30);
-            }
-        }
-        if constexpr (B == 5) {
-            int64_t r0 = 0, r1 = 0;
-            mesh.cell_faces.row_bounds(i, r0, r1);
-            for (int64_t k = r0; k < r1; ++k) {
-                const size_t sk = static_cast<size_t>(k);
-                const int64_t f = mesh.cell_faces.faces[sk];
-                const size_t sf = static_cast<size_t>(f);
-                const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
-                const int64_t other = (pn == i) ? nb : pn;
-                if (other < 0) continue;
-                const size_t so = static_cast<size_t>(other);
-                if (region[so] != 0) continue;
-                const double sign = static_cast<double>(mesh.cell_faces.signs[sk]);
-                const double mf = sign * face_mass[sf];
-                const double dRT_dm = (mf < 0.0)
-                    ? (cfg.cp * (temp[so] - temp[si]))
-                    : ((mf == 0.0) ? (0.5 * cfg.cp * (temp[so] - temp[si])) : 0.0);
-                if (dRT_dm != 0.0) {
-                    const Vec3 s_out = mesh.farea(f) * sign;
-                    const double s_arr[3]{s_out.x, s_out.y, s_out.z};
-                    const double beta_pn = mesh.faces.beta[sf];
-                    const double w_other = (pn == i) ? beta_pn : (1.0 - beta_pn);
-                    const double w_self = 1.0 - w_other;
-                    const double d_f = ws.has_aniso_faces
-                        ? ws.d_eff_rc[sf]
-                        : ((1.0 - beta_pn) * d_mob_prev[static_cast<size_t>(pn)]
-                           + beta_pn * d_mob_prev[static_cast<size_t>(nb)]);
-                    const double rc_cond = cfg.rho * d_f * (ws.has_aniso_faces ? ws.face_omega[sf] : mesh.faces.alpha[sf]);
-                    auto& nblk = ws.bsr.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])];
-                    for (int c = 0; c < 3; ++c) {
-                        dblk.m[4][c] += dRT_dm * cfg.rho * w_self * s_arr[c];
-                        nblk.m[4][c] += dRT_dm * cfg.rho * w_other * s_arr[c];
-                    }
-                    dblk.m[4][3] += dRT_dm * rc_cond;
-                    nblk.m[4][3] -= dRT_dm * rc_cond;
-                }
-            }
-        }
-    }
-    if (pa.any_anchor) {
-        for (int64_t i = 0; i < n_cells; ++i) {
-            const size_t sa = static_cast<size_t>(i);
-            if (pa.is_anchor[sa] == 0) continue;
-            const int r0 = ws.bsr.row[sa], r1 = ws.bsr.row[sa + 1];
-            for (int k = r0; k < r1; ++k) {
-                for (int col_b = 0; col_b < B; ++col_b) {
-                    ws.bsr.val[static_cast<size_t>(k)].m[3][col_b] = 0.0;
-                }
-            }
-            ws.bsr.val[static_cast<size_t>(ws.bsr.diag_pos[sa])].m[3][3] = 1.0;
-        }
-    }
 }
 
 // Backward-compatible overload returning CoupledAssemblyResult<B> (used by JFNK_COUPLED).
