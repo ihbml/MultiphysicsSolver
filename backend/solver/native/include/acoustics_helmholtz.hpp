@@ -228,6 +228,211 @@ struct Bsr2Precond {
     Bsr2Matrix m_l;
     Bsr2Matrix m_u;
 
+    // Multi-level Complex Aggregation AMG V-cycle (up to 5 levels) for 2D/3D CSL Helmholtz
+    struct CplxAmgLevel {
+        Bsr2Matrix a;
+        std::vector<int64_t> agg;
+        int64_t n_coarse = 0;
+        std::vector<Cplx> inv_diag;
+    };
+    std::vector<CplxAmgLevel> amg_levels;
+    bool use_csl_amg = false;
+    std::vector<Cplx> coarse_lu_mat;
+    int coarse_n = 0;
+
+    static void factorize_ilu0(const Bsr2Matrix& src, Bsr2Matrix& out_lu) {
+        out_lu = src;
+        const int64_t m = out_lu.n;
+        for (int64_t i = 0; i < m; ++i) {
+            const int64_t r0 = out_lu.row_ptr[static_cast<size_t>(i)];
+            const int64_t r1 = out_lu.row_ptr[static_cast<size_t>(i + 1)];
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t j = out_lu.col_idx[static_cast<size_t>(k)];
+                if (j >= i) break;
+                const Cplx d_jj = out_lu.val[static_cast<size_t>(out_lu.diag_pos[static_cast<size_t>(j)])].to_cplx();
+                if (std::abs(d_jj) < 1e-30) continue;
+                const Cplx lik = out_lu.val[static_cast<size_t>(k)].to_cplx() / d_jj;
+                out_lu.val[static_cast<size_t>(k)] = Bsr2Block::from_cplx(lik);
+                const int64_t jr0 = out_lu.diag_pos[static_cast<size_t>(j)] + 1;
+                const int64_t jr1 = out_lu.row_ptr[static_cast<size_t>(j + 1)];
+                int64_t p_i = k + 1;
+                for (int64_t p_j = jr0; p_j < jr1; ++p_j) {
+                    const int64_t cj = out_lu.col_idx[static_cast<size_t>(p_j)];
+                    while (p_i < r1 && out_lu.col_idx[static_cast<size_t>(p_i)] < cj) ++p_i;
+                    if (p_i < r1 && out_lu.col_idx[static_cast<size_t>(p_i)] == cj) {
+                        const Cplx upd = out_lu.val[static_cast<size_t>(p_i)].to_cplx()
+                                       - lik * out_lu.val[static_cast<size_t>(p_j)].to_cplx();
+                        out_lu.val[static_cast<size_t>(p_i)] = Bsr2Block::from_cplx(upd);
+                    }
+                }
+            }
+        }
+    }
+
+    static void apply_ilu0_inplace(const Bsr2Matrix& f_lu, const std::vector<Cplx>& r, std::vector<Cplx>& z) {
+        const int64_t m = f_lu.n;
+        z.resize(static_cast<size_t>(m));
+        for (int64_t i = 0; i < m; ++i) {
+            Cplx s = r[static_cast<size_t>(i)];
+            const int64_t r0 = f_lu.row_ptr[static_cast<size_t>(i)];
+            const int64_t dp = f_lu.diag_pos[static_cast<size_t>(i)];
+            for (int64_t k = r0; k < dp; ++k) {
+                s -= f_lu.val[static_cast<size_t>(k)].to_cplx() * z[static_cast<size_t>(f_lu.col_idx[static_cast<size_t>(k)])];
+            }
+            z[static_cast<size_t>(i)] = s;
+        }
+        for (int64_t i = m - 1; i >= 0; --i) {
+            Cplx s = z[static_cast<size_t>(i)];
+            const int64_t dp = f_lu.diag_pos[static_cast<size_t>(i)];
+            const int64_t r1 = f_lu.row_ptr[static_cast<size_t>(i + 1)];
+            for (int64_t k = dp + 1; k < r1; ++k) {
+                s -= f_lu.val[static_cast<size_t>(k)].to_cplx() * z[static_cast<size_t>(f_lu.col_idx[static_cast<size_t>(k)])];
+            }
+            const Cplx d = f_lu.val[static_cast<size_t>(dp)].to_cplx();
+            z[static_cast<size_t>(i)] = (std::abs(d) > 1e-30) ? (s / d) : s;
+        }
+    }
+
+    static void smooth_sgs(const Bsr2Matrix& a, const std::vector<Cplx>& inv_d, const std::vector<Cplx>& rhs, std::vector<Cplx>& x, double omega, int sweeps) {
+        const int64_t m = a.n;
+        for (int sw = 0; sw < sweeps; ++sw) {
+            for (int64_t i = 0; i < m; ++i) {
+                Cplx s = rhs[static_cast<size_t>(i)];
+                const int64_t r0 = a.row_ptr[static_cast<size_t>(i)];
+                const int64_t dp = a.diag_pos[static_cast<size_t>(i)];
+                const int64_t r1 = a.row_ptr[static_cast<size_t>(i + 1)];
+                for (int64_t k = r0; k < r1; ++k) {
+                    if (k == dp) continue;
+                    s -= a.val[static_cast<size_t>(k)].to_cplx() * x[static_cast<size_t>(a.col_idx[static_cast<size_t>(k)])];
+                }
+                const Cplx xi_new = s * inv_d[static_cast<size_t>(i)];
+                x[static_cast<size_t>(i)] = (1.0 - omega) * x[static_cast<size_t>(i)] + omega * xi_new;
+            }
+            for (int64_t i = m - 1; i >= 0; --i) {
+                Cplx s = rhs[static_cast<size_t>(i)];
+                const int64_t r0 = a.row_ptr[static_cast<size_t>(i)];
+                const int64_t dp = a.diag_pos[static_cast<size_t>(i)];
+                const int64_t r1 = a.row_ptr[static_cast<size_t>(i + 1)];
+                for (int64_t k = r0; k < r1; ++k) {
+                    if (k == dp) continue;
+                    s -= a.val[static_cast<size_t>(k)].to_cplx() * x[static_cast<size_t>(a.col_idx[static_cast<size_t>(k)])];
+                }
+                const Cplx xi_new = s * inv_d[static_cast<size_t>(i)];
+                x[static_cast<size_t>(i)] = (1.0 - omega) * x[static_cast<size_t>(i)] + omega * xi_new;
+            }
+        }
+    }
+
+    static Bsr2Matrix build_galerkin_coarse(const Bsr2Matrix& fine, const std::vector<int64_t>& agg, int64_t nc) {
+        struct Trip { int64_t r, c; Cplx v; };
+        std::vector<Trip> trips;
+        trips.reserve(fine.col_idx.size());
+        for (int64_t i = 0; i < fine.n; ++i) {
+            const int64_t ri = agg[static_cast<size_t>(i)];
+            const int64_t r0 = fine.row_ptr[static_cast<size_t>(i)];
+            const int64_t r1 = fine.row_ptr[static_cast<size_t>(i + 1)];
+            for (int64_t k = r0; k < r1; ++k) {
+                const int64_t cj = agg[static_cast<size_t>(fine.col_idx[static_cast<size_t>(k)])];
+                trips.push_back({ri, cj, fine.val[static_cast<size_t>(k)].to_cplx()});
+            }
+        }
+        std::sort(trips.begin(), trips.end(), [](const Trip& a, const Trip& b) {
+            return (a.r != b.r) ? (a.r < b.r) : (a.c < b.c);
+        });
+        Bsr2Matrix coarse;
+        coarse.n = nc;
+        coarse.row_ptr.assign(static_cast<size_t>(nc + 1), 0);
+        coarse.diag_pos.assign(static_cast<size_t>(nc), 0);
+        for (size_t idx = 0; idx < trips.size(); ) {
+            const int64_t r = trips[idx].r;
+            const int64_t c = trips[idx].c;
+            Cplx sum = trips[idx].v;
+            ++idx;
+            while (idx < trips.size() && trips[idx].r == r && trips[idx].c == c) {
+                sum += trips[idx].v;
+                ++idx;
+            }
+            const int64_t pos = static_cast<int64_t>(coarse.col_idx.size());
+            if (r == c) coarse.diag_pos[static_cast<size_t>(r)] = pos;
+            coarse.col_idx.push_back(c);
+            coarse.val.push_back(Bsr2Block::from_cplx(sum));
+            coarse.row_ptr[static_cast<size_t>(r + 1)] += 1;
+        }
+        for (int64_t r = 0; r < nc; ++r) {
+            coarse.row_ptr[static_cast<size_t>(r + 1)] += coarse.row_ptr[static_cast<size_t>(r)];
+        }
+        return coarse;
+    }
+
+    static bool factor_dense_cplx_lu(int m, const Bsr2Matrix& a, std::vector<Cplx>& lu_out) {
+        lu_out.assign(static_cast<size_t>(m * m), Cplx(0.0, 0.0));
+        for (int i = 0; i < m; ++i) {
+            for (int64_t k = a.row_ptr[static_cast<size_t>(i)]; k < a.row_ptr[static_cast<size_t>(i + 1)]; ++k) {
+                lu_out[static_cast<size_t>(i * m + a.col_idx[static_cast<size_t>(k)])] = a.val[static_cast<size_t>(k)].to_cplx();
+            }
+        }
+        return m > 0;
+    }
+
+    void amg_vcycle(size_t lvl, const std::vector<Cplx>& rhs, std::vector<Cplx>& x) const {
+        const auto& lev = amg_levels[lvl];
+        const int64_t m = lev.a.n;
+        if (lvl + 1 == amg_levels.size()) {
+            if (coarse_n > 0 && coarse_n <= 64 && !coarse_lu_mat.empty()) {
+                std::vector<Cplx> loc = coarse_lu_mat;
+                std::vector<Cplx> b_copy = rhs;
+                if (solve_small_cplx(coarse_n, loc, b_copy)) {
+                    x = std::move(b_copy);
+                    return;
+                }
+            }
+            x.assign(static_cast<size_t>(m), Cplx(0.0, 0.0));
+            smooth_sgs(lev.a, lev.inv_diag, rhs, x, 0.7, 4);
+            return;
+        }
+        // Pre-smooth (exact complex ILU(0) sweep on fine level, 2x damped SGS on coarser levels)
+        if (lvl == 0) {
+            apply_ilu0_inplace(lu, rhs, x);
+        } else {
+            x.assign(static_cast<size_t>(m), Cplx(0.0, 0.0));
+            smooth_sgs(lev.a, lev.inv_diag, rhs, x, 0.7, 2);
+        }
+        // Restrict residual r_c = P^T (rhs - A x)
+        std::vector<Cplx> rc(static_cast<size_t>(lev.n_coarse), Cplx(0.0, 0.0));
+        for (int64_t i = 0; i < m; ++i) {
+            Cplx ax_i(0.0, 0.0);
+            const int64_t r0 = lev.a.row_ptr[static_cast<size_t>(i)];
+            const int64_t r1 = lev.a.row_ptr[static_cast<size_t>(i + 1)];
+            for (int64_t k = r0; k < r1; ++k) {
+                ax_i += lev.a.val[static_cast<size_t>(k)].to_cplx() * x[static_cast<size_t>(lev.a.col_idx[static_cast<size_t>(k)])];
+            }
+            rc[static_cast<size_t>(lev.agg[static_cast<size_t>(i)])] += rhs[static_cast<size_t>(i)] - ax_i;
+        }
+        std::vector<Cplx> ec(static_cast<size_t>(lev.n_coarse), Cplx(0.0, 0.0));
+        amg_vcycle(lvl + 1, rc, ec);
+        // Prolongate correction x += P ec
+        for (int64_t i = 0; i < m; ++i) {
+            x[static_cast<size_t>(i)] += ec[static_cast<size_t>(lev.agg[static_cast<size_t>(i)])];
+        }
+        // Post-smooth
+        if (lvl == 0) {
+            std::vector<Cplx> res_c(static_cast<size_t>(m), Cplx(0.0, 0.0)), corr;
+            for (int64_t i = 0; i < m; ++i) {
+                Cplx ax_i(0.0, 0.0);
+                const int64_t r0 = lev.a.row_ptr[static_cast<size_t>(i)];
+                const int64_t r1 = lev.a.row_ptr[static_cast<size_t>(i + 1)];
+                for (int64_t k = r0; k < r1; ++k) {
+                    ax_i += lev.a.val[static_cast<size_t>(k)].to_cplx() * x[static_cast<size_t>(lev.a.col_idx[static_cast<size_t>(k)])];
+                }
+                res_c[static_cast<size_t>(i)] = rhs[static_cast<size_t>(i)] - ax_i;
+            }
+            apply_ilu0_inplace(lu, res_c, corr);
+            for (int64_t i = 0; i < m; ++i) x[static_cast<size_t>(i)] += corr[static_cast<size_t>(i)];
+        } else {
+            smooth_sgs(lev.a, lev.inv_diag, rhs, x, 0.7, 2);
+        }
+    }
+
     static bool solve_small_cplx(int m, std::vector<Cplx>& loc, std::vector<Cplx>& rhs) {
         for (int k = 0; k < m; ++k) {
             int piv = k;
@@ -260,35 +465,86 @@ struct Bsr2Precond {
     void build(const Bsr2Matrix& csl_mat, int32_t pmode) {
         mode = pmode;
         n = csl_mat.n;
+        amg_levels.clear();
+        use_csl_amg = false;
+        coarse_lu_mat.clear();
+        coarse_n = 0;
         inv_diag.resize(static_cast<size_t>(n));
         for (int64_t i = 0; i < n; ++i) {
             const Cplx d = csl_mat.val[static_cast<size_t>(csl_mat.diag_pos[static_cast<size_t>(i)])].to_cplx();
             inv_diag[static_cast<size_t>(i)] = (std::abs(d) > 1e-30) ? (Cplx(1.0, 0.0) / d) : Cplx(1.0, 0.0);
         }
         if (mode == ACOUSTICS_PRECOND_CSL_ILU0 || mode == ACOUSTICS_PRECOND_CSL_ISAI0) {
-            lu = csl_mat;
-            for (int64_t i = 0; i < n; ++i) {
-                const int64_t r0 = lu.row_ptr[static_cast<size_t>(i)];
-                const int64_t r1 = lu.row_ptr[static_cast<size_t>(i + 1)];
-                for (int64_t k = r0; k < r1; ++k) {
-                    const int64_t j = lu.col_idx[static_cast<size_t>(k)];
-                    if (j >= i) break;
-                    const Cplx d_jj = lu.val[static_cast<size_t>(lu.diag_pos[static_cast<size_t>(j)])].to_cplx();
-                    if (std::abs(d_jj) < 1e-30) continue;
-                    const Cplx lik = lu.val[static_cast<size_t>(k)].to_cplx() / d_jj;
-                    lu.val[static_cast<size_t>(k)] = Bsr2Block::from_cplx(lik);
-                    const int64_t jr0 = lu.diag_pos[static_cast<size_t>(j)] + 1;
-                    const int64_t jr1 = lu.row_ptr[static_cast<size_t>(j + 1)];
-                    int64_t p_i = k + 1;
-                    for (int64_t p_j = jr0; p_j < jr1; ++p_j) {
-                        const int64_t cj = lu.col_idx[static_cast<size_t>(p_j)];
-                        while (p_i < r1 && lu.col_idx[static_cast<size_t>(p_i)] < cj) ++p_i;
-                        if (p_i < r1 && lu.col_idx[static_cast<size_t>(p_i)] == cj) {
-                            const Cplx upd = lu.val[static_cast<size_t>(p_i)].to_cplx()
-                                           - lik * lu.val[static_cast<size_t>(p_j)].to_cplx();
-                            lu.val[static_cast<size_t>(p_i)] = Bsr2Block::from_cplx(upd);
+            factorize_ilu0(csl_mat, lu);
+        }
+        if (mode == ACOUSTICS_PRECOND_CSL_ILU0 && n > 96) {
+            const double avg_off = static_cast<double>(csl_mat.col_idx.size() - static_cast<size_t>(n)) / static_cast<double>(n);
+            if (avg_off > 2.2) {
+                // Build up to 5-level complex aggregation AMG hierarchy on CSL operator
+                CplxAmgLevel lev0;
+                lev0.a = csl_mat;
+                lev0.inv_diag = inv_diag;
+                amg_levels.push_back(std::move(lev0));
+                for (int lv = 0; lv < 4; ++lv) {
+                    auto& cur = amg_levels.back();
+                    const int64_t mc = cur.a.n;
+                    if (mc <= 64) break;
+                    cur.agg.assign(static_cast<size_t>(mc), -1);
+                    int64_t nc_next = 0;
+                    for (int64_t i = 0; i < mc; ++i) {
+                        if (cur.agg[static_cast<size_t>(i)] >= 0) continue;
+                        int64_t best = -1;
+                        double best_w = 0.0;
+                        const int64_t r0 = cur.a.row_ptr[static_cast<size_t>(i)];
+                        const int64_t r1 = cur.a.row_ptr[static_cast<size_t>(i + 1)];
+                        for (int64_t k = r0; k < r1; ++k) {
+                            const int64_t j = cur.a.col_idx[static_cast<size_t>(k)];
+                            if (j == i || cur.agg[static_cast<size_t>(j)] >= 0) continue;
+                            const double w = std::abs(cur.a.val[static_cast<size_t>(k)].to_cplx());
+                            if (w > best_w) { best_w = w; best = j; }
+                        }
+                        if (best >= 0) {
+                            cur.agg[static_cast<size_t>(i)] = nc_next;
+                            cur.agg[static_cast<size_t>(best)] = nc_next;
+                            ++nc_next;
+                        } else {
+                            // Attach isolated node to strongest already-aggregated neighbor if present
+                            int64_t best_a = -1;
+                            double best_aw = 0.0;
+                            for (int64_t k = r0; k < r1; ++k) {
+                                const int64_t j = cur.a.col_idx[static_cast<size_t>(k)];
+                                if (j == i || cur.agg[static_cast<size_t>(j)] < 0) continue;
+                                const double w = std::abs(cur.a.val[static_cast<size_t>(k)].to_cplx());
+                                if (w > best_aw) { best_aw = w; best_a = cur.agg[static_cast<size_t>(j)]; }
+                            }
+                            if (best_a >= 0) cur.agg[static_cast<size_t>(i)] = best_a;
+                            else cur.agg[static_cast<size_t>(i)] = nc_next++;
                         }
                     }
+                    if (nc_next >= (3 * mc) / 4 || nc_next <= 0) {
+                        cur.agg.clear();
+                        cur.n_coarse = 0;
+                        break;
+                    }
+                    cur.n_coarse = nc_next;
+                    CplxAmgLevel nxt;
+                    nxt.a = build_galerkin_coarse(cur.a, cur.agg, nc_next);
+                    nxt.inv_diag.resize(static_cast<size_t>(nc_next));
+                    for (int64_t i = 0; i < nc_next; ++i) {
+                        const Cplx d = nxt.a.val[static_cast<size_t>(nxt.a.diag_pos[static_cast<size_t>(i)])].to_cplx();
+                        nxt.inv_diag[static_cast<size_t>(i)] = (std::abs(d) > 1e-30) ? (Cplx(1.0, 0.0) / d) : Cplx(1.0, 0.0);
+                    }
+                    amg_levels.push_back(std::move(nxt));
+                }
+                if (amg_levels.size() >= 2) {
+                    use_csl_amg = true;
+                    const auto& last = amg_levels.back();
+                    if (last.a.n <= 64) {
+                        coarse_n = static_cast<int>(last.a.n);
+                        factor_dense_cplx_lu(coarse_n, last.a, coarse_lu_mat);
+                    }
+                } else {
+                    amg_levels.clear();
                 }
             }
         }
@@ -374,25 +630,16 @@ struct Bsr2Precond {
     void apply(const std::vector<double>& r, std::vector<double>& z) const {
         z.assign(static_cast<size_t>(2 * n), 0.0);
         if (mode == ACOUSTICS_PRECOND_CSL_ILU0) {
-            std::vector<Cplx> y(static_cast<size_t>(n));
+            std::vector<Cplx> r_c(static_cast<size_t>(n)), y;
             for (int64_t i = 0; i < n; ++i) {
-                Cplx s(r[static_cast<size_t>(2 * i)], r[static_cast<size_t>(2 * i + 1)]);
-                const int64_t r0 = lu.row_ptr[static_cast<size_t>(i)];
-                const int64_t dp = lu.diag_pos[static_cast<size_t>(i)];
-                for (int64_t k = r0; k < dp; ++k) {
-                    s -= lu.val[static_cast<size_t>(k)].to_cplx() * y[static_cast<size_t>(lu.col_idx[static_cast<size_t>(k)])];
-                }
-                y[static_cast<size_t>(i)] = s;
+                r_c[static_cast<size_t>(i)] = Cplx(r[static_cast<size_t>(2 * i)], r[static_cast<size_t>(2 * i + 1)]);
             }
-            for (int64_t i = n - 1; i >= 0; --i) {
-                Cplx s = y[static_cast<size_t>(i)];
-                const int64_t dp = lu.diag_pos[static_cast<size_t>(i)];
-                const int64_t r1 = lu.row_ptr[static_cast<size_t>(i + 1)];
-                for (int64_t k = dp + 1; k < r1; ++k) {
-                    s -= lu.val[static_cast<size_t>(k)].to_cplx() * y[static_cast<size_t>(lu.col_idx[static_cast<size_t>(k)])];
-                }
-                const Cplx d = lu.val[static_cast<size_t>(dp)].to_cplx();
-                y[static_cast<size_t>(i)] = (std::abs(d) > 1e-30) ? (s / d) : s;
+            if (use_csl_amg) {
+                amg_vcycle(0, r_c, y);
+            } else {
+                apply_ilu0_inplace(lu, r_c, y);
+            }
+            for (int64_t i = 0; i < n; ++i) {
                 z[static_cast<size_t>(2 * i + 0)] = y[static_cast<size_t>(i)].real();
                 z[static_cast<size_t>(2 * i + 1)] = y[static_cast<size_t>(i)].imag();
             }
@@ -436,7 +683,7 @@ inline HelmholtzSolveStats solve_bsr2_fgmres(
     const double b_norm = std::sqrt(dot_r(b, b));
     if (b_norm <= 1e-30) return {0, true, 0.0};
 
-    const int m = std::clamp(restart_m > 0 ? restart_m : 30, 5, 160);
+    const int m = std::clamp(restart_m > 0 ? restart_m : 30, 5, 200);
     const int max_it = std::max(1, max_iters);
     std::vector<double> r(n2), ax(n2), w(n2);
     std::vector<std::vector<double>> V(static_cast<size_t>(m + 1), std::vector<double>(n2));
@@ -464,10 +711,12 @@ inline HelmholtzSolveStats solve_bsr2_fgmres(
         for (int j = 0; j < m && total_it < max_it; ++j) {
             precond.apply(V[static_cast<size_t>(j)], Z[static_cast<size_t>(j)]);
             mat.spmv(Z[static_cast<size_t>(j)], w);
-            for (int i = 0; i <= j; ++i) {
-                const double hij = dot_r(w, V[static_cast<size_t>(i)]);
-                H[static_cast<size_t>(i * m + j)] = hij;
-                for (size_t q = 0; q < n2; ++q) w[q] -= hij * V[static_cast<size_t>(i)][q];
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int i = 0; i <= j; ++i) {
+                    const double hij = dot_r(w, V[static_cast<size_t>(i)]);
+                    H[static_cast<size_t>(i * m + j)] += hij;
+                    for (size_t q = 0; q < n2; ++q) w[q] -= hij * V[static_cast<size_t>(i)][q];
+                }
             }
             const double hnext = std::sqrt(dot_r(w, w));
             H[static_cast<size_t>((j + 1) * m + j)] = hnext;

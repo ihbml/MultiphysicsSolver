@@ -222,3 +222,52 @@ boundaryField {}
     assert not field_t["is_vector"]
     assert len(field_t["internal_field"]) == 3
     assert np.allclose(field_t["internal_field"], [300.0, 350.5, 400.0])
+
+
+def test_field_parsing_binary_internal_and_boundary(tmp_path):
+    """Regression: binary internalField with 0x20/0x0A leading byte & binary boundaryField."""
+    import struct
+
+    # Pick float64 whose LSB byte is 0x20 (space) and 0x0A (newline).
+    val_space = struct.unpack("<d", bytes([0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x3F]))[0]
+    val_nl = struct.unpack("<d", bytes([0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40]))[0]
+    internal_s = np.array([val_space, val_nl, 350.25], dtype="<f8")
+    bnd_s = np.array([300.5, 412.75], dtype="<f8")
+
+    s_file = tmp_path / "G"
+    raw_s = (
+        b"FoamFile { version 2.0; format binary; arch \"LSB;label=32;scalar=64\"; "
+        b"class volScalarField; object G; }\n"
+        b"dimensions [1 0 -3 0 0 0 0];\n"
+        b"internalField nonuniform List<scalar> 3("
+        + internal_s.tobytes()
+        + b");\n"
+        b"boundaryField { hot { type fixedValue; value nonuniform List<scalar> 2("
+        + bnd_s.tobytes()
+        + b"); } }\n"
+    )
+    s_file.write_bytes(raw_s)
+    res_s = FoamReader.load_field(s_file)
+    assert not res_s["is_vector"]
+    np.testing.assert_allclose(res_s["internal_field"], internal_s, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(res_s["boundary_fields"]["hot"]["data"], bnd_s, rtol=0.0, atol=0.0)
+
+    internal_v = np.array([[val_space, -1.5, 2.25], [3.0, val_nl, -4.5]], dtype="<f8")
+    bnd_v = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype="<f8")
+    v_file = tmp_path / "U"
+    raw_v = (
+        b"FoamFile { version 2.0; format binary; arch \"LSB;label=32;scalar=64\"; "
+        b"class volVectorField; object U; }\n"
+        b"dimensions [0 1 -1 0 0 0 0];\n"
+        b"internalField nonuniform List<vector> 2("
+        + internal_v.tobytes()
+        + b");\n"
+        b"boundaryField { inlet { type fixedValue; value nonuniform List<vector> 2("
+        + bnd_v.tobytes()
+        + b"); } }\n"
+    )
+    v_file.write_bytes(raw_v)
+    res_v = FoamReader.load_field(v_file)
+    assert res_v["is_vector"]
+    np.testing.assert_allclose(res_v["internal_field"], internal_v, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(res_v["boundary_fields"]["inlet"]["data"], bnd_v, rtol=0.0, atol=0.0)

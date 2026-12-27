@@ -101,13 +101,16 @@ inline AllYplusWallState eval_all_yplus_wall(
     const double yp = ut * y / nus;
     const double tau_w = rhos * ut * ut;
 
-    const double omega_vis = 6.0 * nus / (0.075 * y * y);
-    const double omega_log = ut / (std::sqrt(0.09) * 0.41 * y);
-    const double omega_w = std::hypot(omega_vis, omega_log);
     const double cmu_s = (c_mu > 0.0) ? c_mu : 0.09;
     constexpr double kappa = 0.41;
     constexpr double E_wall = 9.8;
     constexpr double y_plus_lam = 11.06;
+    const double ut_eff = (k_p > 0.0)
+        ? std::max(ut, std::pow(cmu_s, 0.25) * std::sqrt(std::max(k_p, 1e-12)))
+        : ut;
+    const double omega_vis = 6.0 * nus / (0.075 * y * y);
+    const double omega_log = ut_eff / (std::sqrt(cmu_s) * kappa * y);
+    const double omega_w = std::min(std::hypot(omega_vis, omega_log), 1.0e12);
 
     double mu_t_w = 0.0;
     double eps_w = 0.0;
@@ -330,15 +333,16 @@ inline RansCellSource eval_k_omega_sst(
     out.rhs_1 = g_int * pk * vol;
     out.diag_1 = beta_star_eff * rhos * omega * vol;
 
-    const double pw = alpha * rhos * S * S;
+    const double pw = (mu_t > 1e-20)
+        ? (alpha * rhos * pk / mu_t)
+        : (alpha * rhos * std::min(S * S, 10.0 * beta_star_eff * omega * omega));
     out.rhs_2 = pw * vol;
     if (dkdw > 0.0) {
         out.rhs_2 += 2.0 * (1.0 - f1) * rhos * sigma_w2 / omega * dkdw * vol;
     } else if (dkdw < 0.0) {
         out.diag_2 += -2.0 * (1.0 - f1) * rhos * sigma_w2 / (omega * omega) * dkdw * vol;
     }
-    out.diag_2 += (beta_star + 2.0 * beta) * rhos * omega * vol;
-    out.rhs_2 += (beta_star + beta) * rhos * omega * omega * vol;
+    out.diag_2 += beta * rhos * omega * vol;
     return out;
 }
 
@@ -387,8 +391,8 @@ inline RansCellSource eval_standard_k_omega(
     out.diff_2 = mu + sigma_w * mu_t;
     out.rhs_1 = pk * vol;
     out.diag_1 = bstar_eff * rhos * omega * vol;
-    out.rhs_2 = alpha * (omega / k) * pk * vol + (beta_star + beta0) * rhos * omega * omega * vol;
-    out.diag_2 = (beta_star + 2.0 * beta0) * rhos * omega * vol;
+    out.rhs_2 = alpha * (omega / k) * pk * vol;
+    out.diag_2 = beta0 * rhos * omega * vol;
     return out;
 }
 
@@ -475,8 +479,8 @@ inline RansCellSource eval_geko(
     } else {
         out.diag_2 += (-cd_term / omega) * vol;
     }
-    out.diag_2 += (c_mu + 2.0 * c_omega2 * f_mix) * rhos * omega * vol;
-    out.rhs_2 += (c_mu + c_omega2 * f_mix) * rhos * omega * omega * vol;
+    const double f_mix_pos = std::max(f_mix, 0.05);
+    out.diag_2 += c_omega2 * f_mix_pos * rhos * omega * vol;
     return out;
 }
 

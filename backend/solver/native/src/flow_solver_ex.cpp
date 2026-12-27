@@ -216,61 +216,100 @@ int32_t run_flow_ex_impl(
     std::vector<Vec3> u_bar_curr(nf);
     std::unique_ptr<linear::AMG> cached_p_amg;
 
+    const bool use_wls = (cfg.use_wls_grad != 0);
+    auto make_u_bc = [&](int comp) {
+        return [&, comp](int64_t f, double v_i, double& ov) -> ops::ScalarBcKind {
+            const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+            if (pi < 0) return ops::ScalarBcKind::internal;
+            const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+            if (pbc.bc_type == BC_WALL_NOSLIP || pbc.bc_type == BC_INLET_VELOCITY || pbc.bc_type == BC_MOVING_WALL) {
+                ov = (pbc.bc_type == BC_WALL_NOSLIP) ? 0.0 : pbc.u_val[comp];
+                return ops::ScalarBcKind::dirichlet;
+            }
+            if (pbc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+            if (pbc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+            ov = v_i;
+            return ops::ScalarBcKind::neumann_zero;
+        };
+    };
+    auto p_bc = [&](int64_t f, double v_i, double& ov) -> ops::ScalarBcKind {
+        const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+        if (pi < 0) return ops::ScalarBcKind::internal;
+        const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+        if (pbc.bc_type == BC_OUTLET_PRESSURE) {
+            ov = pbc.p_val;
+            return ops::ScalarBcKind::dirichlet;
+        }
+        if (pbc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+        if (pbc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+        ov = v_i;
+        return ops::ScalarBcKind::neumann_zero;
+    };
+    auto pcorr_bc = [&](int64_t f, double v_i, double& ov) -> ops::ScalarBcKind {
+        const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
+        if (pi < 0) return ops::ScalarBcKind::internal;
+        const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+        if (pbc.bc_type == BC_OUTLET_PRESSURE) {
+            ov = 0.0;
+            return ops::ScalarBcKind::dirichlet;
+        }
+        if (pbc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
+        if (pbc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
+        ov = v_i;
+        return ops::ScalarBcKind::neumann_zero;
+    };
+    ops::WlsStencilCache wls_u[3];
+    ops::WlsStencilCache wls_p;
+    ops::WlsStencilCache wls_pcorr;
+    if (use_wls) {
+        for (int comp = 0; comp < 3; ++comp) {
+            wls_u[comp] = ops::build_wls_stencil_cache(
+                mesh, make_u_bc(comp), region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0
+            );
+        }
+        wls_p = ops::build_wls_stencil_cache(
+            mesh, p_bc, region.data(), 0, ops::ScalarBcKind::neumann_zero
+        );
+        wls_pcorr = ops::build_wls_stencil_cache(
+            mesh, pcorr_bc, region.data(), 0, ops::ScalarBcKind::neumann_zero
+        );
+    }
+    std::vector<Vec3> gux(nc), guy(nc), guz(nc), gp(nc), gp_pass(nc), gpc(nc);
+
     for (int outer = 0; outer < max_iters; ++outer) {
         const std::vector<double> ux_prev = ux, uy_prev = uy, uz_prev = uz, p_prev = p, t_prev = temp;
         refresh_thermo_cells();
 
-        auto compute_u_grad = [&](const std::vector<double>& fld, int comp) {
-            auto bc = [&](int64_t f, double v_i, double& ov) -> ops::ScalarBcKind {
-                const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
-                if (pi < 0) return ops::ScalarBcKind::internal;
-                const auto& pbc = pm.patches[static_cast<size_t>(pi)];
-                if (pbc.bc_type == BC_WALL_NOSLIP || pbc.bc_type == BC_INLET_VELOCITY || pbc.bc_type == BC_MOVING_WALL) {
-                    ov = (pbc.bc_type == BC_WALL_NOSLIP) ? 0.0 : pbc.u_val[comp];
-                    return ops::ScalarBcKind::dirichlet;
-                }
-                if (pbc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
-                if (pbc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
-                ov = v_i;
-                return ops::ScalarBcKind::neumann_zero;
-            };
-            auto gg_bc = [&](int64_t f, double v_i) -> double {
-                double ov = v_i;
-                (void)bc(f, v_i, ov);
-                return ov;
-            };
-            return (cfg.use_wls_grad != 0)
-                ? ops::compute_gradients_wls(mesh, fld, bc, region.data(), 0, ops::ScalarBcKind::dirichlet, 0.0)
-                : ops::compute_gradients_gg(mesh, fld, gg_bc, region.data(), 0);
+        auto fill_u_grad = [&](const std::vector<double>& fld, int comp, std::vector<Vec3>& out) {
+            if (use_wls) {
+                ops::compute_gradients_wls_cached(wls_u[comp], fld, out);
+            } else {
+                auto bc = make_u_bc(comp);
+                auto gg_bc = [&](int64_t f, double v_i) -> double {
+                    double ov = v_i;
+                    (void)bc(f, v_i, ov);
+                    return ov;
+                };
+                out = ops::compute_gradients_gg(mesh, fld, gg_bc, region.data(), 0);
+            }
         };
-        auto compute_p_grad = [&](const std::vector<double>& pf) {
-            auto bc = [&](int64_t f, double v_i, double& ov) -> ops::ScalarBcKind {
-                const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
-                if (pi < 0) return ops::ScalarBcKind::internal;
-                const auto& pbc = pm.patches[static_cast<size_t>(pi)];
-                if (pbc.bc_type == BC_OUTLET_PRESSURE) {
-                    ov = pbc.p_val;
-                    return ops::ScalarBcKind::dirichlet;
-                }
-                if (pbc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
-                if (pbc.bc_type == BC_SYMMETRY) return ops::ScalarBcKind::symmetry;
-                ov = v_i;
-                return ops::ScalarBcKind::neumann_zero;
-            };
-            auto gg_bc = [&](int64_t f, double v_i) -> double {
-                double ov = v_i;
-                (void)bc(f, v_i, ov);
-                return ov;
-            };
-            return (cfg.use_wls_grad != 0)
-                ? ops::compute_gradients_wls(mesh, pf, bc, region.data(), 0, ops::ScalarBcKind::neumann_zero)
-                : ops::compute_gradients_gg(mesh, pf, gg_bc, region.data(), 0);
+        auto fill_p_grad = [&](const std::vector<double>& pf, bool is_pcorr, std::vector<Vec3>& out) {
+            if (use_wls) {
+                ops::compute_gradients_wls_cached(is_pcorr ? wls_pcorr : wls_p, pf, out);
+            } else {
+                auto gg_bc = [&](int64_t f, double v_i) -> double {
+                    double ov = v_i;
+                    (void)(is_pcorr ? pcorr_bc(f, v_i, ov) : p_bc(f, v_i, ov));
+                    return ov;
+                };
+                out = ops::compute_gradients_gg(mesh, pf, gg_bc, region.data(), 0);
+            }
         };
 
-        const auto gux = compute_u_grad(ux, 0);
-        const auto guy = compute_u_grad(uy, 1);
-        const auto guz = compute_u_grad(uz, 2);
-        const auto gp = compute_p_grad(p);
+        fill_u_grad(ux, 0, gux);
+        fill_u_grad(uy, 1, guy);
+        fill_u_grad(uz, 2, guz);
+        fill_p_grad(p, false, gp);
 
         // 1. Evaluate cell-local non-Newtonian rheology + all 23 turbulence models & QCR/EARSM/RSM stress
         turb::evaluate_turbulence_step(
@@ -365,9 +404,10 @@ int32_t run_flow_ex_impl(
                             diag_unrel += diff + std::max(mf, 0.0);
                             mat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(diff + std::max(-mf, 0.0));
 
-                            // Bounded 2nd-order linearUpwind deferred correction for convection
+                            // Bounded 2nd-order linearUpwind deferred correction for convection (ramp after cold start)
+                            const bool use_ho_vt = (outer >= 5);
                             const auto& g_vec_f = (comp == 0) ? gux : (comp == 1 ? guy : guz);
-                            {
+                            if (use_ho_vt) {
                                 const auto& u_prev_c = *vel_prev_ptrs[comp];
                                 const double u_p = u_prev_c[static_cast<size_t>(pn)];
                                 const double u_n = u_prev_c[static_cast<size_t>(nb)];
@@ -388,7 +428,7 @@ int32_t run_flow_ex_impl(
                             }
 
                             // CRITICAL: Viscous Transpose + Divergence Trace Deferred Flux mu_eff * [(grad u)^T - 2/3 (div u) I] . S_f
-                            if (enable_visc_trans) {
+                            if (enable_visc_trans && use_ho_vt) {
                                 const Vec3 gx_f = gux[pn] * (1.0 - beta) + gux[nb] * beta;
                                 const Vec3 gy_f = guy[pn] * (1.0 - beta) + guy[nb] * beta;
                                 const Vec3 gz_f = guz[pn] * (1.0 - beta) + guz[nb] * beta;
@@ -459,7 +499,7 @@ int32_t run_flow_ex_impl(
 
         // 3. PISO/SIMPLE All-Mach MPV Pressure-Correction Loop (Casulli-Zanolli psi term when psi > 0)
         for (int pass = 0; pass < n_piso; ++pass) {
-            const std::vector<Vec3> gp_pass = (pass == 0) ? std::vector<Vec3>{} : compute_p_grad(p);
+            if (pass > 0) fill_p_grad(p, false, gp_pass);
             const std::vector<Vec3>& gp_now = (pass == 0) ? gp : gp_pass;
 
             std::atomic<bool> rc_failed{false};
@@ -580,7 +620,7 @@ int32_t run_flow_ex_impl(
             total_lin_iters += prep.iterations;
             std::vector<double> pcorr = prep.x;
             if (pa.any_anchor) project_component_zero_mean(pcorr, mesh.volume, pa);
-            const auto gpc = compute_p_grad(pcorr);
+            fill_p_grad(pcorr, true, gpc);
 
             #pragma omp parallel for schedule(static) if (n_cells > 2048)
             for (int64_t ii = 0; ii < n_cells; ++ii) {
@@ -628,10 +668,10 @@ int32_t run_flow_ex_impl(
 
         // 5. Optional Energy Equation (including Dp/Dt + tau : grad(u) + Jayatilleke thermal wall law)
         if (cfg.enable_energy != 0 && t_io) {
-            const auto gp_t = compute_p_grad(p);
+            fill_p_grad(p, false, gp_pass);
             solve_energy_equation(
                 mesh, sparsity, pm, region, ux, uy, uz, p, p_old_n, t_old_n,
-                face_mass, rho_cell, cp_cell, kap_eff, mu_eff, gux, guy, guz, gp_t,
+                face_mass, rho_cell, cp_cell, kap_eff, mu_eff, gux, guy, guz, gp_pass,
                 tbuf.is_wall_cell, tbuf.wall_h_eff, has_transient, dt_safe, alpha_t,
                 cfg, exec_cfg, thermo_cfg, temp, total_lin_iters
             );

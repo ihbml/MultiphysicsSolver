@@ -350,6 +350,48 @@ int32_t run_coupled_impl_b(
     double cfl_pseudo = std::max(cfg.pseudo_cfl, 2.0);
     if (cfl_pseudo <= 50.0) {
         cfl_pseudo = 1e4; // Near-Newton step default when caller omits pseudo_cfl boost
+        if constexpr (B == 5) {
+            if (cfg.beta_thermal != 0.0 && has_fluid_cells) {
+                double t_min_bc = 1e30, t_max_bc = -1e30;
+                for (const auto& bc : pm.patches) {
+                    if (bc.num_faces > 0 && bc.t_bc_type == TBC_FIXED_VALUE) {
+                        t_min_bc = std::min(t_min_bc, bc.t_val);
+                        t_max_bc = std::max(t_max_bc, bc.t_val);
+                    }
+                }
+                const double dt_bc = (t_max_bc > t_min_bc) ? (t_max_bc - t_min_bc) : 0.0;
+                double xmin = 1e30, xmax = -1e30, ymin = 1e30, ymax = -1e30, zmin = 1e30, zmax = -1e30;
+                for (int64_t i = 0; i < n_cells; ++i) {
+                    const Vec3 xc = mesh.cell(i);
+                    xmin = std::min(xmin, xc.x); xmax = std::max(xmax, xc.x);
+                    ymin = std::min(ymin, xc.y); ymax = std::max(ymax, xc.y);
+                    zmin = std::min(zmin, xc.z); zmax = std::max(zmax, xc.z);
+                }
+                const double g_mag = std::sqrt(cfg.gravity[0] * cfg.gravity[0] + cfg.gravity[1] * cfg.gravity[1] + cfg.gravity[2] * cfg.gravity[2]);
+                if (g_mag > 1e-12 && dt_bc > 0.0) {
+                    const double l_g = std::max(
+                        (std::abs(cfg.gravity[0]) * (xmax - xmin) +
+                         std::abs(cfg.gravity[1]) * (ymax - ymin) +
+                         std::abs(cfg.gravity[2]) * (zmax - zmin)) / g_mag,
+                        1e-6
+                    );
+                    double u_in_max = 0.0;
+                    for (const auto& bc : pm.patches) {
+                        if (bc.num_faces > 0 && (bc.bc_type == BC_INLET_VELOCITY || bc.bc_type == BC_MOVING_WALL)) {
+                            const double um = std::sqrt(bc.u_val[0] * bc.u_val[0] + bc.u_val[1] * bc.u_val[1] + bc.u_val[2] * bc.u_val[2]);
+                            u_in_max = std::max(u_in_max, um);
+                        }
+                    }
+                    const double nu = cfg.mu / cfg.rho;
+                    const double alpha_th = cfg.kappa / (cfg.rho * cfg.cp);
+                    const double ra_g = g_mag * std::abs(cfg.beta_thermal) * dt_bc * (l_g * l_g * l_g) / std::max(nu * alpha_th, 1e-30);
+                    const double ri_g = (u_in_max > 1e-12) ? (g_mag * std::abs(cfg.beta_thermal) * dt_bc * l_g / (u_in_max * u_in_max)) : 1e30;
+                    if (ra_g > 1.0e6 && ri_g > 1.0) {
+                        cfl_pseudo = 25.0;
+                    }
+                }
+            }
+        }
     }
 
     linear::GcroDrState gcro_state;
@@ -367,11 +409,11 @@ int32_t run_coupled_impl_b(
     // On 5x5 coupled energy/CHT/buoyancy, keep Picard momentum LHS (exact energy Jacobian dRT_dm stays active).
     const double newton_mom_w = (B == 4) ? 1.0 : 0.0;
     constexpr int reuse_max = 8;
-    constexpr int aa_m = (B == 4) ? 5 : 0;
+    constexpr int aa_m = 5;
     constexpr double ew_max = 0.05;
     linear::AndersonAccelerator outer_aa(aa_m, 1.0);
     std::vector<double> aa_x, aa_g;
-    if constexpr (B == 4) {
+    if constexpr (aa_m > 0) {
         aa_x.assign(nc * B, 0.0);
         aa_g.assign(nc * B, 0.0);
     }

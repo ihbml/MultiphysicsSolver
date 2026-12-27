@@ -147,10 +147,21 @@ inline linear::SolveReport dispatch_linear_solve(
     }
     if (!cached_amg && rel_drop > 0.0) {
         auto srep = linear::solve_sym_gs(mat, rhs, tol_rel, std::min(max_iters, 16), x_init, rel_drop);
-        if (srep.converged) return srep;
-        return linear::solve_bicgstab(mat, rhs, nullptr, tol_rel, max_iters, &srep.x, rel_drop);
+        if (srep.converged && is_all_finite(srep.x)) return srep;
+        const auto* seed = is_all_finite(srep.x) ? &srep.x : x_init;
+        auto brep = linear::solve_bicgstab(mat, rhs, nullptr, tol_rel, max_iters, seed, rel_drop);
+        if (is_all_finite(brep.x)) return brep;
+        auto fallback = linear::solve_sym_gs(mat, rhs, tol_rel, 32, x_init, rel_drop);
+        if (!std::isfinite(fallback.eta_round)) fallback.eta_round = 1.0;
+        return fallback;
     }
-    return linear::solve_bicgstab(mat, rhs, cached_amg, tol_rel, max_iters, x_init, rel_drop);
+    auto brep = linear::solve_bicgstab(mat, rhs, cached_amg, tol_rel, max_iters, x_init, rel_drop);
+    if (!is_all_finite(brep.x)) {
+        auto fallback = linear::solve_sym_gs(mat, rhs, tol_rel, 32, x_init, rel_drop);
+        if (!std::isfinite(fallback.eta_round)) fallback.eta_round = 1.0;
+        return fallback;
+    }
+    return brep;
 }
 
 inline void solve_transport_scalar(

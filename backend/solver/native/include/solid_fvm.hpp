@@ -286,6 +286,8 @@ inline SolidWlsCache build_solid_wls_cache(
             Vec3 dx;
             if (nbr >= 0) {
                 dx = mesh.cell(nbr) - xp;
+            } else if (cache.face_bc_type[sf] == 4) {
+                continue; // 2D empty face (plane strain eps_zz=0; for plane stress sigma_zz=0 use free traction bct=0 on z-faces)
             } else if (cache.face_bc_type[sf] == 2) {
                 cache.is_sym_slot[sk] = 1;
                 const Vec3& nf_u = cache.face_normal[sf];
@@ -312,6 +314,8 @@ inline SolidWlsCache build_solid_wls_cache(
             Vec3 dx;
             if (nbr >= 0) {
                 dx = mesh.cell(nbr) - xp;
+            } else if (cache.face_bc_type[sf] == 4) {
+                continue; // 2D empty face
             } else if (cache.is_sym_slot[sk]) {
                 const Vec3& nf_u = cache.face_normal[sf];
                 dx = nf_u * (2.0 * dot(mesh.fcenter(f) - xp, nf_u));
@@ -348,6 +352,8 @@ inline void compute_solid_grad_u(
             Vec3 du;
             if (nbr >= 0) {
                 du = u[static_cast<size_t>(nbr)] - up;
+            } else if (cache.face_bc_type[sf] == 4) {
+                continue; // 2D empty face
             } else if (cache.is_sym_slot[sk]) {
                 const Vec3& nf_u = cache.face_normal[sf];
                 du = nf_u * (-2.0 * dot(up, nf_u));
@@ -431,6 +437,7 @@ inline double evaluate_solid_residual(
             const size_t sf = static_cast<size_t>(f);
             if (mesh.faces.neighbor[sf] >= 0) continue;
             const int32_t bct = cache.face_bc_type[sf];
+            if (bct == 4) continue; // 2D empty face
             if (bct != 0 && bct != 3) continue;
             const int64_t p = mesh.faces.owner[sf];
             const size_t sp = static_cast<size_t>(p);
@@ -480,10 +487,15 @@ inline double evaluate_solid_residual(
             const Vec3 d = mesh.cell(n) - mesh.cell(p);
             const double d_mag = std::max(norm(d), 1e-15);
             const Vec3 rc_diff = (u_curr[sn] - u_curr[sp]) / d_mag - grad_f * (d / d_mag);
-            wk.face_trac[sf] = sig_f * nf_u + (k_f * rc_diff) * alpha_rc;
+            const double tang_scale = std::clamp(mesh.faces.area_mag[sf] / (d_mag * d_mag), 0.01, 1.0);
+            const Mat3 nn = Mat3::outer(nf_u, nf_u);
+            const Mat3 k_rc = nn * mat.ke() + (Mat3::identity() - nn) * (mat.mu() * tang_scale);
+            wk.face_trac[sf] = sig_f * nf_u + (k_rc * rc_diff) * alpha_rc;
         } else {
             const int32_t bct = cache.face_bc_type[sf];
-            if (bct == 3) {
+            if (bct == 4) {
+                wk.face_trac[sf] = {0.0, 0.0, 0.0};
+            } else if (bct == 3) {
                 wk.face_trac[sf] = nf_u * (-cache.face_bc_val[sf].x);
             } else if (bct == 0) {
                 wk.face_trac[sf] = cache.face_bc_val[sf];

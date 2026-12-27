@@ -361,3 +361,87 @@ PY
         print(f"{label} native={nat_umax:.4f}/{nat_umean:.4f}/{nat_pspan:.4f} vs OpenFOAM(t={of_res['time']})={of_res['u_max']:.4f}/{of_res['u_mean_x']:.4f}/{of_res['p_span']:.4f}")
         assert abs(nat_umax - of_res["u_max"]) / of_res["u_max"] < 0.05
         assert abs(nat_umean - of_res["u_mean_x"]) / of_res["u_mean_x"] < 0.05
+
+
+def test_k_omega_sst_high_ar_skewed_wls_stays_bounded() -> None:
+    """Mavriplis WLS safeguard keeps k-omega SST bounded on 200:1 wall-graded skewed 2D channel."""
+    nx, ny = 16, 12
+    lx, ly, lz = 1.6, 0.2, 0.02
+    xs = np.linspace(0.0, lx, nx + 1)
+    # Symmetric wall clustering (~200:1 aspect ratio between wall row and mid-channel row)
+    t = np.linspace(-1.0, 1.0, ny + 1)
+    beta = 2.8
+    ys = 0.5 * ly * (1.0 + np.tanh(beta * t) / np.tanh(beta))
+    zs = np.array([0.0, lz])
+    pts = []
+    pidx: Dict[Tuple[int, int, int], int] = {}
+    for k in range(2):
+        for j in range(ny + 1):
+            # Alternate slight streamwise skew on interior rows so w=1/d^2 WLS amplification spikes
+            dx_skew = 0.012 * (1.0 if (j % 2 == 1) else -1.0) if (0 < j < ny) else 0.0
+            for i in range(nx + 1):
+                x = xs[i] + (dx_skew if (0 < i < nx) else 0.0)
+                pidx[(i, j, k)] = len(pts)
+                pts.append([x, ys[j], zs[k]])
+    cells = [
+        np.array([
+            pidx[(i, j, 0)], pidx[(i + 1, j, 0)], pidx[(i + 1, j + 1, 0)], pidx[(i, j + 1, 0)],
+            pidx[(i, j, 1)], pidx[(i + 1, j, 1)], pidx[(i + 1, j + 1, 1)], pidx[(i, j + 1, 1)],
+        ], dtype=np.int64)
+        for j in range(ny) for i in range(nx)
+    ]
+    raw = compute_difvm_topology_native(np.array(pts, dtype=np.float64), cells)
+    int_idx = np.where(raw.neighbour >= 0)[0]
+    bnd_idx = np.where(raw.neighbour < 0)[0]
+    buckets: Dict[str, List[int]] = {"inlet": [], "outlet": [], "walls": [], "frontAndBack": []}
+    for f in bnd_idx:
+        xc, yc, zc = raw.face_centres[f]
+        if abs(xc) < 1e-6:
+            buckets["inlet"].append(int(f))
+        elif abs(xc - lx) < 1e-6:
+            buckets["outlet"].append(int(f))
+        elif abs(zc) < 1e-6 or abs(zc - lz) < 1e-6:
+            buckets["frontAndBack"].append(int(f))
+        else:
+            buckets["walls"].append(int(f))
+    perm = list(int_idx)
+    patches: List[PatchBC] = []
+    cursor = len(int_idx)
+    u_in = 10.0
+    for pid, pname in enumerate(("inlet", "outlet", "walls", "frontAndBack")):
+        flist = buckets[pname]
+        perm.extend(flist)
+        if pname == "inlet":
+            bc, uv = SolverPatchBcType.INLET_VELOCITY, (u_in, 0.0, 0.0)
+        elif pname == "outlet":
+            bc, uv = SolverPatchBcType.OUTLET_PRESSURE, (0.0, 0.0, 0.0)
+        elif pname == "frontAndBack":
+            bc, uv = SolverPatchBcType.EMPTY, (0.0, 0.0, 0.0)
+        else:
+            bc, uv = SolverPatchBcType.WALL_NOSLIP, (0.0, 0.0, 0.0)
+        patches.append(PatchBC(pname, cursor, len(flist), bc, SolverThermalBcType.ZERO_GRADIENT, uv, 0.0, 300.0, 0.0, 0, pid))
+        cursor += len(flist)
+    p_arr = np.asarray(perm, dtype=np.int64)
+    faces = [raw.face_nodes[raw.face_offsets[f]:raw.face_offsets[f + 1]] for f in perm]
+    mesh = UnstructuredMesh(
+        points=raw.points, faces=faces, cells=raw.cells,
+        owner=raw.owner[p_arr], neighbour=raw.neighbour[p_arr],
+        face_areas=raw.face_areas[p_arr], face_centres=raw.face_centres[p_arr],
+        cell_centres=raw.cell_centres, cell_volumes=raw.cell_volumes,
+        delta_f=raw.delta_f[p_arr], k_f=raw.k_f[p_arr],
+        boundaries={p.name: (p.start_face, p.num_faces) for p in patches},
+    )
+    cfg = NativeSolverConfig(
+        coupling_mode=SolverCouplingMode.SIMPLE, max_iters=30, rho=1.0, mu=1.5e-5,
+        alpha_u=0.6, alpha_p=0.25, tol_rel=1e-4, use_wls_grad=1,
+    )
+    tcfg = TurbulenceConfig(
+        model=int(SolverTurbulenceModel.K_OMEGA_SST), wall_law=1,
+        k_inlet=0.05, omega_inlet=500.0,
+    )
+    res = ExtendedFVMSolver().solve_flow_ex(mesh, patches, cfg, turb_cfg=tcfg)
+    assert res["report"].status == 0
+    assert np.all(np.isfinite(res["u"])) and np.all(np.isfinite(res["p"]))
+    u_max = float(np.max(np.linalg.norm(res["u"], axis=1)))
+    assert u_max < 10.0 * u_in, f"High-AR skewed WLS SST blew up: u_max={u_max}"
+

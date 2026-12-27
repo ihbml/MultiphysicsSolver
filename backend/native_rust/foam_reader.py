@@ -753,7 +753,45 @@ class FoamReader:
         """
         raw = cls._read_raw(field_path)
         is_binary = cls._check_format_binary(raw)
-        text = raw.decode("utf-8", errors="ignore")
+        bin_lists: Dict[str, Tuple[np.ndarray, bool]] = {}
+        if is_binary:
+            arch_head = raw[:2048].decode("latin-1", errors="ignore")
+            scalar_dt = np.dtype("<f4") if re.search(r"scalar\s*=\s*32", arch_head) else np.dtype("<f8")
+            list_re = re.compile(rb"nonuniform\s+List<(scalar|vector)>\s+(\d+)\s*\(")
+            sanitized = bytearray()
+            cursor = 0
+            b_idx = 0
+            while cursor < len(raw):
+                m = list_re.search(raw, cursor)
+                if not m:
+                    sanitized.extend(raw[cursor:])
+                    break
+                sanitized.extend(raw[cursor : m.start()])
+                is_vec_m = m.group(1) == b"vector"
+                cnt_m = int(m.group(2))
+                comps = 3 if is_vec_m else 1
+                # OpenFOAM writes raw IEEE-754 bytes immediately after '('.
+                b_start = m.end()
+                byte_len = cnt_m * comps * scalar_dt.itemsize
+                b_end = b_start + byte_len
+                if b_end <= len(raw):
+                    arr = np.frombuffer(raw, dtype=scalar_dt, count=cnt_m * comps, offset=b_start).astype(np.float64, copy=True)
+                    if is_vec_m:
+                        arr = arr.reshape(cnt_m, 3)
+                    placeholder = f"__BIN_LIST_{b_idx}__"
+                    bin_lists[placeholder] = (arr, is_vec_m)
+                    sanitized.extend(f" {placeholder} ".encode("ascii"))
+                    b_idx += 1
+                    close_pos = b_end
+                    if close_pos < len(raw) and raw[close_pos : close_pos + 1] == b")":
+                        close_pos += 1
+                    cursor = close_pos
+                else:
+                    sanitized.extend(raw[m.start() : m.end()])
+                    cursor = m.end()
+            text = sanitized.decode("utf-8", errors="ignore")
+        else:
+            text = raw.decode("utf-8", errors="ignore")
         clean_text = cls._strip_comments(text)
         tokens = clean_text.replace(";", " ; ").replace("[", " [ ").replace("]", " ] ").replace("(", " ( ").replace(")", " ) ").replace("{", " { ").replace("}", " } ").split()
 
@@ -776,7 +814,12 @@ class FoamReader:
                     idx += 9
             elif tok == "internalField":
                 kind = tokens[idx + 1]
-                if kind == "uniform":
+                if kind in bin_lists:
+                    arr_b, is_vec_b = bin_lists[kind]
+                    result["internal_field"] = arr_b
+                    result["is_vector"] = is_vec_b
+                    idx += 2
+                elif kind == "uniform":
                     val_tok = tokens[idx + 2]
                     if val_tok == "(":
                         vx = float(tokens[idx + 3])
@@ -797,38 +840,22 @@ class FoamReader:
                     is_vec = "vector" in type_tok
                     count = int(tokens[idx + 3])
                     result["is_vector"] = is_vec
-
-                    if is_binary:
-                        # Extract binary slice from raw bytes
-                        b_match = re.search(rb"internalField\s+nonuniform\s+List<[^>]+>\s+\d+\s*\(", raw)
-                        if b_match:
-                            b_start = b_match.end()
-                            while b_start < len(raw) and raw[b_start:b_start+1] in (b'\n', b'\r', b' '):
-                                b_start += 1
-                            if is_vec:
-                                b_slice = raw[b_start : b_start + count * 3 * 8]
-                                result["internal_field"] = np.frombuffer(b_slice, dtype=np.float64, count=count * 3).reshape(count, 3).copy()
-                            else:
-                                b_slice = raw[b_start : b_start + count * 8]
-                                result["internal_field"] = np.frombuffer(b_slice, dtype=np.float64, count=count).copy()
-                        idx += 5
+                    idx += 5  # past '('
+                    if is_vec:
+                        vecs = np.zeros((count, 3), dtype=np.float64)
+                        for c in range(count):
+                            assert tokens[idx] == "("
+                            vecs[c, 0] = float(tokens[idx + 1])
+                            vecs[c, 1] = float(tokens[idx + 2])
+                            vecs[c, 2] = float(tokens[idx + 3])
+                            idx += 5
+                        result["internal_field"] = vecs
                     else:
-                        idx += 5  # past '('
-                        if is_vec:
-                            vecs = np.zeros((count, 3), dtype=np.float64)
-                            for c in range(count):
-                                assert tokens[idx] == "("
-                                vecs[c, 0] = float(tokens[idx + 1])
-                                vecs[c, 1] = float(tokens[idx + 2])
-                                vecs[c, 2] = float(tokens[idx + 3])
-                                idx += 5
-                            result["internal_field"] = vecs
-                        else:
-                            vals = np.zeros(count, dtype=np.float64)
-                            for c in range(count):
-                                vals[c] = float(tokens[idx])
-                                idx += 1
-                            result["internal_field"] = vals
+                        vals = np.zeros(count, dtype=np.float64)
+                        for c in range(count):
+                            vals[c] = float(tokens[idx])
+                            idx += 1
+                        result["internal_field"] = vals
             elif tok == "boundaryField":
                 if idx + 1 < len(tokens) and tokens[idx + 1] == "{":
                     idx += 2
@@ -848,7 +875,11 @@ class FoamReader:
                                     idx += 2
                                 elif key == "value":
                                     vkind = tokens[idx + 1]
-                                    if vkind == "uniform":
+                                    if vkind in bin_lists:
+                                        pdata = bin_lists[vkind][0]
+                                        is_uniform = False
+                                        idx += 2
+                                    elif vkind == "uniform":
                                         val_tok = tokens[idx + 2]
                                         if val_tok == "(":
                                             vx = float(tokens[idx + 3])

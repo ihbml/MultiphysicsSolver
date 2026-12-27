@@ -135,6 +135,198 @@ inline Vec3 solve_3x3_regularized(double a[3][3], double b[3]) noexcept {
     return {x[0], x[1], x[2]};
 }
 
+inline void invert_3x3_regularized(const double a_in[3][3], double inv_out[3][3]) noexcept {
+    for (int m = 0; m < 3; ++m) {
+        double a_tmp[3][3]{
+            {a_in[0][0], a_in[0][1], a_in[0][2]},
+            {a_in[1][0], a_in[1][1], a_in[1][2]},
+            {a_in[2][0], a_in[2][1], a_in[2][2]}
+        };
+        double e[3]{(m == 0) ? 1.0 : 0.0, (m == 1) ? 1.0 : 0.0, (m == 2) ? 1.0 : 0.0};
+        const Vec3 col = solve_3x3_regularized(a_tmp, e);
+        inv_out[0][m] = col.x;
+        inv_out[1][m] = col.y;
+        inv_out[2][m] = col.z;
+    }
+}
+
+struct WlsStencilEntry {
+    Vec3 delta{};
+    Vec3 rf{};
+    Vec3 sf_out{};
+    double beta_other = 0.5;
+    int64_t nbr_cell = -1;
+    int64_t face_id = -1;
+    double d_val = 0.0;
+    double dv = 0.0;
+    uint8_t kind = 0;
+    uint8_t has_dv = 0;
+};
+
+// Mavriplis high-AR WLS safeguard: keep standard w=1/d^2 weights when Lebesgue amplification <= 3.0;
+// on strongly graded/skewed cells switch to column-equilibrated unweighted LS (w=1), with GG fallback if still > 12.0.
+inline void compute_cell_wls_weights_safe(
+    const WlsStencilEntry* entries,
+    size_t count,
+    double cell_vol,
+    Vec3* weights_out
+) {
+    if (count == 0) return;
+    double a2[3][3]{};
+    for (size_t k = 0; k < count; ++k) {
+        const Vec3& del = entries[k].delta;
+        const double d2 = norm2(del);
+        if (d2 <= 1e-30) continue;
+        const double w = 1.0 / d2;
+        const double d[3]{del.x, del.y, del.z};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                a2[r][c] += w * d[r] * d[c];
+            }
+        }
+    }
+    const double a2_trace = a2[0][0] + a2[1][1] + a2[2][2];
+    const double a2_axis_tol = 1e-12 * std::max(a2_trace, 1e-30);
+    const bool active_axis[3]{
+        a2[0][0] > a2_axis_tol,
+        a2[1][1] > a2_axis_tol,
+        a2[2][2] > a2_axis_tol
+    };
+    for (int r = 0; r < 3; ++r) {
+        if (!active_axis[r]) {
+            for (int c = 0; c < 3; ++c) {
+                a2[r][c] = 0.0;
+                a2[c][r] = 0.0;
+            }
+        }
+    }
+    double inv2[3][3]{};
+    invert_3x3_regularized(a2, inv2);
+    for (int r = 0; r < 3; ++r) {
+        if (!active_axis[r]) {
+            for (int c = 0; c < 3; ++c) {
+                inv2[r][c] = 0.0;
+                inv2[c][r] = 0.0;
+            }
+        }
+    }
+
+    auto eval_lebesgue = [&](const Vec3* wts) noexcept -> double {
+        double lam_max = 0.0;
+        for (size_t j = 0; j < count; ++j) {
+            const Vec3& rf = entries[j].rf;
+            double s = 0.0;
+            for (size_t k = 0; k < count; ++k) {
+                if (!entries[k].has_dv) continue;
+                s += std::abs(dot(wts[k], rf));
+            }
+            if (s > lam_max) lam_max = s;
+        }
+        return lam_max;
+    };
+
+    for (size_t k = 0; k < count; ++k) {
+        weights_out[k] = Vec3{};
+        if (!entries[k].has_dv) continue;
+        const Vec3& del = entries[k].delta;
+        const double d2 = norm2(del);
+        if (d2 <= 1e-30) continue;
+        const double w = 1.0 / d2;
+        const double r0 = active_axis[0] ? (w * del.x) : 0.0;
+        const double r1 = active_axis[1] ? (w * del.y) : 0.0;
+        const double r2 = active_axis[2] ? (w * del.z) : 0.0;
+        weights_out[k] = Vec3{
+            inv2[0][0] * r0 + inv2[0][1] * r1 + inv2[0][2] * r2,
+            inv2[1][0] * r0 + inv2[1][1] * r1 + inv2[1][2] * r2,
+            inv2[2][0] * r0 + inv2[2][1] * r1 + inv2[2][2] * r2
+        };
+    }
+
+    const double lam2 = eval_lebesgue(weights_out);
+    if (lam2 <= 3.0) {
+        return;
+    }
+
+    double a0[3][3]{};
+    for (size_t k = 0; k < count; ++k) {
+        const Vec3& del = entries[k].delta;
+        if (norm2(del) <= 1e-30) continue;
+        const double d[3]{del.x, del.y, del.z};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                a0[r][c] += d[r] * d[c];
+            }
+        }
+    }
+    const double a0_trace = a0[0][0] + a0[1][1] + a0[2][2];
+    const double a0_axis_tol = 1e-15 * std::max(a0_trace, 1e-30);
+    const double s[3]{
+        (active_axis[0] && a0[0][0] > a0_axis_tol) ? std::sqrt(a0[0][0]) : 0.0,
+        (active_axis[1] && a0[1][1] > a0_axis_tol) ? std::sqrt(a0[1][1]) : 0.0,
+        (active_axis[2] && a0[2][2] > a0_axis_tol) ? std::sqrt(a0[2][2]) : 0.0
+    };
+    double gt[3][3]{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            gt[r][c] = (s[r] > 0.0 && s[c] > 0.0) ? (a0[r][c] / (s[r] * s[c])) : 0.0;
+        }
+    }
+    double gt_inv[3][3]{};
+    invert_3x3_regularized(gt, gt_inv);
+    for (int r = 0; r < 3; ++r) {
+        if (s[r] <= 0.0) {
+            for (int c = 0; c < 3; ++c) {
+                gt_inv[r][c] = 0.0;
+                gt_inv[c][r] = 0.0;
+            }
+        }
+    }
+
+    std::array<Vec3, 32> w0_stack{};
+    std::vector<Vec3> w0_heap;
+    Vec3* w0 = w0_stack.data();
+    if (count > w0_stack.size()) {
+        w0_heap.resize(count);
+        w0 = w0_heap.data();
+    }
+    for (size_t k = 0; k < count; ++k) {
+        w0[k] = Vec3{};
+        if (!entries[k].has_dv) continue;
+        const Vec3& del = entries[k].delta;
+        if (norm2(del) <= 1e-30) continue;
+        const double rt[3]{
+            (s[0] > 0.0) ? (del.x / s[0]) : 0.0,
+            (s[1] > 0.0) ? (del.y / s[1]) : 0.0,
+            (s[2] > 0.0) ? (del.z / s[2]) : 0.0
+        };
+        double res[3]{};
+        for (int r = 0; r < 3; ++r) {
+            if (s[r] <= 0.0) continue;
+            res[r] = (gt_inv[r][0] * rt[0] + gt_inv[r][1] * rt[1] + gt_inv[r][2] * rt[2]) / s[r];
+        }
+        w0[k] = Vec3{res[0], res[1], res[2]};
+    }
+
+    const double lam0 = eval_lebesgue(w0);
+    double lam_best = lam2;
+    if (lam0 < lam2) {
+        for (size_t k = 0; k < count; ++k) weights_out[k] = w0[k];
+        lam_best = lam0;
+    }
+
+    if (lam_best > 12.0 && cell_vol > 1e-30) {
+        const double inv_v = 1.0 / cell_vol;
+        for (size_t k = 0; k < count; ++k) {
+            weights_out[k] = Vec3{};
+            if (!entries[k].has_dv) continue;
+            weights_out[k] = entries[k].sf_out * (entries[k].beta_other * inv_v);
+            if (!active_axis[0]) weights_out[k].x = 0.0;
+            if (!active_axis[1]) weights_out[k].y = 0.0;
+            if (!active_axis[2]) weights_out[k].z = 0.0;
+        }
+    }
+}
+
 enum class ScalarBcKind : int32_t {
     internal = 0,
     dirichlet = 1,
@@ -165,20 +357,37 @@ inline std::vector<Vec3> compute_gradients_wls(
             }
             const Vec3 xi = mesh.cell(i);
             const double phi_i = field[static_cast<size_t>(i)];
-            double a[3][3]{};
-            double b[3]{};
-
+            std::array<WlsStencilEntry, 32> ent_stack{};
+            std::array<Vec3, 32> wt_stack{};
+            std::vector<WlsStencilEntry> ent_heap;
+            std::vector<Vec3> wt_heap;
             int64_t r0 = 0, r1 = 0;
             mesh.cell_faces.row_bounds(i, r0, r1);
+            const size_t deg = static_cast<size_t>(std::max<int64_t>(r1 - r0, 0));
+            WlsStencilEntry* entries = ent_stack.data();
+            Vec3* weights = wt_stack.data();
+            if (deg > ent_stack.size()) {
+                ent_heap.resize(deg);
+                wt_heap.resize(deg);
+                entries = ent_heap.data();
+                weights = wt_heap.data();
+            }
+            size_t cnt = 0;
             for (int64_t k = r0; k < r1; ++k) {
-                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
                 const size_t sf = static_cast<size_t>(f);
                 const int64_t p = mesh.faces.owner[sf];
                 const int64_t n = mesh.faces.neighbor[sf];
                 const int64_t other = (p == i) ? n : p;
+                const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                const Vec3 rf = mesh.fcenter(f) - xi;
 
-                Vec3 delta{};
-                double dv = 0.0;
+                WlsStencilEntry ent{};
+                ent.rf = rf;
+                ent.sf_out = mesh.farea(f) * sgn;
+                ent.beta_other = 1.0;
+                ent.face_id = f;
                 if (other >= 0) {
                     const bool cross_region = cell_region && (
                         (active_region >= 0 && cell_region[other] != active_region) ||
@@ -186,49 +395,51 @@ inline std::vector<Vec3> compute_gradients_wls(
                     );
                     if (cross_region) {
                         if (interface_bc == ScalarBcKind::dirichlet) {
-                            delta = mesh.fcenter(f) - xi;
-                            dv = interface_val - phi_i;
+                            ent.delta = rf;
+                            ent.dv = interface_val - phi_i;
+                            ent.has_dv = 1;
                         } else if (interface_bc == ScalarBcKind::symmetry || interface_bc == ScalarBcKind::neumann_zero) {
                             const Vec3 s = mesh.farea(f);
                             const double s2 = std::max(norm2(s), 1e-30);
-                            const Vec3 df = mesh.fcenter(f) - xi;
-                            delta = s * (2.0 * dot(df, s) / s2);
-                            dv = 0.0;
+                            ent.delta = s * (2.0 * dot(rf, s) / s2);
+                            ent.dv = 0.0;
+                            ent.has_dv = 0;
                         } else {
                             continue;
                         }
                     } else {
-                        delta = mesh.cell(other) - xi;
-                        dv = field[static_cast<size_t>(other)] - phi_i;
+                        ent.delta = mesh.cell(other) - xi;
+                        ent.dv = field[static_cast<size_t>(other)] - phi_i;
+                        ent.beta_other = (p == i) ? mesh.faces.beta[sf] : (1.0 - mesh.faces.beta[sf]);
+                        ent.has_dv = 1;
                     }
                 } else {
                     double bc_val = phi_i;
                     const ScalarBcKind kind = bc_eval(f, phi_i, bc_val);
                     if (kind == ScalarBcKind::dirichlet) {
-                        delta = mesh.fcenter(f) - xi;
-                        dv = bc_val - phi_i;
+                        ent.delta = rf;
+                        ent.dv = bc_val - phi_i;
+                        ent.has_dv = 1;
                     } else if (kind == ScalarBcKind::symmetry || kind == ScalarBcKind::neumann_zero) {
                         const Vec3 s = mesh.farea(f);
                         const double s2 = std::max(norm2(s), 1e-30);
-                        const Vec3 df = mesh.fcenter(f) - xi;
-                        delta = s * (2.0 * dot(df, s) / s2);
-                        dv = 0.0;
+                        ent.delta = s * (2.0 * dot(rf, s) / s2);
+                        ent.dv = 0.0;
+                        ent.has_dv = 0;
                     } else {
                         continue;
                     }
                 }
-                const double d2 = norm2(delta);
-                if (d2 <= 1e-30) continue;
-                const double w = 1.0 / d2;
-                const double d[3]{delta.x, delta.y, delta.z};
-                for (int r = 0; r < 3; ++r) {
-                    b[r] += w * d[r] * dv;
-                    for (int c = 0; c < 3; ++c) {
-                        a[r][c] += w * d[r] * d[c];
-                    }
-                }
+                if (norm2(ent.delta) <= 1e-30) continue;
+                entries[cnt++] = ent;
             }
-            grad[static_cast<size_t>(i)] = solve_3x3_regularized(a, b);
+            compute_cell_wls_weights_safe(entries, cnt, mesh.volume[static_cast<size_t>(i)], weights);
+            Vec3 g{};
+            for (size_t k = 0; k < cnt; ++k) {
+                if (!entries[k].has_dv) continue;
+                g += weights[k] * entries[k].dv;
+            }
+            grad[static_cast<size_t>(i)] = g;
         } catch (...) {
             failed.store(true, std::memory_order_relaxed);
         }
@@ -358,16 +569,36 @@ inline WlsStencilCache build_wls_stencil_cache(
             if (!cache.cell_active[si]) continue;
 
             const Vec3 xi = mesh.cell(i);
-            double a[3][3]{};
+            std::array<WlsStencilEntry, 32> ent_stack{};
+            std::array<Vec3, 32> wt_stack{};
+            std::vector<WlsStencilEntry> ent_heap;
+            std::vector<Vec3> wt_heap;
             int64_t r0 = 0, r1 = 0;
             mesh.cell_faces.row_bounds(i, r0, r1);
+            const size_t deg = static_cast<size_t>(std::max<int64_t>(r1 - r0, 0));
+            WlsStencilEntry* entries = ent_stack.data();
+            Vec3* weights = wt_stack.data();
+            if (deg > ent_stack.size()) {
+                ent_heap.resize(deg);
+                wt_heap.resize(deg);
+                entries = ent_heap.data();
+                weights = wt_heap.data();
+            }
+            size_t cnt = 0;
             for (int64_t k = r0; k < r1; ++k) {
-                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
                 const size_t sf = static_cast<size_t>(f);
                 const int64_t p = mesh.faces.owner[sf];
                 const int64_t n = mesh.faces.neighbor[sf];
                 const int64_t other = (p == i) ? n : p;
-                Vec3 delta{};
+                const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                const Vec3 rf = mesh.fcenter(f) - xi;
+                WlsStencilEntry ent{};
+                ent.rf = rf;
+                ent.sf_out = mesh.farea(f) * sgn;
+                ent.beta_other = 1.0;
+                ent.face_id = f;
                 if (other >= 0) {
                     const bool cross_region = cell_region && (
                         (active_region >= 0 && cell_region[static_cast<size_t>(other)] != active_region) ||
@@ -375,103 +606,61 @@ inline WlsStencilCache build_wls_stencil_cache(
                     );
                     if (cross_region) {
                         if (interface_bc == ScalarBcKind::dirichlet) {
-                            delta = mesh.fcenter(f) - xi;
+                            ent.delta = rf;
+                            ent.nbr_cell = -1;
+                            ent.d_val = interface_val;
+                            ent.kind = static_cast<uint8_t>(ScalarBcKind::dirichlet);
+                            ent.has_dv = 1;
                         } else if (interface_bc == ScalarBcKind::symmetry || interface_bc == ScalarBcKind::neumann_zero) {
                             const Vec3 s = mesh.farea(f);
                             const double s2 = std::max(norm2(s), 1e-30);
-                            const Vec3 df = mesh.fcenter(f) - xi;
-                            delta = s * (2.0 * dot(df, s) / s2);
+                            ent.delta = s * (2.0 * dot(rf, s) / s2);
+                            ent.kind = static_cast<uint8_t>(interface_bc);
+                            ent.has_dv = 0;
                         } else {
                             continue;
                         }
                     } else {
-                        delta = mesh.cell(other) - xi;
-                    }
-                } else {
-                    double bc_val = 0.0;
-                    const ScalarBcKind kind = bc_eval(f, 0.0, bc_val);
-                    if (kind == ScalarBcKind::dirichlet) {
-                        delta = mesh.fcenter(f) - xi;
-                    } else if (kind == ScalarBcKind::symmetry || kind == ScalarBcKind::neumann_zero) {
-                        const Vec3 s = mesh.farea(f);
-                        const double s2 = std::max(norm2(s), 1e-30);
-                        const Vec3 df = mesh.fcenter(f) - xi;
-                        delta = s * (2.0 * dot(df, s) / s2);
-                    } else {
-                        continue;
-                    }
-                }
-                const double d2 = norm2(delta);
-                if (d2 <= 1e-30) continue;
-                const double w = 1.0 / d2;
-                const double d[3]{delta.x, delta.y, delta.z};
-                for (int r = 0; r < 3; ++r) {
-                    for (int c = 0; c < 3; ++c) {
-                        a[r][c] += w * d[r] * d[c];
-                    }
-                }
-            }
-
-            int64_t pos = cache.row_offsets[si];
-            for (int64_t k = r0; k < r1; ++k) {
-                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
-                const size_t sf = static_cast<size_t>(f);
-                const int64_t p = mesh.faces.owner[sf];
-                const int64_t n = mesh.faces.neighbor[sf];
-                const int64_t other = (p == i) ? n : p;
-                Vec3 delta{};
-                int64_t nb_id = -1;
-                double d_val = 0.0;
-                ScalarBcKind kind = ScalarBcKind::internal;
-                if (other >= 0) {
-                    const bool cross_region = cell_region && (
-                        (active_region >= 0 && cell_region[static_cast<size_t>(other)] != active_region) ||
-                        (active_region == -2 && cell_region[static_cast<size_t>(other)] != cell_region[si])
-                    );
-                    if (cross_region) {
-                        if (interface_bc == ScalarBcKind::dirichlet) {
-                            delta = mesh.fcenter(f) - xi;
-                            nb_id = -1;
-                            d_val = interface_val;
-                            kind = ScalarBcKind::dirichlet;
-                        } else {
-                            continue;
-                        }
-                    } else {
-                        delta = mesh.cell(other) - xi;
-                        nb_id = other;
-                        kind = ScalarBcKind::internal;
+                        ent.delta = mesh.cell(other) - xi;
+                        ent.nbr_cell = other;
+                        ent.beta_other = (p == i) ? mesh.faces.beta[sf] : (1.0 - mesh.faces.beta[sf]);
+                        ent.kind = static_cast<uint8_t>(ScalarBcKind::internal);
+                        ent.has_dv = 1;
                     }
                 } else {
                     double bc_val = 0.0;
                     const ScalarBcKind bkind = bc_eval(f, 0.0, bc_val);
                     if (bkind == ScalarBcKind::dirichlet) {
-                        delta = mesh.fcenter(f) - xi;
-                        nb_id = -1;
-                        d_val = bc_val;
-                        kind = ScalarBcKind::dirichlet;
+                        ent.delta = rf;
+                        ent.nbr_cell = -1;
+                        ent.d_val = bc_val;
+                        ent.kind = static_cast<uint8_t>(ScalarBcKind::dirichlet);
+                        ent.has_dv = 1;
+                    } else if (bkind == ScalarBcKind::symmetry || bkind == ScalarBcKind::neumann_zero) {
+                        const Vec3 s = mesh.farea(f);
+                        const double s2 = std::max(norm2(s), 1e-30);
+                        ent.delta = s * (2.0 * dot(rf, s) / s2);
+                        ent.kind = static_cast<uint8_t>(bkind);
+                        ent.has_dv = 0;
                     } else {
                         continue;
                     }
                 }
-                const double d2 = norm2(delta);
-                if (d2 <= 1e-30) continue;
-                const double w = 1.0 / d2;
-                double a_tmp[3][3]{
-                    {a[0][0], a[0][1], a[0][2]},
-                    {a[1][0], a[1][1], a[1][2]},
-                    {a[2][0], a[2][1], a[2][2]}
-                };
-                double rhs[3]{w * delta.x, w * delta.y, w * delta.z};
-                const Vec3 l_ik = solve_3x3_regularized(a_tmp, rhs);
+                if (norm2(ent.delta) <= 1e-30) continue;
+                entries[cnt++] = ent;
+            }
+            compute_cell_wls_weights_safe(entries, cnt, mesh.volume[si], weights);
+            int64_t pos = cache.row_offsets[si];
+            for (size_t k = 0; k < cnt; ++k) {
+                if (!entries[k].has_dv) continue;
                 const size_t spos = static_cast<size_t>(pos++);
-                cache.wx[spos] = l_ik.x;
-                cache.wy[spos] = l_ik.y;
-                cache.wz[spos] = l_ik.z;
-                cache.nbr_cell[spos] = nb_id;
-                cache.face_id[spos] = f;
-                cache.dirichlet_val[spos] = d_val;
-                cache.entry_kind[spos] = static_cast<uint8_t>(kind);
+                cache.wx[spos] = weights[k].x;
+                cache.wy[spos] = weights[k].y;
+                cache.wz[spos] = weights[k].z;
+                cache.nbr_cell[spos] = entries[k].nbr_cell;
+                cache.face_id[spos] = entries[k].face_id;
+                cache.dirichlet_val[spos] = entries[k].d_val;
+                cache.entry_kind[spos] = entries[k].kind;
             }
         } catch (...) {
             failed.store(true, std::memory_order_relaxed);
