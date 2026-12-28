@@ -595,11 +595,18 @@ CFD_SOLVER_API int32_t cfd_solver_run_flow_ex(
     try {
         g_last_solver_error.clear();
         if (!cfg || !report_out) return CFD_SOLVER_INVALID_ARGUMENT;
-        return cfd_solver::run_flow_ex_impl(
+        const int32_t rc = cfd_solver::run_flow_ex_impl(
             n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes, face_centres, face_areas,
             cell_kappa, cell_region, wall_dist_in, n_patches, patches, *cfg, exec_cfg, thermo_cfg,
             turb_cfg, cont_cfg, u_io, p_io, t_io, turb_io, rho_io, face_mass_out, report_out
         );
+        if (rc == CFD_SOLVER_DIVERGED) {
+            g_last_solver_error = "CFD_SOLVER_DIVERGED at iter=" + std::to_string(report_out->iterations) +
+                " res_u=" + std::to_string(report_out->residual_u) +
+                " res_p=" + std::to_string(report_out->residual_p) +
+                " res_t=" + std::to_string(report_out->residual_t);
+        }
+        return rc;
     } catch (const std::domain_error& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVARIANT_VIOLATED; }
       catch (const std::invalid_argument& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_INVALID_ARGUMENT; }
       catch (const std::exception& ex) { g_last_solver_error = ex.what(); return CFD_SOLVER_EXCEPTION_OR_OOM; }

@@ -528,3 +528,31 @@ def test_rt11_mrf_jfnk_parity_and_autotuner_vram_budgets() -> None:
     assert prof.max_cells_by_mode["coupled_4x4_fgmres"] < prof.max_cells_by_mode["coupled_4x4_gmres_ir"]
     assert prof.max_cells_by_mode["coupled_4x4_gmres_ir"] < prof.max_cells_by_mode["simple"]
     assert estimate_max_cells_vram(8192, coupling_mode="coupled_5x5") < estimate_max_cells_vram(8192, coupling_mode="coupled_4x4")
+
+
+def test_rt12_flow_ex_early_divergence_abort() -> None:
+    """CFD_SOLVER_DIVERGED (-25) aborts early instead of iterating to 1e39 on non-finite/extreme fields."""
+    from backend.solver.solver_ex import ExtendedFVMSolver
+
+    mesh, raw = _make_slab_hex(nx=4, ny=4, lx=1.0, ly=1.0, lz=0.05)
+    patches = [
+        PatchBC(
+            name=p.name,
+            start_face=p.start_face,
+            num_faces=p.num_faces,
+            bc_type=(
+                SolverPatchBcType.EMPTY
+                if p.name == "frontAndBack"
+                else (SolverPatchBcType.INLET_VELOCITY if p.name == "left" else (SolverPatchBcType.OUTLET_PRESSURE if p.name == "right" else SolverPatchBcType.WALL_NOSLIP))
+            ),
+            u_val=(1.0, 0.0, 0.0) if p.name == "left" else (0.0, 0.0, 0.0),
+        )
+        for p in raw
+    ]
+    u_bad = np.zeros((mesh.num_cells, 3), dtype=np.float64)
+    u_bad[0, 0] = 1e150  # forces finite-to-overflow / immediate non-physical divergence
+    p_bad = np.zeros(mesh.num_cells, dtype=np.float64)
+    p_bad[0] = 1e200
+    cfg = NativeSolverConfig(coupling_mode=SolverCouplingMode.SIMPLE, max_iters=50, rho=1.0, mu=1e-3, tol_rel=1e-6)
+    with pytest.raises(RuntimeError, match=r"status=-25.*CFD_SOLVER_DIVERGED"):
+        ExtendedFVMSolver().solve_flow_ex(mesh, patches, cfg, u_init=u_bad, p_init=p_bad)

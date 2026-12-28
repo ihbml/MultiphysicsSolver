@@ -182,8 +182,8 @@ int32_t run_flow_ex_impl(
     const double dt_safe = (cfg.dt > 0.0) ? cfg.dt : 1e30;
     const double pseudo_dt = has_transient ? dt_safe : 1e30;
     const int n_piso = (cfg.coupling_mode == SOLVER_MODE_SIMPLE) ? 1 : std::max(1, cfg.piso_correctors);
-    const double alpha_u = std::clamp(cfg.alpha_u > 0.0 ? cfg.alpha_u : 0.7, 0.05, 1.0);
-    const double alpha_p = std::clamp(cfg.alpha_p > 0.0 ? cfg.alpha_p : 0.3, 0.05, 1.0);
+    double alpha_u = std::clamp(cfg.alpha_u > 0.0 ? cfg.alpha_u : 0.7, 0.05, 1.0);
+    double alpha_p = std::clamp(cfg.alpha_p > 0.0 ? cfg.alpha_p : 0.3, 0.05, 1.0);
     const double alpha_t = std::clamp(cfg.alpha_t > 0.0 ? cfg.alpha_t : 0.9, 0.05, 1.0);
     const double alpha_tb = std::clamp(tcfg.turb_alpha > 0.0 ? tcfg.turb_alpha : 0.7, 0.05, 1.0);
     const double tol_rel = (cfg.tol_rel > 0.0) ? cfg.tol_rel : 1e-6;
@@ -192,6 +192,8 @@ int32_t run_flow_ex_impl(
     const Vec3 mrf_omega{cfg.mrf_omega[0], cfg.mrf_omega[1], cfg.mrf_omega[2]};
     const Vec3 mrf_orig{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]};
     const double g_vec[3]{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
+
+    FlowExDivergenceState div_guard(pm, cfg.rho);
 
     linear::AndersonAccelerator anderson(cfg.anderson_m > 0 ? cfg.anderson_m : 0, 1.0);
 
@@ -696,13 +698,29 @@ int32_t run_flow_ex_impl(
             mesh, region, has_fluid_cells, cfg.rho, tol_rel,
             ux, uy, uz, p, temp, ux_prev, uy_prev, uz_prev, p_prev, t_prev, face_mass, cfg.enable_energy != 0
         );
-        if (!stats.all_finite) {
-            throw std::domain_error("Non-finite field encountered in ExtendedFVMSolver");
-        }
-        res_u = stats.res_u;
-        res_p = stats.res_p;
-        res_t = stats.res_t;
+        res_u = stats.res_u; res_p = stats.res_p; res_t = stats.res_t;
         outer_done = outer + 1;
+        if (div_guard.is_diverged(outer, region, stats.all_finite, res_u, ux, uy, uz, p, temp)) {
+            if (div_guard.rollback_count < 2 && div_guard.has_valid_prev) {
+                div_guard.restore(ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, &u_face_prev, &u_bar_prev);
+                anderson.reset(); cached_p_amg.reset();
+                alpha_u = std::max(0.1, 0.5 * alpha_u);
+                alpha_p = std::max(0.05, 0.5 * alpha_p);
+                ++div_guard.rollback_count;
+                continue;
+            }
+            div_guard.restore(ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, nullptr, nullptr);
+            write_flow_ex_outputs(mesh, ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, u_io, p_io, t_io, turb_io, rho_io, face_mass_out);
+            const auto t_div = std::chrono::steady_clock::now();
+            *report_out = SolverReportC{};
+            report_out->status = CFD_SOLVER_DIVERGED; report_out->iterations = outer_done; report_out->converged = 0;
+            report_out->pressure_solves = pressure_solves; report_out->n_seg0_fast = mesh.n_seg0(); report_out->n_seg1_corr = mesh.n_seg1();
+            report_out->residual_u = res_u; report_out->residual_p = res_p; report_out->residual_t = res_t;
+            report_out->linear_iters_total = total_lin_iters; report_out->aa_steps_accepted = anderson.accepted_steps;
+            report_out->elapsed_ms = std::chrono::duration<double, std::milli>(t_div - t0).count();
+            return CFD_SOLVER_DIVERGED;
+        }
+        div_guard.snapshot(ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, u_face_prev, u_bar_prev);
 
         if (outer >= 2 && std::isfinite(res_u) && std::isfinite(res_p) &&
             res_u < tol_rel && res_p < tol_rel && (!cfg.enable_energy || (std::isfinite(res_t) && res_t < tol_rel))) {
@@ -732,18 +750,7 @@ int32_t run_flow_ex_impl(
         mass_imb += div_m;
     }
 
-    for (size_t i = 0; i < nc; ++i) {
-        u_io[3 * i + 0] = ux[i]; u_io[3 * i + 1] = uy[i]; u_io[3 * i + 2] = uz[i];
-        p_io[i] = p[i];
-        if (t_io) t_io[i] = temp[i];
-        if (turb_io) { turb_io[2 * i + 0] = turb1[i]; turb_io[2 * i + 1] = turb2[i]; }
-        if (rho_io) rho_io[i] = rho_cell[i];
-    }
-    if (face_mass_out) {
-        for (int64_t f = 0; f < n_faces; ++f) {
-            face_mass_out[mesh.faces.orig_face_id[static_cast<size_t>(f)]] = face_mass[static_cast<size_t>(f)];
-        }
-    }
+    write_flow_ex_outputs(mesh, ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, u_io, p_io, t_io, turb_io, rho_io, face_mass_out);
 
     const auto t1 = std::chrono::steady_clock::now();
     *report_out = SolverReportC{};

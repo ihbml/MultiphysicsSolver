@@ -16,6 +16,100 @@
 
 namespace cfd_solver {
 
+struct FlowExDivergenceState {
+    double u_scale_ref = 1.0;
+    double u_div_limit = 1e6;
+    double p_div_limit = 1e12;
+    int rollback_count = 0;
+    bool has_valid_prev = false;
+    std::vector<double> ux_good, uy_good, uz_good, p_good, t_good;
+    std::vector<double> turb1_good, turb2_good, rho_good, fm_good;
+    std::vector<Vec3> uf_good, ubar_good;
+
+    FlowExDivergenceState(const PatchMap& pm, double rho) {
+        double p_bc_ref = 0.0;
+        for (const auto& pbc : pm.patches) {
+            if (pbc.bc_type == BC_INLET_VELOCITY || pbc.bc_type == BC_MOVING_WALL) {
+                u_scale_ref = std::max(u_scale_ref, std::hypot(pbc.u_val[0], std::hypot(pbc.u_val[1], pbc.u_val[2])));
+            }
+            if (pbc.bc_type == BC_OUTLET_PRESSURE) {
+                p_bc_ref = std::max(p_bc_ref, std::abs(pbc.p_val));
+            }
+        }
+        const double p_scale_ref = std::max({1e5, std::abs(rho) * u_scale_ref * u_scale_ref, p_bc_ref});
+        u_div_limit = std::max(1e6, 1e4 * u_scale_ref);
+        p_div_limit = std::max(1e12, 1e6 * p_scale_ref);
+    }
+
+    bool is_diverged(
+        int outer, const std::vector<int32_t>& region, bool stats_finite, double res_u,
+        const std::vector<double>& ux, const std::vector<double>& uy, const std::vector<double>& uz,
+        const std::vector<double>& p, const std::vector<double>& temp
+    ) const noexcept {
+        if (!stats_finite) return true;
+        double u_max = 0.0, p_abs_max = 0.0;
+        for (size_t i = 0; i < ux.size(); ++i) {
+            if (region[i] != 0) continue;
+            const double um = std::hypot(ux[i], std::hypot(uy[i], uz[i]));
+            const double pa = std::abs(p[i]);
+            if (!std::isfinite(um) || !std::isfinite(pa) || !std::isfinite(temp[i])) return true;
+            u_max = std::max(u_max, um);
+            p_abs_max = std::max(p_abs_max, pa);
+        }
+        return (u_max > u_div_limit) || (p_abs_max > p_div_limit) ||
+               (outer >= 5 && std::isfinite(res_u) && res_u > 1e4 && u_max > 1e3 * u_scale_ref);
+    }
+
+    void snapshot(
+        const std::vector<double>& ux, const std::vector<double>& uy, const std::vector<double>& uz,
+        const std::vector<double>& p, const std::vector<double>& temp,
+        const std::vector<double>& t1, const std::vector<double>& t2,
+        const std::vector<double>& rho, const std::vector<double>& fm,
+        const std::vector<Vec3>& uf, const std::vector<Vec3>& ub
+    ) {
+        has_valid_prev = true;
+        ux_good = ux; uy_good = uy; uz_good = uz; p_good = p; t_good = temp;
+        turb1_good = t1; turb2_good = t2; rho_good = rho; fm_good = fm;
+        uf_good = uf; ubar_good = ub;
+    }
+
+    void restore(
+        std::vector<double>& ux, std::vector<double>& uy, std::vector<double>& uz,
+        std::vector<double>& p, std::vector<double>& temp,
+        std::vector<double>& t1, std::vector<double>& t2,
+        std::vector<double>& rho, std::vector<double>& fm,
+        std::vector<Vec3>* uf, std::vector<Vec3>* ub
+    ) const {
+        if (!has_valid_prev) return;
+        ux = ux_good; uy = uy_good; uz = uz_good; p = p_good; temp = t_good;
+        t1 = turb1_good; t2 = turb2_good; rho = rho_good; fm = fm_good;
+        if (uf) *uf = uf_good;
+        if (ub) *ub = ubar_good;
+    }
+};
+
+inline void write_flow_ex_outputs(
+    const FvmMeshLayout& mesh, const std::vector<double>& ux, const std::vector<double>& uy,
+    const std::vector<double>& uz, const std::vector<double>& p, const std::vector<double>& temp,
+    const std::vector<double>& turb1, const std::vector<double>& turb2,
+    const std::vector<double>& rho_cell, const std::vector<double>& face_mass,
+    double* u_io, double* p_io, double* t_io, double* turb_io, double* rho_io, double* face_mass_out
+) {
+    const size_t nc = ux.size();
+    for (size_t i = 0; i < nc; ++i) {
+        u_io[3 * i + 0] = ux[i]; u_io[3 * i + 1] = uy[i]; u_io[3 * i + 2] = uz[i];
+        p_io[i] = p[i];
+        if (t_io) t_io[i] = temp[i];
+        if (turb_io) { turb_io[2 * i + 0] = turb1[i]; turb_io[2 * i + 1] = turb2[i]; }
+        if (rho_io) rho_io[i] = rho_cell[i];
+    }
+    if (face_mass_out) {
+        for (int64_t f = 0; f < mesh.n_faces; ++f) {
+            face_mass_out[mesh.faces.orig_face_id[static_cast<size_t>(f)]] = face_mass[static_cast<size_t>(f)];
+        }
+    }
+}
+
 inline Vec3 face_k_corr(const FvmMeshLayout& mesh, int64_t f) noexcept {
     if (!mesh.is_corrected(f)) return {0.0, 0.0, 0.0};
     const size_t ci = static_cast<size_t>(mesh.correction_index(f));

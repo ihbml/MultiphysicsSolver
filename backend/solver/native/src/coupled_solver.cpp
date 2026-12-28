@@ -386,7 +386,7 @@ int32_t run_coupled_impl_b(
                     const double alpha_th = cfg.kappa / (cfg.rho * cfg.cp);
                     const double ra_g = g_mag * std::abs(cfg.beta_thermal) * dt_bc * (l_g * l_g * l_g) / std::max(nu * alpha_th, 1e-30);
                     const double ri_g = (u_in_max > 1e-12) ? (g_mag * std::abs(cfg.beta_thermal) * dt_bc * l_g / (u_in_max * u_in_max)) : 1e30;
-                    if (ra_g > 1.0e6 && ri_g > 1.0) {
+                    if (ra_g > 1.0e4 && ri_g > 1.0) {
                         cfl_pseudo = 25.0;
                     }
                 }
@@ -419,6 +419,7 @@ int32_t run_coupled_impl_b(
     }
     double aa_scale_u = 1.0, aa_scale_p = 1.0, aa_scale_t = 1.0;
     bool aa_scales_set = false;
+    double aa_last_cfl = cfl_pseudo;
     double eta_prev = ew_max;
     const double cfl_max = 1e6;
 
@@ -482,6 +483,8 @@ int32_t run_coupled_impl_b(
             gu_ready = false;
             precond_valid = false;
             outer_aa.reset();
+            aa_scales_set = false;
+            aa_last_cfl = cfl_pseudo;
             rolled_back_once = true;
             --outer;
             continue;
@@ -698,6 +701,14 @@ int32_t run_coupled_impl_b(
             cfl_pseudo = std::clamp(cfl_pseudo * std::min(ratio, 4.0), 1.0, cfl_max);
         } else if (!std::isfinite(ws.steady_res_norm) || ws.steady_res_norm > 1.25 * res_prev) {
             cfl_pseudo = std::max(1.0, cfl_pseudo * 0.5);
+            if constexpr (B == 5) {
+                outer_aa.reset();
+                aa_last_cfl = cfl_pseudo;
+            }
+        }
+        if (cfl_pseudo > 4.0 * aa_last_cfl || cfl_pseudo < 0.25 * aa_last_cfl) {
+            outer_aa.reset();
+            aa_last_cfl = cfl_pseudo;
         }
         res_prev = ws.steady_res_norm;
 
