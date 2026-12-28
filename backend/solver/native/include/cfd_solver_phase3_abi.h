@@ -22,7 +22,8 @@ typedef enum SolverAcousticsPrecondC {
 
 typedef enum SolverChemistryMechanismC {
     CHEM_MECH_H2_O2_AR_9S = 0,
-    CHEM_MECH_CH4_AIR_5S = 1
+    CHEM_MECH_CH4_AIR_5S = 1,
+    CHEM_MECH_SYNGAS_CH4_CO_H2_AIR_7S = 2
 } SolverChemistryMechanismC;
 
 typedef enum SolverChemistryIntegratorC {

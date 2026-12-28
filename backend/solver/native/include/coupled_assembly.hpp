@@ -993,7 +993,14 @@ inline void assemble_coupled_defect_system(
             } else {
                 ws.a_diag_steady[si] = 1.0;
                 ws.d_mob[si] = 0.0;
-                ws.dtau_cell[si] = 1e30;
+                if constexpr (B == 5) {
+                    const double l_s = std::cbrt(vol_i);
+                    const double k_s = std::max(kappa_cell[si], 1e-12);
+                    const double alpha_s = k_s / std::max(cfg.rho * cfg.cp, 1e-30);
+                    const double cfl_solid = std::max(cfl_pseudo * 100.0, 1e3);
+                    dtau_i = std::clamp(cfl_solid * (l_s * l_s) / std::max(alpha_s, 1e-30), 1e-12, 1e30);
+                }
+                ws.dtau_cell[si] = dtau_i;
                 for (int c = 0; c < 3; ++c) {
                     ws.ho_curr[si * 3 + c] = 0.0;
                 }
@@ -1128,6 +1135,10 @@ inline void assemble_coupled_defect_system(
                             }
                         }
                     }
+                }
+            } else if constexpr (B == 5) {
+                if (dtau_i < 1e20) {
+                    dblk.m[4][4] += cfg.rho * cfg.cp * vol_i / std::max(dtau_i, 1e-30);
                 }
             }
             if (is_anc) {

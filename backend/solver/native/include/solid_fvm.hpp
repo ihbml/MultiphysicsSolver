@@ -14,6 +14,7 @@
 
 #include "cfd_solver_abi.h"
 #include "fvm_mesh_layout.hpp"
+#include "block_matrix.hpp"
 #include "linear_solvers.hpp"
 
 namespace cfd_solver::solid_fsi {
@@ -236,6 +237,14 @@ struct SolidWlsCache {
     std::vector<Vec3> face_normal;
     std::vector<int32_t> face_bc_type;
     std::vector<Vec3> face_bc_val;
+    std::vector<double> face_d_mag;
+    std::vector<Vec3> face_d_unit;
+    std::vector<double> face_dn_eff;
+    std::vector<double> face_tang_scale;
+    std::vector<double> face_neumann_relax;
+    std::vector<int64_t> bnd_neumann_faces;
+    std::vector<int64_t> bnd_neumann_cells;
+    std::vector<uint8_t> is_neumann_cell;
 };
 
 inline SolidWlsCache build_solid_wls_cache(
@@ -244,25 +253,76 @@ inline SolidWlsCache build_solid_wls_cache(
     const double* bc_val_face
 ) {
     SolidWlsCache cache;
-    const size_t nf = static_cast<size_t>(mesh.n_faces);
-    cache.face_normal.resize(nf);
-    cache.face_bc_type.assign(nf, 0);
-    cache.face_bc_val.assign(nf, Vec3{});
+    const int64_t nc = mesh.n_cells;
+    const int64_t nf = mesh.n_faces;
+    const size_t snf = static_cast<size_t>(nf);
+    const size_t snc = static_cast<size_t>(nc);
 
-    for (int64_t f = 0; f < mesh.n_faces; ++f) {
-        const size_t sf = static_cast<size_t>(f);
-        const double am = std::max(mesh.faces.area_mag[sf], 1e-30);
-        cache.face_normal[sf] = mesh.farea(f) / am;
-        if (mesh.faces.neighbor[sf] < 0) {
-            const int64_t f_orig = mesh.faces.orig_face_id[sf];
-            if (bc_type_face) cache.face_bc_type[sf] = bc_type_face[f_orig];
-            if (bc_val_face) {
-                cache.face_bc_val[sf] = {
-                    bc_val_face[3 * f_orig + 0],
-                    bc_val_face[3 * f_orig + 1],
-                    bc_val_face[3 * f_orig + 2]
-                };
+    cache.face_normal.resize(snf);
+    cache.face_bc_type.assign(snf, 0);
+    cache.face_bc_val.assign(snf, Vec3{});
+    cache.face_d_mag.assign(snf, 1.0);
+    cache.face_d_unit.assign(snf, Vec3{});
+    cache.face_dn_eff.assign(snf, 1.0);
+    cache.face_tang_scale.assign(snf, 1.0);
+    cache.face_neumann_relax.assign(snf, 0.65);
+
+    std::atomic<bool> failed_f{false};
+    #pragma omp parallel for schedule(static) if (nf > 2048)
+    for (int64_t f = 0; f < nf; ++f) {
+        if (failed_f.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sf = static_cast<size_t>(f);
+            const double am = std::max(mesh.faces.area_mag[sf], 1e-30);
+            const Vec3 nf_u = mesh.farea(f) / am;
+            cache.face_normal[sf] = nf_u;
+            const int64_t p = mesh.faces.owner[sf];
+            const int64_t n = mesh.faces.neighbor[sf];
+            if (n >= 0) {
+                const Vec3 d = mesh.cell(n) - mesh.cell(p);
+                const double dm = std::max(norm(d), 1e-15);
+                cache.face_d_mag[sf] = dm;
+                cache.face_d_unit[sf] = d / dm;
+                cache.face_tang_scale[sf] = std::clamp(mesh.faces.area_mag[sf] / (dm * dm), 0.01, 1.0);
+            } else {
+                const int64_t f_orig = mesh.faces.orig_face_id[sf];
+                const int32_t bct = bc_type_face ? bc_type_face[f_orig] : 0;
+                cache.face_bc_type[sf] = bct;
+                if (bc_val_face) {
+                    cache.face_bc_val[sf] = {
+                        bc_val_face[3 * f_orig + 0],
+                        bc_val_face[3 * f_orig + 1],
+                        bc_val_face[3 * f_orig + 2]
+                    };
+                }
+                const Vec3 dx = mesh.fcenter(f) - mesh.cell(p);
+                const double dm = std::max(norm(dx), 1e-15);
+                cache.face_d_mag[sf] = dm;
+                cache.face_d_unit[sf] = dx / dm;
+                // Keep exact dot(dx, n) on convex faces; guard concave cut-cell slivers.
+                cache.face_dn_eff[sf] = std::max(dot(dx, nf_u), 0.1 * std::max(dm, 1e-12));
             }
+        } catch (...) {
+            failed_f.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed_f.load()) {
+        throw std::runtime_error("build_solid_wls_cache face loop failed in OpenMP region");
+    }
+
+    cache.is_neumann_cell.assign(snc, 0);
+    for (int64_t f = 0; f < nf; ++f) {
+        const size_t sf = static_cast<size_t>(f);
+        if (mesh.faces.neighbor[sf] >= 0) continue;
+        const int32_t bct = cache.face_bc_type[sf];
+        if (bct == 0 || bct == 3) {
+            cache.bnd_neumann_faces.push_back(f);
+            cache.is_neumann_cell[static_cast<size_t>(mesh.faces.owner[sf])] = 1;
+        }
+    }
+    for (int64_t c = 0; c < nc; ++c) {
+        if (cache.is_neumann_cell[static_cast<size_t>(c)]) {
+            cache.bnd_neumann_cells.push_back(c);
         }
     }
 
@@ -270,63 +330,149 @@ inline SolidWlsCache build_solid_wls_cache(
     cache.w_vec.assign(total_inc, Vec3{});
     cache.is_sym_slot.assign(total_inc, 0);
 
-    for (int64_t c = 0; c < mesh.n_cells; ++c) {
-        int64_t b = 0, e = 0;
-        mesh.cell_faces.row_bounds(c, b, e);
-        const Vec3 xp = mesh.cell(c);
-        Mat3 m = Mat3::zero();
+    std::atomic<bool> failed_c{false};
+    #pragma omp parallel for schedule(static) if (nc > 512)
+    for (int64_t c = 0; c < nc; ++c) {
+        if (failed_c.load(std::memory_order_relaxed)) continue;
+        try {
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            const Vec3 xp = mesh.cell(c);
+            Mat3 m = Mat3::zero();
 
-        for (int64_t k = b; k < e; ++k) {
-            const size_t sk = static_cast<size_t>(k);
-            const int64_t f = mesh.cell_faces.faces[sk];
-            const size_t sf = static_cast<size_t>(f);
-            const int64_t p = mesh.faces.owner[sf];
-            const int64_t n = mesh.faces.neighbor[sf];
-            const int64_t nbr = (p == c) ? n : p;
-            Vec3 dx;
-            if (nbr >= 0) {
-                dx = mesh.cell(nbr) - xp;
-            } else if (cache.face_bc_type[sf] == 4) {
-                continue; // 2D empty face (plane strain eps_zz=0; for plane stress sigma_zz=0 use free traction bct=0 on z-faces)
-            } else if (cache.face_bc_type[sf] == 2) {
-                cache.is_sym_slot[sk] = 1;
-                const Vec3& nf_u = cache.face_normal[sf];
-                dx = nf_u * (2.0 * dot(mesh.fcenter(f) - xp, nf_u));
-            } else {
-                dx = mesh.fcenter(f) - xp;
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t p = mesh.faces.owner[sf];
+                const int64_t n = mesh.faces.neighbor[sf];
+                const int64_t nbr = (p == c) ? n : p;
+                Vec3 dx;
+                if (nbr >= 0) {
+                    dx = mesh.cell(nbr) - xp;
+                } else if (cache.face_bc_type[sf] == 4) {
+                    continue;  // 2D empty face (plane strain eps_zz=0)
+                } else if (cache.face_bc_type[sf] == 2) {
+                    cache.is_sym_slot[sk] = 1;
+                    const Vec3& nf_u = cache.face_normal[sf];
+                    dx = nf_u * (2.0 * dot(mesh.fcenter(f) - xp, nf_u));
+                } else {
+                    dx = mesh.fcenter(f) - xp;
+                }
+                const double w = 1.0 / std::max(norm2(dx), 1e-30);
+                m += Mat3::outer(dx, dx) * w;
             }
-            const double w = 1.0 / std::max(norm2(dx), 1e-30);
-            m += Mat3::outer(dx, dx) * w;
-        }
-        const double tr = m.trace();
-        if (std::abs(m.det()) < 1e-24 * tr * tr * tr) {
-            m += Mat3::identity() * (1e-14 * std::max(tr, 1.0));
-        }
-        const Mat3 m_inv = m.inv();
+            const double tr = m.trace();
+            const double tr3 = tr * tr * tr;
+            if (std::abs(m.det()) < 1e-18 * tr3) {
+                m += Mat3::identity() * (1e-12 * std::max(tr, 1.0));
+            }
+            const Mat3 m_inv = m.inv();
 
-        for (int64_t k = b; k < e; ++k) {
-            const size_t sk = static_cast<size_t>(k);
-            const int64_t f = mesh.cell_faces.faces[sk];
-            const size_t sf = static_cast<size_t>(f);
-            const int64_t p = mesh.faces.owner[sf];
-            const int64_t n = mesh.faces.neighbor[sf];
-            const int64_t nbr = (p == c) ? n : p;
-            Vec3 dx;
-            if (nbr >= 0) {
-                dx = mesh.cell(nbr) - xp;
-            } else if (cache.face_bc_type[sf] == 4) {
-                continue; // 2D empty face
-            } else if (cache.is_sym_slot[sk]) {
-                const Vec3& nf_u = cache.face_normal[sf];
-                dx = nf_u * (2.0 * dot(mesh.fcenter(f) - xp, nf_u));
-            } else {
-                dx = mesh.fcenter(f) - xp;
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t p = mesh.faces.owner[sf];
+                const int64_t n = mesh.faces.neighbor[sf];
+                const int64_t nbr = (p == c) ? n : p;
+                Vec3 dx;
+                if (nbr >= 0) {
+                    dx = mesh.cell(nbr) - xp;
+                } else if (cache.face_bc_type[sf] == 4) {
+                    continue;  // 2D empty face
+                } else if (cache.is_sym_slot[sk]) {
+                    const Vec3& nf_u = cache.face_normal[sf];
+                    dx = nf_u * (2.0 * dot(mesh.fcenter(f) - xp, nf_u));
+                } else {
+                    dx = mesh.fcenter(f) - xp;
+                }
+                const double w = 1.0 / std::max(norm2(dx), 1e-30);
+                cache.w_vec[sk] = m_inv * (dx * w);
             }
-            const double w = 1.0 / std::max(norm2(dx), 1e-30);
-            cache.w_vec[sk] = m_inv * (dx * w);
+        } catch (...) {
+            failed_c.store(true, std::memory_order_relaxed);
         }
     }
+    if (failed_c.load()) {
+        throw std::runtime_error("build_solid_wls_cache cell loop failed in OpenMP region");
+    }
+
+    // Per-owner Neumann fixed-point relaxation safeguard for skewed/sliver cut-cells.
+    const int64_t n_nc = static_cast<int64_t>(cache.bnd_neumann_cells.size());
+    std::atomic<bool> failed_nr{false};
+    #pragma omp parallel for schedule(static) if (n_nc > 512)
+    for (int64_t idx = 0; idx < n_nc; ++idx) {
+        if (failed_nr.load(std::memory_order_relaxed)) continue;
+        try {
+            const int64_t c = cache.bnd_neumann_cells[static_cast<size_t>(idx)];
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            double lip = 0.0;
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                if (mesh.faces.neighbor[sf] < 0) {
+                    const int32_t bct = cache.face_bc_type[sf];
+                    if (bct == 0 || bct == 3) {
+                        lip = std::max(lip, cache.face_dn_eff[sf] * norm(cache.w_vec[sk]));
+                    }
+                }
+            }
+            const double rel = (lip > 0.95) ? std::clamp(0.55 / lip, 0.05, 0.65) : 0.65;
+            for (int64_t k = b; k < e; ++k) {
+                const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
+                const size_t sf = static_cast<size_t>(f);
+                if (mesh.faces.neighbor[sf] < 0) {
+                    const int32_t bct = cache.face_bc_type[sf];
+                    if (bct == 0 || bct == 3) {
+                        cache.face_neumann_relax[sf] = rel;
+                    }
+                }
+            }
+        } catch (...) {
+            failed_nr.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed_nr.load()) {
+        throw std::runtime_error("build_solid_wls_cache Neumann relax failed in OpenMP region");
+    }
     return cache;
+}
+
+inline Mat3 compute_solid_grad_u_cell(
+    int64_t c,
+    const FvmMeshLayout& mesh,
+    const SolidWlsCache& cache,
+    const std::vector<Vec3>& u,
+    const std::vector<Vec3>& face_u
+) noexcept {
+    int64_t b = 0, e = 0;
+    mesh.cell_faces.row_bounds(c, b, e);
+    const Vec3& up = u[static_cast<size_t>(c)];
+    Mat3 g = Mat3::zero();
+    for (int64_t k = b; k < e; ++k) {
+        const size_t sk = static_cast<size_t>(k);
+        const int64_t f = mesh.cell_faces.faces[sk];
+        const size_t sf = static_cast<size_t>(f);
+        const int64_t p = mesh.faces.owner[sf];
+        const int64_t n = mesh.faces.neighbor[sf];
+        const int64_t nbr = (p == c) ? n : p;
+        Vec3 du;
+        if (nbr >= 0) {
+            du = u[static_cast<size_t>(nbr)] - up;
+        } else if (cache.face_bc_type[sf] == 4) {
+            continue;  // 2D empty face
+        } else if (cache.is_sym_slot[sk]) {
+            const Vec3& nf_u = cache.face_normal[sf];
+            du = nf_u * (-2.0 * dot(up, nf_u));
+        } else {
+            du = face_u[sf] - up;
+        }
+        g += Mat3::outer(du, cache.w_vec[sk]);
+    }
+    return g;
 }
 
 inline void compute_solid_grad_u(
@@ -336,34 +482,141 @@ inline void compute_solid_grad_u(
     const std::vector<Vec3>& face_u,
     std::vector<Mat3>& grad_out
 ) {
-    grad_out.assign(static_cast<size_t>(mesh.n_cells), Mat3::zero());
-    for (int64_t c = 0; c < mesh.n_cells; ++c) {
-        int64_t b = 0, e = 0;
-        mesh.cell_faces.row_bounds(c, b, e);
-        const Vec3& up = u[static_cast<size_t>(c)];
-        Mat3 g = Mat3::zero();
-        for (int64_t k = b; k < e; ++k) {
-            const size_t sk = static_cast<size_t>(k);
-            const int64_t f = mesh.cell_faces.faces[sk];
-            const size_t sf = static_cast<size_t>(f);
-            const int64_t p = mesh.faces.owner[sf];
-            const int64_t n = mesh.faces.neighbor[sf];
-            const int64_t nbr = (p == c) ? n : p;
-            Vec3 du;
-            if (nbr >= 0) {
-                du = u[static_cast<size_t>(nbr)] - up;
-            } else if (cache.face_bc_type[sf] == 4) {
-                continue; // 2D empty face
-            } else if (cache.is_sym_slot[sk]) {
-                const Vec3& nf_u = cache.face_normal[sf];
-                du = nf_u * (-2.0 * dot(up, nf_u));
-            } else {
-                du = face_u[sf] - up;
-            }
-            g += Mat3::outer(du, cache.w_vec[sk]);
+    const int64_t nc = mesh.n_cells;
+    grad_out.resize(static_cast<size_t>(nc));
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (nc > 512)
+    for (int64_t c = 0; c < nc; ++c) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            grad_out[static_cast<size_t>(c)] = compute_solid_grad_u_cell(c, mesh, cache, u, face_u);
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
         }
-        grad_out[static_cast<size_t>(c)] = g;
     }
+    if (failed.load()) {
+        throw std::runtime_error("compute_solid_grad_u failed in OpenMP region");
+    }
+}
+
+inline void compute_solid_grad_u_subset(
+    const std::vector<int64_t>& cells,
+    const FvmMeshLayout& mesh,
+    const SolidWlsCache& cache,
+    const std::vector<Vec3>& u,
+    const std::vector<Vec3>& face_u,
+    std::vector<Mat3>& grad_out
+) {
+    const int64_t m = static_cast<int64_t>(cells.size());
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (m > 512)
+    for (int64_t i = 0; i < m; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const int64_t c = cells[static_cast<size_t>(i)];
+            grad_out[static_cast<size_t>(c)] = compute_solid_grad_u_cell(c, mesh, cache, u, face_u);
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) {
+        throw std::runtime_error("compute_solid_grad_u_subset failed in OpenMP region");
+    }
+}
+
+inline Mat3 compute_pk1_tangent(
+    const Mat3& F,
+    const Mat3& G_inv_t,
+    double ln_j,
+    const Mat3& S_svk,
+    const Mat3& dF,
+    const SolidMaterial& mat,
+    int32_t material_model
+) noexcept {
+    const double mu = mat.mu();
+    const double lam = mat.lambda();
+    if (material_model == SOLID_MAT_LINEAR_ELASTIC) {
+        const Mat3 deps = dF.sym();
+        return deps * (2.0 * mu) + Mat3::identity() * (lam * deps.trace());
+    }
+    if (material_model == SOLID_MAT_SVK) {
+        const Mat3 dE = (dF.transpose() * F + F.transpose() * dF) * 0.5;
+        const Mat3 dS = dE * (2.0 * mu) + Mat3::identity() * (lam * dE.trace());
+        return dF * S_svk + F * dS;
+    }
+    // Compressible Neo-Hookean: P = mu*F + (lam*ln(J) - mu)*F^{-T}.
+    double g_ddot_df = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            g_ddot_df += G_inv_t(i, j) * dF(i, j);
+        }
+    }
+    const Mat3 dG = (G_inv_t * dF.transpose() * G_inv_t) * (-1.0);
+    return dF * mu + dG * (lam * ln_j - mu) + G_inv_t * (lam * g_ddot_df);
+}
+
+inline double solid_max_abs_vec3(const std::vector<Vec3>& v) {
+    const int64_t n = static_cast<int64_t>(v.size());
+    if (n <= 0) return 0.0;
+    constexpr int64_t kBlock = 1024;
+    const int64_t nb = (n + kBlock - 1) / kBlock;
+    std::vector<double> part(static_cast<size_t>(nb), 0.0);
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (nb > 8)
+    for (int64_t b = 0; b < nb; ++b) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const int64_t i0 = b * kBlock;
+            const int64_t i1 = std::min(n, i0 + kBlock);
+            double mx = 0.0;
+            for (int64_t i = i0; i < i1; ++i) {
+                const Vec3& x = v[static_cast<size_t>(i)];
+                mx = std::max(mx, std::max({std::abs(x.x), std::abs(x.y), std::abs(x.z)}));
+            }
+            part[static_cast<size_t>(b)] = mx;
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) throw std::runtime_error("solid_max_abs_vec3 failed in OpenMP region");
+    double mx = 0.0;
+    for (double p : part) mx = std::max(mx, p);
+    return mx;
+}
+
+inline double solid_vec3_l2(const std::vector<Vec3>& v) {
+    const double s = deterministic_tree_reduce(static_cast<int64_t>(v.size()), [&](int64_t i) -> double {
+        return norm2(v[static_cast<size_t>(i)]);
+    });
+    return std::isfinite(s) ? std::sqrt(std::max(0.0, s)) : std::numeric_limits<double>::quiet_NaN();
+}
+
+inline double solid_min_det_f(const std::vector<Mat3>& grad_u) {
+    const int64_t n = static_cast<int64_t>(grad_u.size());
+    if (n <= 0) return 1.0;
+    constexpr int64_t kBlock = 1024;
+    const int64_t nb = (n + kBlock - 1) / kBlock;
+    std::vector<double> part(static_cast<size_t>(nb), std::numeric_limits<double>::infinity());
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (nb > 8)
+    for (int64_t b = 0; b < nb; ++b) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const int64_t i0 = b * kBlock;
+            const int64_t i1 = std::min(n, i0 + kBlock);
+            double mj = std::numeric_limits<double>::infinity();
+            for (int64_t i = i0; i < i1; ++i) {
+                mj = std::min(mj, (Mat3::identity() + grad_u[static_cast<size_t>(i)]).det());
+            }
+            part[static_cast<size_t>(b)] = mj;
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) throw std::runtime_error("solid_min_det_f failed in OpenMP region");
+    double mj = std::numeric_limits<double>::infinity();
+    for (double p : part) mj = std::min(mj, p);
+    return mj;
 }
 
 struct SolidSolveStats {
@@ -377,10 +630,94 @@ struct SolidSolveStats {
 
 struct SolidResidualWork {
     std::vector<Mat3> grad_u;
-    std::vector<Mat3> stress; // Cauchy (linear) or PK1 (SVK / Neo-Hookean)
+    std::vector<Mat3> stress;  // Cauchy (linear) or PK1 (SVK / Neo-Hookean)
     std::vector<Vec3> face_u;
     std::vector<Vec3> face_trac;
     std::vector<Vec3> res;
+};
+
+struct SolidTangentBase {
+    std::vector<Mat3> F;
+    std::vector<Mat3> G_inv_t;
+    std::vector<double> ln_j;
+    std::vector<Mat3> S_svk;
+    std::vector<Mat3> face_kp_inv;  // cached inverse of face_stiffness_tensor for bnd_neumann_faces
+    std::vector<Mat3> face_householder;
+    std::vector<double> block_max_dfu;
+
+    void prepare_static(const SolidWlsCache& cache, const SolidMaterial& mat) {
+        const size_t n_nf = cache.bnd_neumann_faces.size();
+        face_kp_inv.resize(n_nf);
+        const double ke = mat.ke();
+        const double mu = mat.mu();
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (n_nf > 512)
+        for (int64_t i = 0; i < static_cast<int64_t>(n_nf); ++i) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t sf = static_cast<size_t>(cache.bnd_neumann_faces[static_cast<size_t>(i)]);
+                face_kp_inv[static_cast<size_t>(i)] = face_stiffness_tensor(cache.face_normal[sf], ke, mu).inv();
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) throw std::runtime_error("prepare_static kp_inv failed");
+
+        const size_t nf = cache.face_normal.size();
+        face_householder.resize(nf);
+        std::atomic<bool> failed_h{false};
+        #pragma omp parallel for schedule(static) if (nf > 2048)
+        for (int64_t f = 0; f < static_cast<int64_t>(nf); ++f) {
+            if (failed_h.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t sf = static_cast<size_t>(f);
+                if (cache.face_bc_type[sf] == 2) {
+                    face_householder[sf] = householder_reflection(cache.face_normal[sf]);
+                }
+            } catch (...) {
+                failed_h.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed_h.load()) throw std::runtime_error("prepare_static householder failed");
+    }
+
+    void update_nonlinear_state(
+        int64_t nc,
+        const std::vector<Mat3>& grad_u,
+        const SolidMaterial& mat,
+        int32_t material_model
+    ) {
+        if (material_model == SOLID_MAT_LINEAR_ELASTIC) return;
+        const size_t snc = static_cast<size_t>(nc);
+        F.resize(snc);
+        G_inv_t.resize(snc);
+        ln_j.resize(snc);
+        if (material_model == SOLID_MAT_SVK) S_svk.resize(snc);
+        const double mu = mat.mu();
+        const double lam = mat.lambda();
+        std::atomic<bool> failed{false};
+        #pragma omp parallel for schedule(static) if (nc > 512)
+        for (int64_t c = 0; c < nc; ++c) {
+            if (failed.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t sc = static_cast<size_t>(c);
+                const Mat3 fc = Mat3::identity() + grad_u[sc];
+                F[sc] = fc;
+                if (material_model == SOLID_MAT_SVK) {
+                    const Mat3 e_gl = 0.5 * (fc.transpose() * fc - Mat3::identity());
+                    S_svk[sc] = (2.0 * mu) * e_gl + Mat3::identity() * (lam * e_gl.trace());
+                } else {
+                    const double j_det = fc.det();
+                    const double j_safe = (j_det > 1e-12) ? j_det : 1e-12;
+                    ln_j[sc] = std::log(j_safe);
+                    G_inv_t[sc] = fc.inv_transpose();
+                }
+            } catch (...) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (failed.load()) throw std::runtime_error("update_nonlinear_state failed");
+    }
 };
 
 inline double evaluate_solid_residual(
@@ -393,149 +730,1133 @@ inline double evaluate_solid_residual(
     const std::vector<Vec3>& u_old,
     const std::vector<Vec3>& v_old,
     const std::vector<Vec3>& a_old,
-    SolidResidualWork& wk
+    SolidResidualWork& wk,
+    const SolidTangentBase* tbase = nullptr
 ) {
     const int64_t nc = mesh.n_cells;
     const int64_t nf = mesh.n_faces;
     const bool finite_strain = (cfg.material_model != SOLID_MAT_LINEAR_ELASTIC);
     const double alpha_rc = (cfg.rhie_chow_alpha >= 0.0) ? cfg.rhie_chow_alpha : 0.5;
+    const double ke = mat.ke();
+    const double mu = mat.mu();
 
     wk.face_u.resize(static_cast<size_t>(nf));
+    std::atomic<bool> failed_fu{false};
+    #pragma omp parallel for schedule(static) if (nf > 2048)
     for (int64_t f = 0; f < nf; ++f) {
-        const size_t sf = static_cast<size_t>(f);
-        const int64_t p = mesh.faces.owner[sf];
-        const int64_t n = mesh.faces.neighbor[sf];
-        if (n >= 0) {
-            const double b_w = mesh.faces.beta[sf];
-            wk.face_u[sf] = u_curr[static_cast<size_t>(p)] * (1.0 - b_w) + u_curr[static_cast<size_t>(n)] * b_w;
-        } else if (cache.face_bc_type[sf] == 1) {
-            wk.face_u[sf] = cache.face_bc_val[sf];
-        } else if (cache.face_bc_type[sf] == 2) {
-            const Vec3& up = u_curr[static_cast<size_t>(p)];
-            wk.face_u[sf] = up - cache.face_normal[sf] * dot(up, cache.face_normal[sf]);
-        } else {
-            wk.face_u[sf] = u_curr[static_cast<size_t>(p)];
+        if (failed_fu.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sf = static_cast<size_t>(f);
+            const int64_t p = mesh.faces.owner[sf];
+            const int64_t n = mesh.faces.neighbor[sf];
+            if (n >= 0) {
+                const double b_w = mesh.faces.beta[sf];
+                wk.face_u[sf] = u_curr[static_cast<size_t>(p)] * (1.0 - b_w) +
+                                u_curr[static_cast<size_t>(n)] * b_w;
+            } else if (cache.face_bc_type[sf] == 1) {
+                wk.face_u[sf] = cache.face_bc_val[sf];
+            } else if (cache.face_bc_type[sf] == 2) {
+                const Vec3& up = u_curr[static_cast<size_t>(p)];
+                wk.face_u[sf] = up - cache.face_normal[sf] * dot(up, cache.face_normal[sf]);
+            } else {
+                wk.face_u[sf] = u_curr[static_cast<size_t>(p)];
+            }
+        } catch (...) {
+            failed_fu.store(true, std::memory_order_relaxed);
         }
     }
+    if (failed_fu.load()) throw std::runtime_error("evaluate_solid_residual face_u failed");
 
     compute_solid_grad_u(mesh, cache, u_curr, wk.face_u, wk.grad_u);
     wk.stress.resize(static_cast<size_t>(nc));
 
-    // Fixed-point convergence of Neumann/Pressure boundary face displacements
-    const int max_fp = finite_strain ? 80 : 40;
-    for (int pass = 0; pass < max_fp; ++pass) {
-        for (int64_t c = 0; c < nc; ++c) {
-            const size_t sc = static_cast<size_t>(c);
-            if (finite_strain) {
-                wk.stress[sc] = compute_pk1_stress(Mat3::identity() + wk.grad_u[sc], mat, cfg.material_model);
-            } else {
-                wk.stress[sc] = compute_thermo_elastic_stress(wk.grad_u[sc], mat, cell_dT[sc]);
+    // Boundary fixed-point update restricted strictly to Neumann/pressure faces & their owner cells.
+    const int64_t n_nf = static_cast<int64_t>(cache.bnd_neumann_faces.size());
+    const int64_t n_nc = static_cast<int64_t>(cache.bnd_neumann_cells.size());
+    if (n_nf > 0) {
+        const double u_inf = solid_max_abs_vec3(u_curr);
+        const double tol_fp = std::min(1e-14, 1e-14 * std::max(u_inf, 1e-15));
+        const int max_fp = finite_strain ? 80 : 40;
+        constexpr int64_t kBlk = 512;
+        const int64_t nblk = (n_nf + kBlk - 1) / kBlk;
+        std::vector<double> blk_max(static_cast<size_t>(nblk), 0.0);
+
+        auto eval_stress_cells = [&](const std::vector<int64_t>& cells) {
+            const int64_t m = static_cast<int64_t>(cells.size());
+            std::atomic<bool> fail_s{false};
+            #pragma omp parallel for schedule(static) if (m > 512)
+            for (int64_t i = 0; i < m; ++i) {
+                if (fail_s.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t sc = static_cast<size_t>(cells[static_cast<size_t>(i)]);
+                    wk.stress[sc] = finite_strain
+                        ? compute_pk1_stress(Mat3::identity() + wk.grad_u[sc], mat, cfg.material_model)
+                        : compute_thermo_elastic_stress(wk.grad_u[sc], mat, cell_dT[sc]);
+                } catch (...) {
+                    fail_s.store(true, std::memory_order_relaxed);
+                }
             }
+            if (fail_s.load()) throw std::runtime_error("evaluate_solid_residual bnd stress failed");
+        };
+
+        for (int pass = 0; pass < max_fp; ++pass) {
+            eval_stress_cells(cache.bnd_neumann_cells);
+            std::atomic<bool> fail_b{false};
+            #pragma omp parallel for schedule(static) if (nblk > 4)
+            for (int64_t bi = 0; bi < nblk; ++bi) {
+                if (fail_b.load(std::memory_order_relaxed)) continue;
+                try {
+                    const int64_t i0 = bi * kBlk;
+                    const int64_t i1 = std::min(n_nf, i0 + kBlk);
+                    double mx = 0.0;
+                    for (int64_t idx = i0; idx < i1; ++idx) {
+                        const size_t sidx = static_cast<size_t>(idx);
+                        const int64_t f = cache.bnd_neumann_faces[sidx];
+                        const size_t sf = static_cast<size_t>(f);
+                        const int32_t bct = cache.face_bc_type[sf];
+                        const int64_t p = mesh.faces.owner[sf];
+                        const size_t sp = static_cast<size_t>(p);
+                        const Vec3& nf_u = cache.face_normal[sf];
+                        const Vec3 t_bc = (bct == 3) ? (nf_u * (-cache.face_bc_val[sf].x)) : cache.face_bc_val[sf];
+                        const Mat3 kp_inv = (tbase && tbase->face_kp_inv.size() == static_cast<size_t>(n_nf))
+                            ? tbase->face_kp_inv[sidx]
+                            : face_stiffness_tensor(nf_u, ke, mu).inv();
+                        const Vec3 dx = mesh.fcenter(f) - mesh.cell(p);
+                        const double dn = cache.face_dn_eff[sf];
+                        const double rel = cache.face_neumann_relax[sf];
+                        const Vec3 t_p = wk.stress[sp] * nf_u;
+                        const Vec3 target = u_curr[sp] + wk.grad_u[sp] * dx + (kp_inv * (t_bc - t_p)) * dn;
+                        const Vec3 upd = wk.face_u[sf] * (1.0 - rel) + target * rel;
+                        mx = std::max(mx, norm(upd - wk.face_u[sf]));
+                        wk.face_u[sf] = upd;
+                    }
+                    blk_max[static_cast<size_t>(bi)] = mx;
+                } catch (...) {
+                    fail_b.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (fail_b.load()) throw std::runtime_error("evaluate_solid_residual bnd update failed");
+            double max_dfu = 0.0;
+            for (double bm : blk_max) max_dfu = std::max(max_dfu, bm);
+            compute_solid_grad_u_subset(cache.bnd_neumann_cells, mesh, cache, u_curr, wk.face_u, wk.grad_u);
+            if (max_dfu < tol_fp) break;
         }
-        double max_dfu = 0.0;
-        for (int64_t f = 0; f < nf; ++f) {
-            const size_t sf = static_cast<size_t>(f);
-            if (mesh.faces.neighbor[sf] >= 0) continue;
-            const int32_t bct = cache.face_bc_type[sf];
-            if (bct == 4) continue; // 2D empty face
-            if (bct != 0 && bct != 3) continue;
-            const int64_t p = mesh.faces.owner[sf];
-            const size_t sp = static_cast<size_t>(p);
-            const Vec3& nf_u = cache.face_normal[sf];
-            const Vec3 t_bc = (bct == 3) ? (nf_u * (-cache.face_bc_val[sf].x)) : cache.face_bc_val[sf];
-            const Mat3 k_p = face_stiffness_tensor(nf_u, mat.ke(), mat.mu());
-            const Vec3 dx = mesh.fcenter(f) - mesh.cell(p);
-            const double dn = std::max(dot(dx, nf_u), 1e-12);
-            const Vec3 t_p = wk.stress[sp] * nf_u;
-            const Vec3 target = u_curr[sp] + wk.grad_u[sp] * dx + (k_p.inv() * (t_bc - t_p)) * dn;
-            const Vec3 upd = wk.face_u[sf] * 0.35 + target * 0.65;
-            max_dfu = std::max(max_dfu, norm(upd - wk.face_u[sf]));
-            wk.face_u[sf] = upd;
-        }
-        compute_solid_grad_u(mesh, cache, u_curr, wk.face_u, wk.grad_u);
-        if (max_dfu < 1e-14) break;
+        (void)n_nc;
     }
 
-    double min_j = 1.0;
-    if (finite_strain) min_j = std::numeric_limits<double>::infinity();
+    std::atomic<bool> fail_st{false};
+    #pragma omp parallel for schedule(static) if (nc > 512)
     for (int64_t c = 0; c < nc; ++c) {
-        const size_t sc = static_cast<size_t>(c);
-        if (finite_strain) {
-            const Mat3 F = Mat3::identity() + wk.grad_u[sc];
-            min_j = std::min(min_j, F.det());
-            wk.stress[sc] = compute_pk1_stress(F, mat, cfg.material_model);
-        } else {
-            wk.stress[sc] = compute_thermo_elastic_stress(wk.grad_u[sc], mat, cell_dT[sc]);
+        if (fail_st.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sc = static_cast<size_t>(c);
+            wk.stress[sc] = finite_strain
+                ? compute_pk1_stress(Mat3::identity() + wk.grad_u[sc], mat, cfg.material_model)
+                : compute_thermo_elastic_stress(wk.grad_u[sc], mat, cell_dT[sc]);
+        } catch (...) {
+            fail_st.store(true, std::memory_order_relaxed);
         }
     }
+    if (fail_st.load()) throw std::runtime_error("evaluate_solid_residual stress failed");
+
+    const double min_j = finite_strain ? solid_min_det_f(wk.grad_u) : 1.0;
 
     wk.face_trac.resize(static_cast<size_t>(nf));
+    std::atomic<bool> fail_ft{false};
+    #pragma omp parallel for schedule(static) if (nf > 2048)
     for (int64_t f = 0; f < nf; ++f) {
-        const size_t sf = static_cast<size_t>(f);
-        const int64_t p = mesh.faces.owner[sf];
-        const int64_t n = mesh.faces.neighbor[sf];
-        const size_t sp = static_cast<size_t>(p);
-        const Vec3& nf_u = cache.face_normal[sf];
-        const Mat3 k_f = face_stiffness_tensor(nf_u, mat.ke(), mat.mu());
+        if (fail_ft.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sf = static_cast<size_t>(f);
+            const int64_t p = mesh.faces.owner[sf];
+            const int64_t n = mesh.faces.neighbor[sf];
+            const size_t sp = static_cast<size_t>(p);
+            const Vec3& nf_u = cache.face_normal[sf];
 
-        if (n >= 0) {
-            const size_t sn = static_cast<size_t>(n);
-            const double bw = mesh.faces.beta[sf];
-            const double gw = 1.0 - bw;
-            const Mat3 sig_f = wk.stress[sp] * gw + wk.stress[sn] * bw;
-            const Mat3 grad_f = wk.grad_u[sp] * gw + wk.grad_u[sn] * bw;
-            const Vec3 d = mesh.cell(n) - mesh.cell(p);
-            const double d_mag = std::max(norm(d), 1e-15);
-            const Vec3 rc_diff = (u_curr[sn] - u_curr[sp]) / d_mag - grad_f * (d / d_mag);
-            const double tang_scale = std::clamp(mesh.faces.area_mag[sf] / (d_mag * d_mag), 0.01, 1.0);
-            const Mat3 nn = Mat3::outer(nf_u, nf_u);
-            const Mat3 k_rc = nn * mat.ke() + (Mat3::identity() - nn) * (mat.mu() * tang_scale);
-            wk.face_trac[sf] = sig_f * nf_u + (k_rc * rc_diff) * alpha_rc;
-        } else {
-            const int32_t bct = cache.face_bc_type[sf];
-            if (bct == 4) {
-                wk.face_trac[sf] = {0.0, 0.0, 0.0};
-            } else if (bct == 3) {
-                wk.face_trac[sf] = nf_u * (-cache.face_bc_val[sf].x);
-            } else if (bct == 0) {
-                wk.face_trac[sf] = cache.face_bc_val[sf];
-            } else if (bct == 2) {
-                const Mat3 r_h = householder_reflection(nf_u);
-                const Mat3 sig_f = 0.5 * (wk.stress[sp] + r_h * wk.stress[sp] * r_h);
-                const Vec3 t_raw = sig_f * nf_u;
-                wk.face_trac[sf] = nf_u * dot(t_raw, nf_u);
+            if (n >= 0) {
+                const size_t sn = static_cast<size_t>(n);
+                const double bw = mesh.faces.beta[sf];
+                const double gw = 1.0 - bw;
+                const Mat3 sig_f = wk.stress[sp] * gw + wk.stress[sn] * bw;
+                const Mat3 grad_f = wk.grad_u[sp] * gw + wk.grad_u[sn] * bw;
+                const double d_mag = cache.face_d_mag[sf];
+                const Vec3& d_unit = cache.face_d_unit[sf];
+                const Vec3 rc_diff = (u_curr[sn] - u_curr[sp]) / d_mag - grad_f * d_unit;
+                const double tang_scale = cache.face_tang_scale[sf];
+                const Mat3 nn = Mat3::outer(nf_u, nf_u);
+                const Mat3 k_rc = nn * ke + (Mat3::identity() - nn) * (mu * tang_scale);
+                wk.face_trac[sf] = sig_f * nf_u + (k_rc * rc_diff) * alpha_rc;
             } else {
-                const Vec3 d = mesh.fcenter(f) - mesh.cell(p);
-                const double d_mag = std::max(norm(d), 1e-15);
-                const Vec3 rc_diff = (cache.face_bc_val[sf] - u_curr[sp]) / d_mag - wk.grad_u[sp] * (d / d_mag);
-                wk.face_trac[sf] = wk.stress[sp] * nf_u + (k_f * rc_diff) * alpha_rc;
+                const int32_t bct = cache.face_bc_type[sf];
+                if (bct == 4) {
+                    wk.face_trac[sf] = {0.0, 0.0, 0.0};
+                } else if (bct == 3) {
+                    wk.face_trac[sf] = nf_u * (-cache.face_bc_val[sf].x);
+                } else if (bct == 0) {
+                    wk.face_trac[sf] = cache.face_bc_val[sf];
+                } else if (bct == 2) {
+                    const Mat3 r_h = (tbase && tbase->face_householder.size() == static_cast<size_t>(nf))
+                        ? tbase->face_householder[sf]
+                        : householder_reflection(nf_u);
+                    const Mat3 sig_f = 0.5 * (wk.stress[sp] + r_h * wk.stress[sp] * r_h);
+                    const Vec3 t_raw = sig_f * nf_u;
+                    wk.face_trac[sf] = nf_u * dot(t_raw, nf_u);
+                } else {
+                    const double d_mag = cache.face_d_mag[sf];
+                    const Vec3& d_unit = cache.face_d_unit[sf];
+                    const Vec3 rc_diff = (cache.face_bc_val[sf] - u_curr[sp]) / d_mag - wk.grad_u[sp] * d_unit;
+                    const Mat3 k_f = face_stiffness_tensor(nf_u, ke, mu);
+                    wk.face_trac[sf] = wk.stress[sp] * nf_u + (k_f * rc_diff) * alpha_rc;
+                }
             }
+        } catch (...) {
+            fail_ft.store(true, std::memory_order_relaxed);
         }
     }
+    if (fail_ft.load()) throw std::runtime_error("evaluate_solid_residual face_trac failed");
 
-    wk.res.assign(static_cast<size_t>(nc), Vec3{});
+    wk.res.resize(static_cast<size_t>(nc));
     const bool newmark = (cfg.transient_mode == SOLID_TRANSIENT_NEWMARK_BETA && cfg.dt > 0.0);
     constexpr double kBetaNm = 0.25;
+    std::atomic<bool> fail_r{false};
+    #pragma omp parallel for schedule(static) if (nc > 512)
     for (int64_t c = 0; c < nc; ++c) {
-        const size_t sc = static_cast<size_t>(c);
-        Vec3 rc{};
-        int64_t b = 0, e = 0;
-        mesh.cell_faces.row_bounds(c, b, e);
-        for (int64_t k = b; k < e; ++k) {
-            const size_t sk = static_cast<size_t>(k);
-            const int64_t f = mesh.cell_faces.faces[sk];
-            const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
-            rc += wk.face_trac[static_cast<size_t>(f)] * (sgn * mesh.faces.area_mag[static_cast<size_t>(f)]);
+        if (fail_r.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sc = static_cast<size_t>(c);
+            Vec3 rc{};
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                rc += wk.face_trac[static_cast<size_t>(f)] * (sgn * mesh.faces.area_mag[static_cast<size_t>(f)]);
+            }
+            if (newmark) {
+                const double dt = cfg.dt;
+                const Vec3 a_new = (u_curr[sc] - u_old[sc] - v_old[sc] * dt) / (kBetaNm * dt * dt)
+                                 - a_old[sc] * ((1.0 - 2.0 * kBetaNm) / (2.0 * kBetaNm));
+                rc -= a_new * (mat.rho * mesh.volume[sc]);
+            }
+            wk.res[sc] = rc;
+        } catch (...) {
+            fail_r.store(true, std::memory_order_relaxed);
         }
-        if (newmark) {
-            const double dt = cfg.dt;
-            const Vec3 a_new = (u_curr[sc] - u_old[sc] - v_old[sc] * dt) / (kBetaNm * dt * dt)
-                             - a_old[sc] * ((1.0 - 2.0 * kBetaNm) / (2.0 * kBetaNm));
-            rc -= a_new * (mat.rho * mesh.volume[sc]);
-        }
-        wk.res[sc] = rc;
     }
+    if (fail_r.load()) throw std::runtime_error("evaluate_solid_residual cell sum failed");
     return min_j;
+}
+
+// Matrix-free exact analytical directional tangent operator: out = -dR(u_base)[dv].
+inline void apply_solid_tangent_op(
+    const FvmMeshLayout& mesh,
+    const SolidWlsCache& cache,
+    const SolidMaterial& mat,
+    const SolverSolidConfigC& cfg,
+    const SolidTangentBase& tbase,
+    const std::vector<Vec3>& dv,
+    SolidResidualWork& wk,
+    std::vector<Vec3>& out,
+    int max_fp_lin = 30
+) {
+    const int64_t nc = mesh.n_cells;
+    const int64_t nf = mesh.n_faces;
+    const bool finite_strain = (cfg.material_model != SOLID_MAT_LINEAR_ELASTIC);
+    const double alpha_rc = (cfg.rhie_chow_alpha >= 0.0) ? cfg.rhie_chow_alpha : 0.5;
+    const double ke = mat.ke();
+    const double mu = mat.mu();
+
+    wk.face_u.resize(static_cast<size_t>(nf));
+    std::atomic<bool> fail_fu{false};
+    #pragma omp parallel for schedule(static) if (nf > 2048)
+    for (int64_t f = 0; f < nf; ++f) {
+        if (fail_fu.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sf = static_cast<size_t>(f);
+            const int64_t p = mesh.faces.owner[sf];
+            const int64_t n = mesh.faces.neighbor[sf];
+            if (n >= 0) {
+                const double bw = mesh.faces.beta[sf];
+                wk.face_u[sf] = dv[static_cast<size_t>(p)] * (1.0 - bw) + dv[static_cast<size_t>(n)] * bw;
+            } else if (cache.face_bc_type[sf] == 1) {
+                wk.face_u[sf] = {0.0, 0.0, 0.0};
+            } else if (cache.face_bc_type[sf] == 2) {
+                const Vec3& dp = dv[static_cast<size_t>(p)];
+                wk.face_u[sf] = dp - cache.face_normal[sf] * dot(dp, cache.face_normal[sf]);
+            } else {
+                wk.face_u[sf] = dv[static_cast<size_t>(p)];
+            }
+        } catch (...) {
+            fail_fu.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (fail_fu.load()) throw std::runtime_error("apply_solid_tangent_op face_u failed");
+
+    compute_solid_grad_u(mesh, cache, dv, wk.face_u, wk.grad_u);
+    wk.stress.resize(static_cast<size_t>(nc));
+
+    const int64_t n_nf = static_cast<int64_t>(cache.bnd_neumann_faces.size());
+    if (n_nf > 0 && max_fp_lin > 0) {
+        const double dv_inf = solid_max_abs_vec3(dv);
+        const double tol_fp = 1e-14 * std::max(dv_inf, 1e-15);
+        constexpr int64_t kBlk = 512;
+        const int64_t nblk = (n_nf + kBlk - 1) / kBlk;
+        std::vector<double> blk_max(static_cast<size_t>(nblk), 0.0);
+
+        for (int pass = 0; pass < max_fp_lin; ++pass) {
+            const int64_t m = static_cast<int64_t>(cache.bnd_neumann_cells.size());
+            std::atomic<bool> fail_bs{false};
+            #pragma omp parallel for schedule(static) if (m > 512)
+            for (int64_t i = 0; i < m; ++i) {
+                if (fail_bs.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t sc = static_cast<size_t>(cache.bnd_neumann_cells[static_cast<size_t>(i)]);
+                    if (finite_strain) {
+                        const Mat3 empty_m{};
+                        wk.stress[sc] = compute_pk1_tangent(
+                            tbase.F[sc],
+                            (cfg.material_model == SOLID_MAT_NEO_HOOKEAN) ? tbase.G_inv_t[sc] : empty_m,
+                            (cfg.material_model == SOLID_MAT_NEO_HOOKEAN) ? tbase.ln_j[sc] : 0.0,
+                            (cfg.material_model == SOLID_MAT_SVK) ? tbase.S_svk[sc] : empty_m,
+                            wk.grad_u[sc], mat, cfg.material_model
+                        );
+                    } else {
+                        const Mat3 deps = wk.grad_u[sc].sym();
+                        wk.stress[sc] = deps * (2.0 * mu) + Mat3::identity() * (mat.lambda() * deps.trace());
+                    }
+                } catch (...) {
+                    fail_bs.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (fail_bs.load()) throw std::runtime_error("apply_solid_tangent_op bnd stress failed");
+
+            std::atomic<bool> fail_bu{false};
+            #pragma omp parallel for schedule(static) if (nblk > 4)
+            for (int64_t bi = 0; bi < nblk; ++bi) {
+                if (fail_bu.load(std::memory_order_relaxed)) continue;
+                try {
+                    const int64_t i0 = bi * kBlk;
+                    const int64_t i1 = std::min(n_nf, i0 + kBlk);
+                    double mx = 0.0;
+                    for (int64_t idx = i0; idx < i1; ++idx) {
+                        const size_t sidx = static_cast<size_t>(idx);
+                        const int64_t f = cache.bnd_neumann_faces[sidx];
+                        const size_t sf = static_cast<size_t>(f);
+                        const int64_t p = mesh.faces.owner[sf];
+                        const size_t sp = static_cast<size_t>(p);
+                        const Vec3& nf_u = cache.face_normal[sf];
+                        const Vec3 dx = mesh.fcenter(f) - mesh.cell(p);
+                        const double dn = cache.face_dn_eff[sf];
+                        const double rel = cache.face_neumann_relax[sf];
+                        const Vec3 dt_p = wk.stress[sp] * nf_u;
+                        const Vec3 target = dv[sp] + wk.grad_u[sp] * dx - (tbase.face_kp_inv[sidx] * dt_p) * dn;
+                        const Vec3 upd = wk.face_u[sf] * (1.0 - rel) + target * rel;
+                        mx = std::max(mx, norm(upd - wk.face_u[sf]));
+                        wk.face_u[sf] = upd;
+                    }
+                    blk_max[static_cast<size_t>(bi)] = mx;
+                } catch (...) {
+                    fail_bu.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (fail_bu.load()) throw std::runtime_error("apply_solid_tangent_op bnd update failed");
+            double max_dfu = 0.0;
+            for (double bm : blk_max) max_dfu = std::max(max_dfu, bm);
+            compute_solid_grad_u_subset(cache.bnd_neumann_cells, mesh, cache, dv, wk.face_u, wk.grad_u);
+            if (max_dfu < tol_fp) break;
+        }
+    }
+
+    std::atomic<bool> fail_st{false};
+    #pragma omp parallel for schedule(static) if (nc > 512)
+    for (int64_t c = 0; c < nc; ++c) {
+        if (fail_st.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sc = static_cast<size_t>(c);
+            if (finite_strain) {
+                const Mat3 empty_m{};
+                wk.stress[sc] = compute_pk1_tangent(
+                    tbase.F[sc],
+                    (cfg.material_model == SOLID_MAT_NEO_HOOKEAN) ? tbase.G_inv_t[sc] : empty_m,
+                    (cfg.material_model == SOLID_MAT_NEO_HOOKEAN) ? tbase.ln_j[sc] : 0.0,
+                    (cfg.material_model == SOLID_MAT_SVK) ? tbase.S_svk[sc] : empty_m,
+                    wk.grad_u[sc], mat, cfg.material_model
+                );
+            } else {
+                const Mat3 deps = wk.grad_u[sc].sym();
+                wk.stress[sc] = deps * (2.0 * mu) + Mat3::identity() * (mat.lambda() * deps.trace());
+            }
+        } catch (...) {
+            fail_st.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (fail_st.load()) throw std::runtime_error("apply_solid_tangent_op stress failed");
+
+    wk.face_trac.resize(static_cast<size_t>(nf));
+    std::atomic<bool> fail_ft{false};
+    #pragma omp parallel for schedule(static) if (nf > 2048)
+    for (int64_t f = 0; f < nf; ++f) {
+        if (fail_ft.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sf = static_cast<size_t>(f);
+            const int64_t p = mesh.faces.owner[sf];
+            const int64_t n = mesh.faces.neighbor[sf];
+            const size_t sp = static_cast<size_t>(p);
+            const Vec3& nf_u = cache.face_normal[sf];
+
+            if (n >= 0) {
+                const size_t sn = static_cast<size_t>(n);
+                const double bw = mesh.faces.beta[sf];
+                const double gw = 1.0 - bw;
+                const Mat3 dsig_f = wk.stress[sp] * gw + wk.stress[sn] * bw;
+                const Mat3 dgrad_f = wk.grad_u[sp] * gw + wk.grad_u[sn] * bw;
+                const double dm = cache.face_d_mag[sf];
+                const Vec3& d_unit = cache.face_d_unit[sf];
+                const Vec3 rc = (dv[sn] - dv[sp]) / dm - dgrad_f * d_unit;
+                const Mat3 nn = Mat3::outer(nf_u, nf_u);
+                const Mat3 k_rc = nn * ke + (Mat3::identity() - nn) * (mu * cache.face_tang_scale[sf]);
+                wk.face_trac[sf] = dsig_f * nf_u + (k_rc * rc) * alpha_rc;
+            } else {
+                const int32_t bct = cache.face_bc_type[sf];
+                if (bct == 0 || bct == 3 || bct == 4) {
+                    wk.face_trac[sf] = {0.0, 0.0, 0.0};
+                } else if (bct == 2) {
+                    const Mat3& r_h = tbase.face_householder[sf];
+                    const Mat3 dsig_f = 0.5 * (wk.stress[sp] + r_h * wk.stress[sp] * r_h);
+                    const Vec3 t_raw = dsig_f * nf_u;
+                    wk.face_trac[sf] = nf_u * dot(t_raw, nf_u);
+                } else {
+                    const double dm = cache.face_d_mag[sf];
+                    const Vec3& d_unit = cache.face_d_unit[sf];
+                    const Vec3 rc = dv[sp] * (-1.0 / dm) - wk.grad_u[sp] * d_unit;
+                    const Mat3 k_f = face_stiffness_tensor(nf_u, ke, mu);
+                    wk.face_trac[sf] = wk.stress[sp] * nf_u + (k_f * rc) * alpha_rc;
+                }
+            }
+        } catch (...) {
+            fail_ft.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (fail_ft.load()) throw std::runtime_error("apply_solid_tangent_op face_trac failed");
+
+    out.resize(static_cast<size_t>(nc));
+    const bool newmark = (cfg.transient_mode == SOLID_TRANSIENT_NEWMARK_BETA && cfg.dt > 0.0);
+    const double mass_coeff = newmark ? (mat.rho / (0.25 * cfg.dt * cfg.dt)) : 0.0;
+    std::atomic<bool> fail_o{false};
+    #pragma omp parallel for schedule(static) if (nc > 512)
+    for (int64_t c = 0; c < nc; ++c) {
+        if (fail_o.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sc = static_cast<size_t>(c);
+            Vec3 rc{};
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                rc += wk.face_trac[static_cast<size_t>(f)] * (sgn * mesh.faces.area_mag[static_cast<size_t>(f)]);
+            }
+            if (newmark) {
+                rc -= dv[sc] * (mass_coeff * mesh.volume[sc]);
+            }
+            out[sc] = -rc;
+        } catch (...) {
+            fail_o.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (fail_o.load()) throw std::runtime_error("apply_solid_tangent_op cell sum failed");
+}
+
+// Compact OpenMP-safe exception-catching parallel-for helper (Rule 5).
+template <typename BodyFn>
+inline void solid_omp_for(int64_t n, int64_t threshold, const char* label, BodyFn&& body) {
+    if (n <= 0) return;
+    std::atomic<bool> failed{false};
+    #pragma omp parallel for schedule(static) if (n > threshold)
+    for (int64_t i = 0; i < n; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            body(i);
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) {
+        throw std::runtime_error(label);
+    }
+}
+
+// Exact 9x9 cell-local Neumann traction elimination (OpenFOAM tractionDisplacement form).
+// Eliminates the diverging Neumann boundary fixed-point loop (spectral radius > 1 on 1-cell ribs)
+// using anisotropic face stiffness K_p = ke*(n x n) + mu_b*(I - n x n) with conditioning ladder.
+struct SolidNeumannEliminator {
+    std::vector<int32_t> cell_nidx;
+    std::vector<std::array<double, 81>> cell_ainv;
+    std::vector<double> face_mub;
+
+    static Vec3 kinv_apply(const Vec3& n_u, double mub, double ke, const Vec3& v) noexcept {
+        const double vn = dot(n_u, v);
+        return (v - n_u * vn) * (1.0 / mub) + n_u * (vn / ke);
+    }
+
+    static Mat3 apply_ainv(const std::array<double, 81>& inv, const Mat3& b) noexcept {
+        const double bv[9] = {
+            b(0, 0), b(0, 1), b(0, 2),
+            b(1, 0), b(1, 1), b(1, 2),
+            b(2, 0), b(2, 1), b(2, 2)
+        };
+        Mat3 out = Mat3::zero();
+        for (int r = 0; r < 3; ++r) {
+            for (int q = 0; q < 3; ++q) {
+                const size_t row_off = static_cast<size_t>(3 * r + q) * 9;
+                double s = 0.0;
+                for (int j = 0; j < 9; ++j) s += inv[row_off + static_cast<size_t>(j)] * bv[j];
+                out(r, q) = s;
+            }
+        }
+        return out;
+    }
+
+    void build(const FvmMeshLayout& mesh, const SolidWlsCache& cache, const SolidMaterial& mat) {
+        const int64_t nc = mesh.n_cells;
+        const int64_t nf = mesh.n_faces;
+        const double ke = mat.ke();
+        const double mu = mat.mu();
+        const double lam = mat.lambda();
+        const double mub_ladder[4] = {mu, std::sqrt(mu * ke), 0.5 * (mu + ke), ke};
+
+        const int64_t n_nc = static_cast<int64_t>(cache.bnd_neumann_cells.size());
+        cell_nidx.assign(static_cast<size_t>(nc), -1);
+        for (int64_t i = 0; i < n_nc; ++i) {
+            cell_nidx[static_cast<size_t>(cache.bnd_neumann_cells[static_cast<size_t>(i)])] =
+                static_cast<int32_t>(i);
+        }
+        cell_ainv.assign(static_cast<size_t>(n_nc), {});
+        face_mub.assign(static_cast<size_t>(nf), mu);
+
+        solid_omp_for(n_nc, 512, "SolidNeumannEliminator build failed", [&](int64_t ic) {
+            const int64_t c = cache.bnd_neumann_cells[static_cast<size_t>(ic)];
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            auto& out = cell_ainv[static_cast<size_t>(ic)];
+            bool solved = false;
+            for (int lvl = 0; lvl < 4; ++lvl) {
+                const double mub = mub_ladder[lvl];
+                double a[9][9] = {};
+                for (int r = 0; r < 9; ++r) a[r][r] = 1.0;
+                for (int64_t k = b; k < e; ++k) {
+                    const size_t sk = static_cast<size_t>(k);
+                    const size_t sf = static_cast<size_t>(mesh.cell_faces.faces[sk]);
+                    if (mesh.faces.neighbor[sf] >= 0) continue;
+                    const int32_t bct = cache.face_bc_type[sf];
+                    if (bct != 0 && bct != 3) continue;
+                    const Vec3& nfu = cache.face_normal[sf];
+                    const Vec3& wv = cache.w_vec[sk];
+                    const double dn = cache.face_dn_eff[sf];
+                    const double w3[3] = {wv.x, wv.y, wv.z};
+                    for (int r = 0; r < 3; ++r) {
+                        for (int q = 0; q < 3; ++q) {
+                            Mat3 E = Mat3::zero();
+                            E(r, q) = 1.0;
+                            const Mat3 se = E.sym() * (2.0 * mu) + Mat3::identity() * (lam * E.trace());
+                            const Vec3 du = (E * nfu - kinv_apply(nfu, mub, ke, se * nfu)) * dn;
+                            const double dv[3] = {du.x, du.y, du.z};
+                            const int col_idx = 3 * r + q;
+                            for (int rr = 0; rr < 3; ++rr) {
+                                for (int cc = 0; cc < 3; ++cc) {
+                                    a[3 * rr + cc][col_idx] -= dv[rr] * w3[cc];
+                                }
+                            }
+                        }
+                    }
+                }
+                double inv[9][9] = {};
+                for (int r = 0; r < 9; ++r) inv[r][r] = 1.0;
+                bool ok = true;
+                for (int cl = 0; cl < 9; ++cl) {
+                    int piv = cl;
+                    double best = std::abs(a[cl][cl]);
+                    for (int r = cl + 1; r < 9; ++r) {
+                        const double av = std::abs(a[r][cl]);
+                        if (av > best) { best = av; piv = r; }
+                    }
+                    if (best < 1e-10) { ok = false; break; }
+                    if (piv != cl) {
+                        for (int j = 0; j < 9; ++j) {
+                            std::swap(a[cl][j], a[piv][j]);
+                            std::swap(inv[cl][j], inv[piv][j]);
+                        }
+                    }
+                    const double ip = 1.0 / a[cl][cl];
+                    for (int j = 0; j < 9; ++j) { a[cl][j] *= ip; inv[cl][j] *= ip; }
+                    for (int r = 0; r < 9; ++r) {
+                        if (r == cl) continue;
+                        const double fac = a[r][cl];
+                        for (int j = 0; j < 9; ++j) {
+                            a[r][j] -= fac * a[cl][j];
+                            inv[r][j] -= fac * inv[cl][j];
+                        }
+                    }
+                }
+                double an2 = 0.0;
+                if (ok) {
+                    for (int r = 0; r < 9; ++r)
+                        for (int j = 0; j < 9; ++j) an2 += inv[r][j] * inv[r][j];
+                }
+                if (ok && (std::sqrt(an2) < 40.0 || lvl == 3)) {
+                    for (int r = 0; r < 9; ++r)
+                        for (int j = 0; j < 9; ++j) out[static_cast<size_t>(r * 9 + j)] = inv[r][j];
+                    for (int64_t k2 = b; k2 < e; ++k2) {
+                        const size_t sf = static_cast<size_t>(mesh.cell_faces.faces[static_cast<size_t>(k2)]);
+                        if (mesh.faces.neighbor[sf] < 0) face_mub[sf] = mub;
+                    }
+                    solved = true;
+                    break;
+                }
+            }
+            if (!solved) {
+                for (int r = 0; r < 9; ++r)
+                    for (int j = 0; j < 9; ++j) out[static_cast<size_t>(r * 9 + j)] = (r == j) ? 1.0 : 0.0;
+            }
+        });
+    }
+
+    // Evaluate FVM residual (inc_bc=true) or linearized directional action (inc_bc=false).
+    // For finite-strain residuals (finite_strain && tbase==nullptr), refines Neumann cells locally
+    // with linear A_c^{-1} defect correction; for tangents (tbase!=nullptr), applies compute_pk1_tangent.
+    void eval_operator(
+        const FvmMeshLayout& mesh,
+        const SolidWlsCache& cache,
+        const SolidMaterial& mat,
+        const SolverSolidConfigC& cfg,
+        const std::vector<double>& cell_dT,
+        const std::vector<Vec3>& d,
+        const std::vector<Vec3>& u_old,
+        const std::vector<Vec3>& v_old,
+        const std::vector<Vec3>& a_old,
+        bool inc_bc,
+        bool finite_strain,
+        const SolidTangentBase* tbase,
+        SolidResidualWork& wk,
+        double* min_det_f_out = nullptr
+    ) const {
+        const int64_t nc = mesh.n_cells;
+        const int64_t nf = mesh.n_faces;
+        const size_t snc = static_cast<size_t>(nc);
+        const size_t snf = static_cast<size_t>(nf);
+        const double ke = mat.ke();
+        const double mu = mat.mu();
+        const double beta_t = mat.beta_T();
+        const double alpha_rc = (cfg.rhie_chow_alpha >= 0.0) ? cfg.rhie_chow_alpha : 0.5;
+        const bool newmark = (cfg.transient_mode == SOLID_TRANSIENT_NEWMARK_BETA && cfg.dt > 0.0);
+        constexpr double kBetaNm = 0.25;
+
+        wk.grad_u.resize(snc);
+        wk.stress.resize(snc);
+        wk.face_trac.resize(snf);
+        wk.res.resize(snc);
+
+        const bool use_nl_res = finite_strain && (tbase == nullptr);
+        const bool use_nl_tan = finite_strain && (tbase != nullptr);
+
+        solid_omp_for(nc, 512, "SolidNeumannEliminator grad failed", [&](int64_t c) {
+            const size_t sc = static_cast<size_t>(c);
+            const Vec3 up = d[sc];
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            Mat3 gb = Mat3::zero();
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const size_t sf = static_cast<size_t>(mesh.cell_faces.faces[sk]);
+                const int64_t p = mesh.faces.owner[sf];
+                const int64_t n = mesh.faces.neighbor[sf];
+                const int64_t nb = (p == c) ? n : p;
+                Vec3 du{};
+                if (nb >= 0) {
+                    du = d[static_cast<size_t>(nb)] - up;
+                } else {
+                    const int32_t bct = cache.face_bc_type[sf];
+                    if (bct == 4) continue;
+                    if (bct == 2) {
+                        const Vec3& nfu = cache.face_normal[sf];
+                        du = nfu * (-2.0 * dot(up, nfu));
+                    } else if (bct == 1) {
+                        du = (inc_bc ? cache.face_bc_val[sf] : Vec3{}) - up;
+                    } else if (inc_bc) {
+                        const Vec3& nfu = cache.face_normal[sf];
+                        const Vec3 t_bc = (bct == 3)
+                            ? (nfu * (-cache.face_bc_val[sf].x))
+                            : cache.face_bc_val[sf];
+                        const Vec3 t_eff = finite_strain ? t_bc : (t_bc + nfu * (beta_t * cell_dT[sc]));
+                        du = kinv_apply(nfu, face_mub[sf], ke, t_eff) * cache.face_dn_eff[sf];
+                    }
+                }
+                gb += Mat3::outer(du, cache.w_vec[sk]);
+            }
+
+            const int32_t ni = cell_nidx[sc];
+            Mat3 gc = (ni >= 0) ? apply_ainv(cell_ainv[static_cast<size_t>(ni)], gb) : gb;
+
+            if (use_nl_res && ni >= 0) {
+                const auto& inv = cell_ainv[static_cast<size_t>(ni)];
+                double prev_step = 1e30;
+                for (int pass = 0; pass < 12; ++pass) {
+                    const Mat3 p_cur = compute_pk1_stress(Mat3::identity() + gc, mat, cfg.material_model);
+                    const Mat3 c_cur = compute_thermo_elastic_stress(gc, mat, 0.0);
+                    const Mat3 diff_s = c_cur - p_cur;
+                    Mat3 g_rhs = gb;
+                    for (int64_t k = b; k < e; ++k) {
+                        const size_t sk = static_cast<size_t>(k);
+                        const size_t sf = static_cast<size_t>(mesh.cell_faces.faces[sk]);
+                        if (mesh.faces.neighbor[sf] >= 0) continue;
+                        const int32_t bct = cache.face_bc_type[sf];
+                        if (bct != 0 && bct != 3) continue;
+                        const Vec3& nfu = cache.face_normal[sf];
+                        const Vec3 du_corr = kinv_apply(nfu, face_mub[sf], ke, diff_s * nfu) * cache.face_dn_eff[sf];
+                        g_rhs += Mat3::outer(du_corr, cache.w_vec[sk]);
+                    }
+                    const Mat3 g_next = apply_ainv(inv, g_rhs);
+                    const double dn_g = (g_next - gc).frob_norm();
+                    if (!std::isfinite(dn_g) || g_next.frob_norm() > 10.0) break;
+                    const double relax = (dn_g > prev_step) ? 0.5 : 1.0;
+                    gc = gc * (1.0 - relax) + g_next * relax;
+                    prev_step = dn_g;
+                    if (dn_g <= 1e-13 * std::max(gc.frob_norm(), 1.0)) break;
+                }
+            }
+            wk.grad_u[sc] = gc;
+
+            if (use_nl_tan) {
+                wk.stress[sc] = compute_pk1_tangent(
+                    tbase->F[sc], tbase->G_inv_t[sc], tbase->ln_j[sc], tbase->S_svk[sc],
+                    gc, mat, cfg.material_model
+                );
+            } else if (use_nl_res) {
+                wk.stress[sc] = compute_pk1_stress(Mat3::identity() + gc, mat, cfg.material_model);
+            } else {
+                const double dT_eff = inc_bc ? cell_dT[sc] : 0.0;
+                wk.stress[sc] = compute_thermo_elastic_stress(gc, mat, dT_eff);
+            }
+        });
+
+        if (min_det_f_out) {
+            *min_det_f_out = use_nl_res ? solid_min_det_f(wk.grad_u) : 1.0;
+        }
+
+        solid_omp_for(nf, 2048, "SolidNeumannEliminator face_trac failed", [&](int64_t f) {
+            const size_t sf = static_cast<size_t>(f);
+            const int64_t p = mesh.faces.owner[sf];
+            const int64_t n = mesh.faces.neighbor[sf];
+            const size_t sp = static_cast<size_t>(p);
+            const Vec3& nfu = cache.face_normal[sf];
+
+            if (n >= 0) {
+                const size_t sn = static_cast<size_t>(n);
+                const double bw = std::clamp(mesh.faces.beta[sf], 0.0, 1.0);
+                const double gw = 1.0 - bw;
+                const Mat3 sig_f = wk.stress[sp] * gw + wk.stress[sn] * bw;
+                const Mat3 grad_f = wk.grad_u[sp] * gw + wk.grad_u[sn] * bw;
+                const Vec3 rc_diff = (d[sn] - d[sp]) * (1.0 / cache.face_d_mag[sf])
+                                   - grad_f * cache.face_d_unit[sf];
+                const Mat3 nn = Mat3::outer(nfu, nfu);
+                const Mat3 k_rc = nn * ke + (Mat3::identity() - nn) * (mu * cache.face_tang_scale[sf]);
+                wk.face_trac[sf] = sig_f * nfu + (k_rc * rc_diff) * alpha_rc;
+            } else {
+                const int32_t bct = cache.face_bc_type[sf];
+                if (bct == 4) {
+                    wk.face_trac[sf] = {0.0, 0.0, 0.0};
+                } else if (bct == 3) {
+                    wk.face_trac[sf] = inc_bc ? (nfu * (-cache.face_bc_val[sf].x)) : Vec3{};
+                } else if (bct == 0) {
+                    wk.face_trac[sf] = inc_bc ? cache.face_bc_val[sf] : Vec3{};
+                } else if (bct == 2) {
+                    const Mat3 r_h = (tbase && tbase->face_householder.size() == snf)
+                        ? tbase->face_householder[sf]
+                        : householder_reflection(nfu);
+                    const Mat3 sig_f = 0.5 * (wk.stress[sp] + r_h * wk.stress[sp] * r_h);
+                    const Vec3 t_raw = sig_f * nfu;
+                    wk.face_trac[sf] = nfu * dot(t_raw, nfu);
+                } else {
+                    const Vec3 bcv = inc_bc ? cache.face_bc_val[sf] : Vec3{};
+                    const Vec3 s = (bcv - d[sp]) * (1.0 / cache.face_dn_eff[sf]);
+                    const Mat3 gbf = wk.grad_u[sp] + Mat3::outer(s - wk.grad_u[sp] * nfu, nfu);
+                    Mat3 sig_b;
+                    if (use_nl_tan) {
+                        sig_b = compute_pk1_tangent(
+                            tbase->F[sp], tbase->G_inv_t[sp], tbase->ln_j[sp], tbase->S_svk[sp],
+                            gbf, mat, cfg.material_model
+                        );
+                    } else if (use_nl_res) {
+                        sig_b = compute_pk1_stress(Mat3::identity() + gbf, mat, cfg.material_model);
+                    } else {
+                        sig_b = compute_thermo_elastic_stress(gbf, mat, inc_bc ? cell_dT[sp] : 0.0);
+                    }
+                    wk.face_trac[sf] = sig_b * nfu;
+                }
+            }
+        });
+
+        solid_omp_for(nc, 512, "SolidNeumannEliminator cell sum failed", [&](int64_t c) {
+            const size_t sc = static_cast<size_t>(c);
+            Vec3 rc{};
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const size_t sf = static_cast<size_t>(mesh.cell_faces.faces[sk]);
+                if (mesh.faces.neighbor[sf] < 0 && cache.face_bc_type[sf] == 4) continue;
+                rc += wk.face_trac[sf] * (static_cast<double>(mesh.cell_faces.signs[sk]) * mesh.faces.area_mag[sf]);
+            }
+            if (newmark) {
+                const double dt = cfg.dt;
+                if (inc_bc) {
+                    const Vec3 a_new = (d[sc] - u_old[sc] - v_old[sc] * dt) / (kBetaNm * dt * dt)
+                                     - a_old[sc] * ((1.0 - 2.0 * kBetaNm) / (2.0 * kBetaNm));
+                    rc -= a_new * (mat.rho * mesh.volume[sc]);
+                } else {
+                    rc -= d[sc] * (mat.rho * mesh.volume[sc] / (kBetaNm * dt * dt));
+                }
+            }
+            wk.res[sc] = rc;
+        });
+    }
+};
+
+// Isotropic compact ke-Laplacian AMG preconditioner (DiffFormAMG + short FP64 PCG polish).
+// Running 2 PCG steps per FGMRES apply corrects FP32 coarse-grid drift cleanly while scaling
+// across OpenMP threads with zero coarse dense-LU bottleneck.
+struct SolidIsoAmgPrecond {
+    int64_t nc_ = 0;
+    std::vector<int> ptr_;
+    std::vector<int> col_;
+    std::vector<double> g_iso_;
+    std::vector<double> s_iso_;
+    linear::DiffFormAMG amg_;
+    mutable linear::DiffFormAMG::Workspace wk_amg_;
+    mutable std::vector<double> pb_, px_, pr_, pz_, pp_, pap_;
+
+    void build(
+        const FvmMeshLayout& mesh,
+        const SolidWlsCache& cache,
+        const SolidMaterial& mat,
+        const SolverSolidConfigC& cfg
+    ) {
+        nc_ = mesh.n_cells;
+        const size_t snc = static_cast<size_t>(nc_);
+        const double ke = mat.ke();
+        const bool newmark = (cfg.transient_mode == SOLID_TRANSIENT_NEWMARK_BETA && cfg.dt > 0.0);
+        constexpr double kBetaNm = 0.25;
+
+        std::vector<std::vector<int>> nbrs(snc);
+        solid_omp_for(nc_, 1024, "SolidIsoAmgPrecond adjacency failed", [&](int64_t c) {
+            const size_t sc = static_cast<size_t>(c);
+            auto& row = nbrs[sc];
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            row.reserve(static_cast<size_t>(std::max<int64_t>(0, e - b)));
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sf = static_cast<size_t>(mesh.cell_faces.faces[static_cast<size_t>(k)]);
+                const int64_t nb = mesh.faces.neighbor[sf];
+                if (nb < 0) continue;
+                row.push_back(static_cast<int>((mesh.faces.owner[sf] == c) ? nb : mesh.faces.owner[sf]));
+            }
+            std::sort(row.begin(), row.end());
+            row.erase(std::unique(row.begin(), row.end()), row.end());
+        });
+
+        ptr_.assign(snc + 1, 0);
+        for (int64_t c = 0; c < nc_; ++c) {
+            ptr_[static_cast<size_t>(c) + 1] =
+                ptr_[static_cast<size_t>(c)] + static_cast<int>(nbrs[static_cast<size_t>(c)].size());
+        }
+        col_.resize(static_cast<size_t>(ptr_[snc]));
+        g_iso_.assign(col_.size(), 0.0);
+        s_iso_.assign(snc, 0.0);
+
+        solid_omp_for(nc_, 1024, "SolidIsoAmgPrecond assembly failed", [&](int64_t c) {
+            const size_t sc = static_cast<size_t>(c);
+            const auto& row = nbrs[sc];
+            const int r0 = ptr_[sc];
+            const int r1 = ptr_[sc + 1];
+            std::copy(row.begin(), row.end(), col_.data() + r0);
+            int64_t b = 0, e = 0;
+            mesh.cell_faces.row_bounds(c, b, e);
+            for (int64_t k = b; k < e; ++k) {
+                const size_t sf = static_cast<size_t>(mesh.cell_faces.faces[static_cast<size_t>(k)]);
+                const int64_t nb = mesh.faces.neighbor[sf];
+                const double am = mesh.faces.area_mag[sf];
+                if (nb >= 0) {
+                    const int other = static_cast<int>((mesh.faces.owner[sf] == c) ? nb : mesh.faces.owner[sf]);
+                    const int* it = std::lower_bound(col_.data() + r0, col_.data() + r1, other);
+                    const double nd = std::max(
+                        dot(cache.face_normal[sf], cache.face_d_unit[sf]) * cache.face_d_mag[sf],
+                        0.05 * cache.face_d_mag[sf]
+                    );
+                    g_iso_[static_cast<size_t>(it - col_.data())] += ke * (am / nd);
+                } else if (cache.face_bc_type[sf] == 1) {
+                    s_iso_[sc] += ke * (am / cache.face_dn_eff[sf]);
+                }
+            }
+            if (newmark) {
+                s_iso_[sc] += mat.rho * mesh.volume[sc] / (kBetaNm * cfg.dt * cfg.dt);
+            }
+        });
+
+        amg_ = linear::DiffFormAMG(static_cast<int>(nc_), ptr_, col_, g_iso_, s_iso_);
+        amg_.prepare_workspace(wk_amg_);
+        pb_.resize(snc);
+        px_.resize(snc);
+        pr_.resize(snc);
+        pz_.resize(snc);
+        pp_.resize(snc);
+        pap_.resize(snc);
+    }
+
+    void mul_iso(const std::vector<double>& x, std::vector<double>& y) const {
+        solid_omp_for(nc_, 1024, "SolidIsoAmgPrecond spmv failed", [&](int64_t i) {
+            const size_t si = static_cast<size_t>(i);
+            double s = s_iso_[si] * x[si];
+            for (int k = ptr_[si]; k < ptr_[si + 1]; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                s += g_iso_[sk] * (x[si] - x[static_cast<size_t>(col_[sk])]);
+            }
+            y[si] = s;
+        });
+    }
+
+    void apply(const std::vector<Vec3>& rhs, std::vector<Vec3>& sol, int max_pcg = 2, double tol_pcg = 0.05) const {
+        const int64_t n = nc_;
+        sol.assign(static_cast<size_t>(n), Vec3{});
+        auto ddot = [&](const std::vector<double>& a, const std::vector<double>& b) -> double {
+            return deterministic_tree_reduce(n, [&](int64_t i) -> double {
+                const size_t si = static_cast<size_t>(i);
+                return a[si] * b[si];
+            });
+        };
+        for (int d = 0; d < 3; ++d) {
+            solid_omp_for(n, 2048, "SolidIsoAmgPrecond pack failed", [&](int64_t c) {
+                const size_t sc = static_cast<size_t>(c);
+                pb_[sc] = vec3_comp(rhs[sc], d);
+                px_[sc] = 0.0;
+                pr_[sc] = pb_[sc];
+            });
+            const double bn = std::sqrt(ddot(pb_, pb_));
+            if (!(bn > 0.0) || !std::isfinite(bn)) continue;
+            amg_.apply_fp32_into(pr_, pz_, wk_amg_);
+            std::copy(pz_.begin(), pz_.end(), pp_.begin());
+            double rz = ddot(pr_, pz_);
+            if (!std::isfinite(rz) || rz <= 0.0) continue;
+            for (int it = 1; it <= max_pcg; ++it) {
+                mul_iso(pp_, pap_);
+                const double p_ap = ddot(pp_, pap_);
+                if (!(p_ap > 0.0) || !std::isfinite(p_ap)) break;
+                const double al = rz / p_ap;
+                solid_omp_for(n, 2048, "SolidIsoAmgPrecond axpy failed", [&](int64_t i) {
+                    const size_t si = static_cast<size_t>(i);
+                    px_[si] += al * pp_[si];
+                    pr_[si] -= al * pap_[si];
+                });
+                if (it == max_pcg || std::sqrt(ddot(pr_, pr_)) / bn <= tol_pcg) break;
+                amg_.apply_fp32_into(pr_, pz_, wk_amg_);
+                const double rzn = ddot(pr_, pz_);
+                if (!std::isfinite(rzn) || rzn <= 0.0) break;
+                const double bt = rzn / rz;
+                solid_omp_for(n, 2048, "SolidIsoAmgPrecond dir failed", [&](int64_t i) {
+                    const size_t si = static_cast<size_t>(i);
+                    pp_[si] = pz_[si] + bt * pp_[si];
+                });
+                rz = rzn;
+            }
+            solid_omp_for(n, 2048, "SolidIsoAmgPrecond unpack failed", [&](int64_t c) {
+                const size_t sc = static_cast<size_t>(c);
+                vec3_comp(sol[sc], d) = px_[sc];
+            });
+        }
+    }
+};
+
+// Right-preconditioned FGMRES(m) over Vec3 fields with deterministic tree reductions.
+template <typename MatVecFn, typename PrecondFn>
+inline std::pair<bool, int32_t> solve_solid_fgmres(
+    int64_t nc,
+    const std::vector<Vec3>& b,
+    std::vector<Vec3>& x,
+    MatVecFn&& matvec,
+    PrecondFn&& precond,
+    double tol_rel,
+    int max_iters,
+    int restart = 40
+) {
+    const size_t snc = static_cast<size_t>(nc);
+    x.assign(snc, Vec3{});
+    const double b_norm = solid_vec3_l2(b);
+    if (!std::isfinite(b_norm) || b_norm <= 1e-30) {
+        return {b_norm <= 1e-30, 0};
+    }
+    const double target = tol_rel * b_norm;
+    const int m_cap = std::min(restart, std::max(1, max_iters));
+
+    std::vector<std::vector<Vec3>> V(static_cast<size_t>(m_cap + 1), std::vector<Vec3>(snc));
+    std::vector<std::vector<Vec3>> Z(static_cast<size_t>(m_cap), std::vector<Vec3>(snc));
+    std::vector<double> H(static_cast<size_t>(m_cap + 1) * static_cast<size_t>(m_cap), 0.0);
+    std::vector<double> g(static_cast<size_t>(m_cap + 1), 0.0);
+    std::vector<double> cs(static_cast<size_t>(m_cap), 0.0);
+    std::vector<double> sn(static_cast<size_t>(m_cap), 0.0);
+    std::vector<Vec3> w(snc), ax(snc), r(b);
+    auto h_at = [&](int row, int col) -> double& {
+        return H[static_cast<size_t>(row) * static_cast<size_t>(m_cap) + static_cast<size_t>(col)];
+    };
+
+    double rnorm = b_norm;
+    int total_iters = 0;
+    bool converged = false;
+
+    while (total_iters < max_iters) {
+        const int m = std::min(m_cap, max_iters - total_iters);
+        std::fill(H.begin(), H.end(), 0.0);
+        std::fill(g.begin(), g.end(), 0.0);
+        std::fill(cs.begin(), cs.end(), 0.0);
+        std::fill(sn.begin(), sn.end(), 0.0);
+
+        const double inv_rn = 1.0 / rnorm;
+        std::atomic<bool> fail_v0{false};
+        #pragma omp parallel for schedule(static) if (nc > 4096)
+        for (int64_t i = 0; i < nc; ++i) {
+            if (fail_v0.load(std::memory_order_relaxed)) continue;
+            try {
+                V[0][static_cast<size_t>(i)] = r[static_cast<size_t>(i)] * inv_rn;
+            } catch (...) {
+                fail_v0.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (fail_v0.load()) throw std::runtime_error("solve_solid_fgmres V0 failed");
+        g[0] = rnorm;
+
+        int k_done = 0;
+        for (int k = 0; k < m; ++k) {
+            precond(V[static_cast<size_t>(k)], Z[static_cast<size_t>(k)]);
+            matvec(Z[static_cast<size_t>(k)], w);
+
+            // MGS with Kahan-Parlett selective reorthogonalization ("twice is enough").
+            const double w_norm0 = solid_vec3_l2(w);
+            auto mgs_pass = [&]() {
+                for (int j = 0; j <= k; ++j) {
+                    const auto& vj = V[static_cast<size_t>(j)];
+                    const double hij = deterministic_tree_reduce(nc, [&](int64_t i) -> double {
+                        const size_t si = static_cast<size_t>(i);
+                        return dot(w[si], vj[si]);
+                    });
+                    h_at(j, k) += hij;
+                    std::atomic<bool> fail_ax{false};
+                    #pragma omp parallel for schedule(static) if (nc > 4096)
+                    for (int64_t i = 0; i < nc; ++i) {
+                        if (fail_ax.load(std::memory_order_relaxed)) continue;
+                        try {
+                            w[static_cast<size_t>(i)] -= vj[static_cast<size_t>(i)] * hij;
+                        } catch (...) {
+                            fail_ax.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                    if (fail_ax.load()) throw std::runtime_error("solve_solid_fgmres orthog failed");
+                }
+            };
+            mgs_pass();
+            double h_next = solid_vec3_l2(w);
+            if (h_next < 0.5 * w_norm0) {
+                mgs_pass();
+                h_next = solid_vec3_l2(w);
+            }
+            h_at(k + 1, k) = h_next;
+            if (!std::isfinite(h_next)) break;
+            if (h_next > 1e-300) {
+                const double inv_h = 1.0 / h_next;
+                auto& vk1 = V[static_cast<size_t>(k + 1)];
+                std::atomic<bool> fail_vn{false};
+                #pragma omp parallel for schedule(static) if (nc > 4096)
+                for (int64_t i = 0; i < nc; ++i) {
+                    if (fail_vn.load(std::memory_order_relaxed)) continue;
+                    try {
+                        vk1[static_cast<size_t>(i)] = w[static_cast<size_t>(i)] * inv_h;
+                    } catch (...) {
+                        fail_vn.store(true, std::memory_order_relaxed);
+                    }
+                }
+                if (fail_vn.load()) throw std::runtime_error("solve_solid_fgmres norm failed");
+            }
+
+            for (int j = 0; j < k; ++j) {
+                const double hj = h_at(j, k);
+                const double hj1 = h_at(j + 1, k);
+                h_at(j, k) = cs[static_cast<size_t>(j)] * hj + sn[static_cast<size_t>(j)] * hj1;
+                h_at(j + 1, k) = -sn[static_cast<size_t>(j)] * hj + cs[static_cast<size_t>(j)] * hj1;
+            }
+            const double hk = h_at(k, k);
+            const double hk1 = h_at(k + 1, k);
+            const double denom = std::hypot(hk, hk1);
+            if (denom < 1e-300) break;
+            cs[static_cast<size_t>(k)] = hk / denom;
+            sn[static_cast<size_t>(k)] = hk1 / denom;
+            h_at(k, k) = denom;
+            h_at(k + 1, k) = 0.0;
+            g[static_cast<size_t>(k + 1)] = -sn[static_cast<size_t>(k)] * g[static_cast<size_t>(k)];
+            g[static_cast<size_t>(k)] *= cs[static_cast<size_t>(k)];
+
+            k_done = k + 1;
+            ++total_iters;
+            if (std::abs(g[static_cast<size_t>(k + 1)]) <= target) break;
+        }
+
+        if (k_done == 0) break;
+        std::vector<double> y(static_cast<size_t>(k_done), 0.0);
+        for (int i = k_done - 1; i >= 0; --i) {
+            double s = g[static_cast<size_t>(i)];
+            for (int j = i + 1; j < k_done; ++j) {
+                s -= h_at(i, j) * y[static_cast<size_t>(j)];
+            }
+            const double diag = h_at(i, i);
+            y[static_cast<size_t>(i)] = (std::abs(diag) > 1e-300) ? (s / diag) : 0.0;
+        }
+
+        for (int j = 0; j < k_done; ++j) {
+            const double yj = y[static_cast<size_t>(j)];
+            const auto& zj = Z[static_cast<size_t>(j)];
+            std::atomic<bool> fail_upd{false};
+            #pragma omp parallel for schedule(static) if (nc > 4096)
+            for (int64_t i = 0; i < nc; ++i) {
+                if (fail_upd.load(std::memory_order_relaxed)) continue;
+                try {
+                    x[static_cast<size_t>(i)] += zj[static_cast<size_t>(i)] * yj;
+                } catch (...) {
+                    fail_upd.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (fail_upd.load()) throw std::runtime_error("solve_solid_fgmres x update failed");
+        }
+
+        matvec(x, ax);
+        std::atomic<bool> fail_res{false};
+        #pragma omp parallel for schedule(static) if (nc > 4096)
+        for (int64_t i = 0; i < nc; ++i) {
+            if (fail_res.load(std::memory_order_relaxed)) continue;
+            try {
+                r[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - ax[static_cast<size_t>(i)];
+            } catch (...) {
+                fail_res.store(true, std::memory_order_relaxed);
+            }
+        }
+        if (fail_res.load()) throw std::runtime_error("solve_solid_fgmres residual failed");
+        const double new_rnorm = solid_vec3_l2(r);
+        if (!std::isfinite(new_rnorm)) break;
+        if (new_rnorm <= target) {
+            converged = true;
+            break;
+        }
+        if (new_rnorm >= 0.999999 * rnorm) break;
+        rnorm = new_rnorm;
+    }
+    return {converged, total_iters};
 }
 
 inline SolidSolveStats solve_solid_fvm_system(
@@ -550,171 +1871,221 @@ inline SolidSolveStats solve_solid_fvm_system(
     std::vector<Mat3>& sigma_cauchy_out
 ) {
     SolidSolveStats stats;
-    const int nc = static_cast<int>(mesh.n_cells);
-    const int ndof = 3 * nc;
+    const int64_t nc = mesh.n_cells;
+    const int ndof = static_cast<int>(3 * nc);
     const std::vector<Vec3> u_old = u;
     const std::vector<Vec3> v_old = v;
     const std::vector<Vec3> a_old = a;
 
-    // Build 2-ring cell adjacency and greedy distance-2 graph coloring
-    std::vector<std::vector<int>> ring1(static_cast<size_t>(nc));
-    for (int c = 0; c < nc; ++c) {
-        int64_t b = 0, e = 0;
-        mesh.cell_faces.row_bounds(c, b, e);
-        auto& nb = ring1[static_cast<size_t>(c)];
-        nb.push_back(c);
-        for (int64_t k = b; k < e; ++k) {
-            const int64_t f = mesh.cell_faces.faces[static_cast<size_t>(k)];
-            const int64_t p = mesh.faces.owner[static_cast<size_t>(f)];
-            const int64_t q = mesh.faces.neighbor[static_cast<size_t>(f)];
-            const int64_t o = (p == c) ? q : p;
-            if (o >= 0) nb.push_back(static_cast<int>(o));
-        }
-        std::sort(nb.begin(), nb.end());
-        nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
-    }
-    std::vector<std::vector<int>> ring2(static_cast<size_t>(nc));
-    for (int c = 0; c < nc; ++c) {
-        auto& r2 = ring2[static_cast<size_t>(c)];
-        for (int n1 : ring1[static_cast<size_t>(c)]) {
-            for (int n2 : ring1[static_cast<size_t>(n1)]) r2.push_back(n2);
-        }
-        std::sort(r2.begin(), r2.end());
-        r2.erase(std::unique(r2.begin(), r2.end()), r2.end());
-    }
-
-    std::vector<int> color(static_cast<size_t>(nc), -1);
-    std::vector<int> forb;
-    int n_colors = 0;
-    for (int c = 0; c < nc; ++c) {
-        forb.clear();
-        for (int r : ring2[static_cast<size_t>(c)]) {
-            for (int other : ring2[static_cast<size_t>(r)]) {
-                if (other != c && color[static_cast<size_t>(other)] >= 0) {
-                    forb.push_back(color[static_cast<size_t>(other)]);
-                }
-            }
-        }
-        std::sort(forb.begin(), forb.end());
-        int cid = 0;
-        for (int fc : forb) {
-            if (fc == cid) ++cid;
-            else if (fc > cid) break;
-        }
-        color[static_cast<size_t>(c)] = cid;
-        n_colors = std::max(n_colors, cid + 1);
-    }
-
-    auto vec3_l2 = [](const std::vector<Vec3>& vec) {
-        double s = 0.0;
-        for (const auto& x : vec) s += norm2(x);
-        return std::sqrt(s);
-    };
-
-    SolidResidualWork wk;
-    double min_j = evaluate_solid_residual(mesh, cache, mat, cfg, cell_dT, u, u_old, v_old, a_old, wk);
-    const double r0 = vec3_l2(wk.res);
-    const double scale = (r0 > 1e-30) ? r0 : 1.0;
-    stats.min_det_F = min_j;
+    SolidTangentBase tbase;
+    tbase.prepare_static(cache, mat);
 
     const int max_newton = (cfg.max_newton_iters > 0) ? cfg.max_newton_iters : 25;
     const int max_lin = (cfg.max_linear_iters > 0) ? cfg.max_linear_iters : 1000;
     const double tol = (cfg.tol_rel > 0.0) ? cfg.tol_rel : 1e-10;
     const bool finite_strain = (cfg.material_model != SOLID_MAT_LINEAR_ELASTIC);
 
+    SolidResidualWork wk;
+    SolidNeumannEliminator ne_elim;
+    double min_j = 1.0;
+    if (ndof <= 240) {
+        min_j = evaluate_solid_residual(
+            mesh, cache, mat, cfg, cell_dT, u, u_old, v_old, a_old, wk, &tbase
+        );
+    } else {
+        ne_elim.build(mesh, cache, mat);
+        ne_elim.eval_operator(
+            mesh, cache, mat, cfg, cell_dT, u, u_old, v_old, a_old,
+            true, finite_strain, nullptr, wk, &min_j
+        );
+    }
+    const double r0 = solid_vec3_l2(wk.res);
+    const double scale = (r0 > 1e-30) ? r0 : 1.0;
+    stats.min_det_F = min_j;
+
     if (r0 <= 1e-13) {
         stats.converged = true;
         stats.rel_res = 0.0;
-    } else {
-        std::vector<std::pair<int, std::pair<int, double>>> trips;
-        SolidResidualWork wp, wm;
-        std::vector<Vec3> u_plus(static_cast<size_t>(nc)), u_minus(static_cast<size_t>(nc));
+    } else if (ndof <= 240) {
+        // Exact analytical dense Jacobian for small problems (zero coloring, zero FD noise).
+        SolidResidualWork wk_t;
+        std::vector<Vec3> e_vec(static_cast<size_t>(nc));
+        std::vector<Vec3> col_out(static_cast<size_t>(nc));
+        std::vector<double> mat_d(static_cast<size_t>(ndof) * static_cast<size_t>(ndof), 0.0);
+        std::vector<double> rhs(static_cast<size_t>(ndof), 0.0);
 
         for (int iter = 1; iter <= max_newton; ++iter) {
-            trips.clear();
-            const double eps = 1e-7;
-            for (int col = 0; col < n_colors; ++col) {
+            tbase.update_nonlinear_state(nc, wk.grad_u, mat, cfg.material_model);
+            std::fill(mat_d.begin(), mat_d.end(), 0.0);
+            for (int c = 0; c < static_cast<int>(nc); ++c) {
                 for (int dir = 0; dir < 3; ++dir) {
-                    u_plus = u;
-                    u_minus = u;
-                    for (int c = 0; c < nc; ++c) {
-                        if (color[static_cast<size_t>(c)] == col) {
-                            vec3_comp(u_plus[static_cast<size_t>(c)], dir) += eps;
-                            vec3_comp(u_minus[static_cast<size_t>(c)], dir) -= eps;
-                        }
-                    }
-                    evaluate_solid_residual(mesh, cache, mat, cfg, cell_dT, u_plus, u_old, v_old, a_old, wp);
-                    evaluate_solid_residual(mesh, cache, mat, cfg, cell_dT, u_minus, u_old, v_old, a_old, wm);
-
-                    const double inv_2eps = 0.5 / eps;
-                    for (int c = 0; c < nc; ++c) {
-                        if (color[static_cast<size_t>(c)] != col) continue;
-                        const int col_dof = 3 * c + dir;
-                        for (int r : ring2[static_cast<size_t>(c)]) {
-                            const Vec3 dr = (wp.res[static_cast<size_t>(r)] - wm.res[static_cast<size_t>(r)]) * (-inv_2eps);
-                            for (int d = 0; d < 3; ++d) {
-                                const double val = vec3_comp(dr, d);
-                                if (std::abs(val) > 0.0) {
-                                    trips.push_back({3 * r + d, {col_dof, val}});
-                                }
-                            }
-                        }
+                    std::fill(e_vec.begin(), e_vec.end(), Vec3{});
+                    vec3_comp(e_vec[static_cast<size_t>(c)], dir) = 1.0;
+                    apply_solid_tangent_op(mesh, cache, mat, cfg, tbase, e_vec, wk_t, col_out, 60);
+                    const int jcol = 3 * c + dir;
+                    for (int r = 0; r < static_cast<int>(nc); ++r) {
+                        const Vec3& rv = col_out[static_cast<size_t>(r)];
+                        mat_d[static_cast<size_t>(3 * r + 0) * ndof + jcol] = rv.x;
+                        mat_d[static_cast<size_t>(3 * r + 1) * ndof + jcol] = rv.y;
+                        mat_d[static_cast<size_t>(3 * r + 2) * ndof + jcol] = rv.z;
                     }
                 }
             }
-
-            const linear::CSR<double> j_mat = linear::build_csr_from_triplets(ndof, trips, ndof);
-            std::vector<double> rhs(static_cast<size_t>(ndof), 0.0);
-            for (int c = 0; c < nc; ++c) {
+            for (int c = 0; c < static_cast<int>(nc); ++c) {
                 rhs[static_cast<size_t>(3 * c + 0)] = wk.res[static_cast<size_t>(c)].x;
                 rhs[static_cast<size_t>(3 * c + 1)] = wk.res[static_cast<size_t>(c)].y;
                 rhs[static_cast<size_t>(3 * c + 2)] = wk.res[static_cast<size_t>(c)].z;
             }
-
-            std::vector<double> du_flat;
-            if (ndof <= 240) {
-                du_flat = linear::dense_solve(j_mat, rhs);
-                stats.linear_iters += 1;
-            } else {
-                auto rep = linear::solve_bicgstab(j_mat, rhs, nullptr, 1e-13, max_lin);
-                if (!rep.converged) {
-                    rep = linear::solve_pressure_system(j_mat, rhs, 1, 1e-12, max_lin);
+            // Partial-pivoting dense solve.
+            for (int k = 0; k < ndof; ++k) {
+                int piv = k;
+                double best = std::abs(mat_d[static_cast<size_t>(k) * ndof + k]);
+                for (int i = k + 1; i < ndof; ++i) {
+                    const double val = std::abs(mat_d[static_cast<size_t>(i) * ndof + k]);
+                    if (val > best) { best = val; piv = i; }
                 }
-                du_flat = std::move(rep.x);
-                stats.linear_iters += rep.iterations;
+                if (best < 1e-24) {
+                    mat_d[static_cast<size_t>(k) * ndof + k] += 1e-12;
+                } else if (piv != k) {
+                    for (int j = k; j < ndof; ++j) {
+                        std::swap(mat_d[static_cast<size_t>(k) * ndof + j], mat_d[static_cast<size_t>(piv) * ndof + j]);
+                    }
+                    std::swap(rhs[static_cast<size_t>(k)], rhs[static_cast<size_t>(piv)]);
+                }
+                const double inv_d = 1.0 / mat_d[static_cast<size_t>(k) * ndof + k];
+                for (int i = k + 1; i < ndof; ++i) {
+                    const double fac = mat_d[static_cast<size_t>(i) * ndof + k] * inv_d;
+                    for (int j = k + 1; j < ndof; ++j) {
+                        mat_d[static_cast<size_t>(i) * ndof + j] -= fac * mat_d[static_cast<size_t>(k) * ndof + j];
+                    }
+                    rhs[static_cast<size_t>(i)] -= fac * rhs[static_cast<size_t>(k)];
+                }
             }
+            std::vector<double> du_flat(static_cast<size_t>(ndof), 0.0);
+            for (int i = ndof - 1; i >= 0; --i) {
+                double s = rhs[static_cast<size_t>(i)];
+                for (int j = i + 1; j < ndof; ++j) {
+                    s -= mat_d[static_cast<size_t>(i) * ndof + j] * du_flat[static_cast<size_t>(j)];
+                }
+                du_flat[static_cast<size_t>(i)] = s / mat_d[static_cast<size_t>(i) * ndof + i];
+            }
+            stats.linear_iters += 1;
 
             double step = 1.0;
-            const double r_prev = vec3_l2(wk.res);
+            const double r_prev = solid_vec3_l2(wk.res);
             std::vector<Vec3> u_cand(static_cast<size_t>(nc));
             SolidResidualWork wk_cand;
             double cand_j = 1.0;
             double r_cand = r_prev;
-
             for (int ls = 0; ls < 12; ++ls) {
-                for (int c = 0; c < nc; ++c) {
-                    u_cand[static_cast<size_t>(c)] = u[static_cast<size_t>(c)] + Vec3{
-                        step * du_flat[static_cast<size_t>(3 * c + 0)],
-                        step * du_flat[static_cast<size_t>(3 * c + 1)],
-                        step * du_flat[static_cast<size_t>(3 * c + 2)]
+                for (int64_t c = 0; c < nc; ++c) {
+                    const size_t sc = static_cast<size_t>(c);
+                    u_cand[sc] = u[sc] + Vec3{
+                        step * du_flat[3 * sc + 0],
+                        step * du_flat[3 * sc + 1],
+                        step * du_flat[3 * sc + 2]
                     };
                 }
-                cand_j = evaluate_solid_residual(mesh, cache, mat, cfg, cell_dT, u_cand, u_old, v_old, a_old, wk_cand);
-                r_cand = vec3_l2(wk_cand.res);
+                cand_j = evaluate_solid_residual(
+                    mesh, cache, mat, cfg, cell_dT, u_cand, u_old, v_old, a_old, wk_cand, &tbase
+                );
+                r_cand = solid_vec3_l2(wk_cand.res);
                 if ((!finite_strain || cand_j > 0.0) && (r_cand < r_prev || r_cand <= 1e-12)) break;
                 step *= 0.5;
             }
-
             u = std::move(u_cand);
             wk = std::move(wk_cand);
             stats.newton_iters = iter;
             stats.rel_res = r_cand / scale;
             stats.min_det_F = cand_j;
-
             if ((stats.rel_res <= tol || r_cand <= 1e-12) && (!finite_strain || cand_j > 0.0)) {
                 stats.converged = true;
                 break;
             }
+        }
+    } else {
+        // Large 3D meshes: OpenMP 9x9 Neumann elimination + DiffFormAMG-PCG preconditioned FGMRES.
+        SolidIsoAmgPrecond precond;
+        precond.build(mesh, cache, mat, cfg);
+        SolidResidualWork wk_t;
+        std::vector<Vec3> du(static_cast<size_t>(nc));
+        std::vector<Vec3> u_cand(static_cast<size_t>(nc));
+        SolidResidualWork wk_cand;
+
+        const int outer_cap = finite_strain ? max_newton : std::min(max_newton, 3);
+        const int restart = (nc <= 65000) ? 180 : 80;
+        int lin_budget = max_lin;
+        for (int iter = 1; iter <= outer_cap; ++iter) {
+            if (finite_strain) {
+                tbase.update_nonlinear_state(nc, wk.grad_u, mat, cfg.material_model);
+            }
+            const double r_prev = solid_vec3_l2(wk.res);
+            const double cur_rel = r_prev / scale;
+            const double inner_tol = finite_strain
+                ? std::clamp(0.1 * cur_rel, 0.1 * tol, 1e-2)
+                : std::min(tol, cur_rel > 0.0 ? (0.9 * tol / cur_rel) : 1e-8);
+            const int iters_this = finite_strain
+                ? std::max(1, std::min(max_lin, lin_budget))
+                : std::max(1, lin_budget);
+
+            auto matvec = [&](const std::vector<Vec3>& vin, std::vector<Vec3>& vout) {
+                ne_elim.eval_operator(
+                    mesh, cache, mat, cfg, cell_dT, vin, u_old, v_old, a_old,
+                    false, finite_strain, finite_strain ? &tbase : nullptr, wk_t, nullptr
+                );
+                vout.resize(static_cast<size_t>(nc));
+                solid_omp_for(nc, 2048, "solid tangent negate failed", [&](int64_t c) {
+                    const size_t sc = static_cast<size_t>(c);
+                    vout[sc] = wk_t.res[sc] * (-1.0);
+                });
+            };
+            auto apply_pre = [&](const std::vector<Vec3>& rin, std::vector<Vec3>& zout) {
+                precond.apply(rin, zout, 2, 0.05);
+            };
+            const auto [lin_ok, lin_its] = solve_solid_fgmres(
+                nc, wk.res, du, matvec, apply_pre, inner_tol, iters_this, restart
+            );
+            (void)lin_ok;
+            stats.linear_iters += lin_its;
+            lin_budget = std::max(0, lin_budget - lin_its);
+
+            double step = 1.0;
+            double cand_j = 1.0;
+            double r_cand = r_prev;
+            for (int ls = 0; ls < (finite_strain ? 12 : 4); ++ls) {
+                solid_omp_for(nc, 4096, "solid line search update failed", [&](int64_t c) {
+                    const size_t sc = static_cast<size_t>(c);
+                    u_cand[sc] = u[sc] + du[sc] * step;
+                });
+                ne_elim.eval_operator(
+                    mesh, cache, mat, cfg, cell_dT, u_cand, u_old, v_old, a_old,
+                    true, finite_strain, nullptr, wk_cand, &cand_j
+                );
+                r_cand = solid_vec3_l2(wk_cand.res);
+                if ((!finite_strain || cand_j > 0.0) &&
+                    std::isfinite(r_cand) && (r_cand < r_prev || r_cand <= 1e-12)) {
+                    break;
+                }
+                step *= 0.5;
+            }
+
+            if (std::isfinite(r_cand) && (!finite_strain || cand_j > 0.0) && r_cand < r_prev) {
+                u.swap(u_cand);
+                wk = std::move(wk_cand);
+            } else {
+                stats.newton_iters = iter;
+                stats.rel_res = r_prev / scale;
+                stats.min_det_F = finite_strain ? solid_min_det_f(wk.grad_u) : 1.0;
+                break;
+            }
+            stats.newton_iters = iter;
+            stats.rel_res = r_cand / scale;
+            stats.min_det_F = cand_j;
+            if ((stats.rel_res <= tol || r_cand <= 1e-12) && (!finite_strain || cand_j > 0.0)) {
+                stats.converged = true;
+                break;
+            }
+            if (lin_budget <= 0) break;
         }
     }
 
@@ -722,37 +2093,72 @@ inline SolidSolveStats solve_solid_fvm_system(
         constexpr double kBetaNm = 0.25;
         constexpr double kGammaNm = 0.5;
         const double dt = cfg.dt;
-        for (int c = 0; c < nc; ++c) {
-            const size_t sc = static_cast<size_t>(c);
-            const Vec3 a_new = (u[sc] - u_old[sc] - v_old[sc] * dt) / (kBetaNm * dt * dt)
-                             - a_old[sc] * ((1.0 - 2.0 * kBetaNm) / (2.0 * kBetaNm));
-            v[sc] = v_old[sc] + (a_old[sc] * (1.0 - kGammaNm) + a_new * kGammaNm) * dt;
-            a[sc] = a_new;
+        std::atomic<bool> fail_nm{false};
+        #pragma omp parallel for schedule(static) if (nc > 1024)
+        for (int64_t c = 0; c < nc; ++c) {
+            if (fail_nm.load(std::memory_order_relaxed)) continue;
+            try {
+                const size_t sc = static_cast<size_t>(c);
+                const Vec3 a_new = (u[sc] - u_old[sc] - v_old[sc] * dt) / (kBetaNm * dt * dt)
+                                 - a_old[sc] * ((1.0 - 2.0 * kBetaNm) / (2.0 * kBetaNm));
+                v[sc] = v_old[sc] + (a_old[sc] * (1.0 - kGammaNm) + a_new * kGammaNm) * dt;
+                a[sc] = a_new;
+            } catch (...) {
+                fail_nm.store(true, std::memory_order_relaxed);
+            }
         }
+        if (fail_nm.load()) throw std::runtime_error("solid Newmark update failed");
     }
 
     sigma_cauchy_out.resize(static_cast<size_t>(nc));
-    for (int c = 0; c < nc; ++c) {
-        const size_t sc = static_cast<size_t>(c);
-        if (finite_strain) {
-            const Mat3 F = Mat3::identity() + wk.grad_u[sc];
-            const double j_det = std::max(F.det(), 1e-12);
-            sigma_cauchy_out[sc] = ((wk.stress[sc] * F.transpose()) * (1.0 / j_det)).sym();
-        } else {
-            sigma_cauchy_out[sc] = wk.stress[sc].sym();
+    std::atomic<bool> fail_sig{false};
+    #pragma omp parallel for schedule(static) if (nc > 1024)
+    for (int64_t c = 0; c < nc; ++c) {
+        if (fail_sig.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t sc = static_cast<size_t>(c);
+            if (finite_strain) {
+                const Mat3 F = Mat3::identity() + wk.grad_u[sc];
+                const double j_det = std::max(F.det(), 1e-12);
+                sigma_cauchy_out[sc] = ((wk.stress[sc] * F.transpose()) * (1.0 / j_det)).sym();
+            } else {
+                sigma_cauchy_out[sc] = wk.stress[sc].sym();
+            }
+        } catch (...) {
+            fail_sig.store(true, std::memory_order_relaxed);
         }
     }
+    if (fail_sig.load()) throw std::runtime_error("solid Cauchy stress output failed");
 
-    double max_sym = 0.0;
-    for (int64_t f = 0; f < mesh.n_faces; ++f) {
-        const size_t sf = static_cast<size_t>(f);
-        if (mesh.faces.neighbor[sf] < 0 && cache.face_bc_type[sf] == 2) {
-            const Vec3& t = wk.face_trac[sf];
-            const Vec3& nf_u = cache.face_normal[sf];
-            const Vec3 t_tang = t - nf_u * dot(t, nf_u);
-            max_sym = std::max(max_sym, norm(t_tang) / std::max(norm(t), 1.0));
+    const int64_t nf = mesh.n_faces;
+    constexpr int64_t kSBlk = 1024;
+    const int64_t nsblk = (nf + kSBlk - 1) / kSBlk;
+    std::vector<double> sym_part(static_cast<size_t>(nsblk), 0.0);
+    std::atomic<bool> fail_sym{false};
+    #pragma omp parallel for schedule(static) if (nsblk > 8)
+    for (int64_t bi = 0; bi < nsblk; ++bi) {
+        if (fail_sym.load(std::memory_order_relaxed)) continue;
+        try {
+            const int64_t f0 = bi * kSBlk;
+            const int64_t f1 = std::min(nf, f0 + kSBlk);
+            double mx = 0.0;
+            for (int64_t f = f0; f < f1; ++f) {
+                const size_t sf = static_cast<size_t>(f);
+                if (mesh.faces.neighbor[sf] < 0 && cache.face_bc_type[sf] == 2) {
+                    const Vec3& t = wk.face_trac[sf];
+                    const Vec3& nf_u = cache.face_normal[sf];
+                    const Vec3 t_tang = t - nf_u * dot(t, nf_u);
+                    mx = std::max(mx, norm(t_tang) / std::max(norm(t), 1.0));
+                }
+            }
+            sym_part[static_cast<size_t>(bi)] = mx;
+        } catch (...) {
+            fail_sym.store(true, std::memory_order_relaxed);
         }
     }
+    if (fail_sym.load()) throw std::runtime_error("solid symmetry error reduction failed");
+    double max_sym = 0.0;
+    for (double p : sym_part) max_sym = std::max(max_sym, p);
     stats.max_sym_tang_err = max_sym;
     return stats;
 }

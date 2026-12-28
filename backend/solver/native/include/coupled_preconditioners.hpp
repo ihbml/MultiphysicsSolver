@@ -1597,7 +1597,10 @@ public:
                 const auto& dblk = bsr.val[static_cast<size_t>(bsr.diag_pos[si])];
                 const double vol = std::max(mesh.volume[si], 1e-30);
                 const double au = std::max((std::abs(dblk.m[0][0]) + std::abs(dblk.m[1][1]) + std::abs(dblk.m[2][2])) / 3.0, 1e-30);
-                const double aT = std::max(std::abs(dblk.m[4][4]), 1e-30);
+                double aT = 1.0;
+                if constexpr (B == 5) {
+                    aT = std::max(std::abs(dblk.m[4][4]), 1e-30);
+                }
                 const double gT = dot(gravity_, (*grad_t)[si]);
                 const double sigma = (rho_ * beta_thermal * vol) * (rho_ * cp * vol) / (au * aT);
                 const double r_stab = std::max(0.0, -sigma * gT);

@@ -404,24 +404,15 @@ int32_t run_flow_ex_impl(
                             diag_unrel += diff + std::max(mf, 0.0);
                             mat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(diff + std::max(-mf, 0.0));
 
-                            // Bounded 2nd-order linearUpwind deferred correction for convection (ramp after cold start)
+                            // 1st-order bounded upwind (matches OpenFOAM "bounded Gauss upwind" & F-02 contract)
                             const bool use_ho_vt = (outer >= 5);
                             const auto& g_vec_f = (comp == 0) ? gux : (comp == 1 ? guy : guz);
-                            if (use_ho_vt) {
-                                const auto& u_prev_c = *vel_prev_ptrs[comp];
-                                const double u_p = u_prev_c[static_cast<size_t>(pn)];
-                                const double u_n = u_prev_c[static_cast<size_t>(nb)];
-                                const double m_orig = face_mass[sf];
-                                const int64_t upw = (m_orig >= 0.0) ? pn : nb;
-                                const double u_upw = (m_orig >= 0.0) ? u_p : u_n;
-                                const double u_lu = u_upw + dot(g_vec_f[static_cast<size_t>(upw)], mesh.fcenter(f) - mesh.cell(upw));
-                                const double u_ho = std::clamp(u_lu, std::min(u_p, u_n), std::max(u_p, u_n));
-                                b_i -= sgn * m_orig * (u_ho - u_upw);
-                            }
 
-                            // Non-orthogonal + Skewness correction (and implicit_wls balanced defect)
+                            // OpenFOAM "limited corrected 0.5" non-orthogonal cross-diffusion correction
                             const Vec3 gf = g_vec_f[pn] * (1.0 - beta) + g_vec_f[nb] * beta;
-                            b_i += sgn * mu_f * dot(gf, face_k_corr(mesh, f));
+                            const double dphi_pn = (*vel_prev_ptrs[comp])[static_cast<size_t>(nb)] -
+                                                   (*vel_prev_ptrs[comp])[static_cast<size_t>(pn)];
+                            b_i += sgn * limited_nonorth_flux(mu_f, af_eff, dphi_pn, gf, face_k_corr(mesh, f), 0.5);
                             if (implicit_wls && af_eff > mesh.faces.alpha[sf]) {
                                 const double du_edge = (*vel_prev_ptrs[comp])[other] - (*vel_prev_ptrs[comp])[si];
                                 b_i += mu_f * (af_eff - mesh.faces.alpha[sf]) * du_edge;
@@ -543,7 +534,7 @@ int32_t run_flow_ex_impl(
                             const double pb = pm.patches[static_cast<size_t>(pi)].p_val;
                             const Vec3 up{ux[pn], uy[pn], uz[pn]};
                             const double d_dir = directional_mobility(d_u[pn], s_f);
-                            const double dp_diss = d_dir * (mesh.faces.alpha[sf] * (pb - p[pn]) - dot(gp_now[pn], s_f));
+                            const double dp_diss = d_dir * mesh.faces.alpha[sf] * ((pb - p[pn]) - dot(gp_now[pn], mesh.fdelta(f)));
                             u_bar_curr[sf] = up;
                             face_mass[sf] = rho_cell[pn] * (dot(up, s_f) - dp_diss);
                         } else {

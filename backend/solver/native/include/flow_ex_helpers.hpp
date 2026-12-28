@@ -22,6 +22,24 @@ inline Vec3 face_k_corr(const FvmMeshLayout& mesh, int64_t f) noexcept {
     return {mesh.corr.kx[ci], mesh.corr.ky[ci], mesh.corr.kz[ci]};
 }
 
+// OpenFOAM limitedSnGrad ("limited corrected 0.5"): bounds explicit non-orthogonal cross-diffusion
+// flux |gamma * (k_corr . grad_f)| <= (psi / (1 - psi)) * |gamma * alpha_f * (phi_n - phi_p)|.
+inline double limited_nonorth_flux(
+    double gamma_f,
+    double alpha_f,
+    double dphi_pn,
+    const Vec3& grad_f,
+    const Vec3& k_corr,
+    double limit_coeff = 0.5
+) noexcept {
+    const double raw = gamma_f * dot(grad_f, k_corr);
+    if (raw == 0.0) return 0.0;
+    const double psi = std::clamp(limit_coeff, 0.0, 0.99);
+    const double factor = psi / (1.0 - psi);
+    const double mag_lim = factor * std::abs(gamma_f * alpha_f * dphi_pn);
+    return std::clamp(raw, -mag_lim, mag_lim);
+}
+
 inline double effective_alpha(const FvmMeshLayout& mesh, int64_t f, bool implicit_wls) noexcept {
     const size_t sf = static_cast<size_t>(f);
     const double base = mesh.faces.alpha[sf];

@@ -15,6 +15,7 @@ from backend.solver.native_driver import SolverReportC, get_solver_dll
 class ChemistryMechanism(IntEnum):
     H2_O2_AR_9S = 0
     CH4_AIR_5S = 1
+    SYNGAS_CH4_CO_H2_AIR_7S = 2
 
 
 class ChemistryIntegrator(IntEnum):

@@ -465,7 +465,7 @@ inline bool solve_coupled_primal_single(
             cpr = std::make_unique<OptCprPreconditioner>(j_raw, j_eq, eq, false);
         }
 
-        const auto dmesh_r = rmesh.lift_dual<double>();
+        const auto dmesh_r = rmesh.template lift_dual<double>();
         std::vector<OptDual<double>> dgamma_r(nc);
         for (int c = 0; c < nc; ++c) dgamma_r[c] = OptDual<double>(rgamma[c]);
         OptResidualWorkspace<OptDual<double>> dual_wk;

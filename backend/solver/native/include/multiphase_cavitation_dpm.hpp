@@ -176,38 +176,48 @@ inline void step_dpm_particles_csr(
 
         Vec3 xp{part_pos_io[3 * p + 0], part_pos_io[3 * p + 1], part_pos_io[3 * p + 2]};
         Vec3 vp{part_vel_io[3 * p + 0], part_vel_io[3 * p + 1], part_vel_io[3 * p + 2]};
-        const Vec3 ug{u_gas_cell[3 * cid + 0], u_gas_cell[3 * cid + 1], u_gas_cell[3 * cid + 2]};
-        const double tg = t_gas_cell ? t_gas_cell[cid] : 300.0;
-
-        // Schiller-Naumann drag integration (semi-implicit exponential)
-        const double u_rel = norm(ug - vp);
-        const double re_p = rho_g * u_rel * d0 / mu_g;
-        const double f_drag = 1.0 + 0.15 * std::pow(re_p, 0.687);
-        const double tau_p = (rho_p * d0 * d0) / (18.0 * mu_g * f_drag);
-        const double e_fac = std::exp(-dt / std::max(tau_p, 1e-12));
-        const Vec3 v_eq = ug + grav * tau_p;
-        vp = v_eq + (vp - v_eq) * e_fac;
-
-        // Ranz-Marshall d^2 evaporation law (active when T_gas > 320 K)
-        double d1 = d0;
-        if (tg > 320.0) {
-            const double sh = 2.0 + 0.6 * std::sqrt(re_p) * std::cbrt(0.71);
-            const double k_evap = 1e-7 * sh * (tg - 320.0) / 100.0; // m^2 / s
-            const double d2_new = std::max(0.0, d0 * d0 - k_evap * dt);
-            d1 = std::sqrt(d2_new);
-            m_evap += (mp0 - drop_mass(d1));
-            if (d1 <= 1e-12) {
-                part_diam_io[p] = 0.0;
-                part_state_io[p] = 2; // evaporated
-                continue;
-            }
-        }
-
-        // O(1) CellFaceCSR ray-face traversal along displacement disp = vp * dt
         double t_rem = dt;
-        for (int hop_it = 0; hop_it < 64 && t_rem > 1e-15; ++hop_it) {
-            const Vec3 disp = vp * t_rem;
-            double t_hit = 1.0 + 1e-12;
+        double d_cur = d0;
+        double m_cur = mp0;
+        double m_film_p = 0.0;
+        double m_evap_p = 0.0;
+        int32_t state = 0;
+
+        // Coupled per-cell-transit drag + Ranz-Marshall d^2 evaporation + Bai-Gosman wall impact.
+        // Substeps are capped by the evaporation lifetime so hot-gas droplets still traverse cells
+        // and update local (u_gas, T_gas) up to their true evaporation location.
+        for (int sub = 0; sub < 64 && t_rem > 1e-15 && state == 0; ++sub) {
+            const Vec3 ug{u_gas_cell[3 * cid + 0], u_gas_cell[3 * cid + 1], u_gas_cell[3 * cid + 2]};
+            const double tg = t_gas_cell ? t_gas_cell[cid] : 300.0;
+
+            // Schiller-Naumann drag relaxation timescale in current host cell
+            const double u_rel = norm(ug - vp);
+            const double re_p = rho_g * u_rel * d_cur / mu_g;
+            const double f_drag = 1.0 + 0.15 * std::pow(re_p, 0.687);
+            const double tau_p = (rho_p * d_cur * d_cur) / (18.0 * mu_g * f_drag);
+            const double tau_eff = std::max(tau_p, 1e-12);
+
+            // Ranz-Marshall d^2 evaporation rate & lifetime cap (active when T_gas > 320 K)
+            double k_evap = 0.0;
+            double dt_step = t_rem;
+            if (tg > 320.0) {
+                const double sh = 2.0 + 0.6 * std::sqrt(re_p) * std::cbrt(0.71);
+                k_evap = 1e-7 * sh * (tg - 320.0) / 100.0; // m^2 / s
+                if (k_evap > 0.0) {
+                    dt_step = std::min(t_rem, (d_cur * d_cur) / k_evap);
+                }
+            }
+            if (dt_step <= 0.0) break;
+
+            // Exact exponential drag integration over predictor interval dt_step
+            const double one_minus_e = -std::expm1(-dt_step / tau_eff);
+            const Vec3 v_eq = ug + grav * tau_eff;
+            const Vec3 dv = vp - v_eq;
+            const Vec3 vp_end = vp - dv * one_minus_e;
+            const Vec3 disp = v_eq * dt_step + dv * (tau_eff * one_minus_e);
+
+            // O(1) CellFaceCSR ray-face traversal along exact displacement disp
+            double s_hit = 1.0 + 1e-12;
             int64_t hit_face = -1;
             int64_t hit_other = -1;
             Vec3 hit_n_out{};
@@ -224,8 +234,8 @@ inline void step_dpm_particles_csr(
                 if (denom <= 1e-30) continue; // moving inward or parallel
                 const double numer = dot(mesh.fcenter(f) - xp, s_out);
                 const double s_param = numer / denom;
-                if (s_param >= -1e-9 && s_param < t_hit) {
-                    t_hit = std::max(0.0, s_param);
+                if (s_param >= -1e-9 && s_param < s_hit) {
+                    s_hit = std::max(0.0, s_param);
                     hit_face = f;
                     const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
                     hit_other = (pn == cid) ? nb : pn;
@@ -233,33 +243,59 @@ inline void step_dpm_particles_csr(
                 }
             }
 
-            if (hit_face < 0 || t_hit >= 1.0) {
+            const bool hit = (hit_face >= 0 && s_hit < 1.0);
+            const double dt_sub = hit ? (s_hit * dt_step) : dt_step;
+            if (hit) {
+                xp += disp * s_hit;
+                const double e_sub = -std::expm1(-dt_sub / tau_eff);
+                vp = vp - dv * e_sub;
+            } else {
                 xp += disp;
-                t_rem = 0.0;
-                break;
+                vp = vp_end;
             }
 
-            xp += disp * t_hit;
-            t_rem *= (1.0 - t_hit);
+            if (k_evap > 0.0 && dt_sub > 0.0) {
+                const double d2_new = std::max(0.0, d_cur * d_cur - k_evap * dt_sub);
+                const double d_next = std::sqrt(d2_new);
+                const bool evap_done = (d_next <= 1e-12) || (!hit && dt_step < t_rem);
+                const double d_final = evap_done ? 0.0 : d_next;
+                const double m_next = evap_done ? 0.0 : drop_mass(d_final);
+                m_evap_p += (m_cur - m_next);
+                m_cur = m_next;
+                d_cur = d_final;
+                if (evap_done) {
+                    state = 2; // evaporated
+                    t_rem = 0.0;
+                    break;
+                }
+            }
+
+            t_rem -= dt_sub;
+            if (!hit) {
+                break;
+            }
             if (hit_other >= 0) {
                 cid = hit_other;
                 ++hops;
             } else {
                 // Boundary wall impact -> Bai-Gosman Weber-number deposition vs rebound/splash
                 const double vn = std::abs(dot(vp, hit_n_out));
-                const double we = rho_p * vn * vn * d1 / sigma;
+                const double we = rho_p * vn * vn * d_cur / sigma;
                 if (we < 1320.0) {
                     // Stick / spread onto 2D wall film
-                    m_film += drop_mass(d1);
-                    part_diam_io[p] = 0.0;
-                    part_state_io[p] = 1; // deposited
+                    m_film_p += m_cur;
+                    m_cur = 0.0;
+                    d_cur = 0.0;
+                    state = 1; // deposited
                     t_rem = 0.0;
                     break;
                 } else {
                     // Splash: 50% mass deposited to film, 50% rebounded with tangential rotation
-                    const double m_cur = drop_mass(d1);
-                    m_film += 0.5 * m_cur;
-                    d1 *= std::cbrt(0.5);
+                    const double d_next = d_cur * std::cbrt(0.5);
+                    const double m_next = drop_mass(d_next);
+                    m_film_p += (m_cur - m_next);
+                    m_cur = m_next;
+                    d_cur = d_next;
                     vp = vp - hit_n_out * (1.5 * dot(vp, hit_n_out));
                 }
             }
@@ -271,9 +307,12 @@ inline void step_dpm_particles_csr(
         part_vel_io[3 * p + 0] = vp.x;
         part_vel_io[3 * p + 1] = vp.y;
         part_vel_io[3 * p + 2] = vp.z;
-        part_diam_io[p] = d1;
+        part_diam_io[p] = d_cur;
         part_cell_io[p] = cid;
-        if (part_state_io[p] == 0) m_after += drop_mass(d1);
+        part_state_io[p] = state;
+        m_film += m_film_p;
+        m_evap += m_evap_p;
+        if (state == 0) m_after += drop_mass(d_cur);
     }
 
     if (total_hops_out) *total_hops_out = hops;

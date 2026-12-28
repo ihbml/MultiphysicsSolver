@@ -243,6 +243,7 @@ struct RawFaceGeo {
     double alpha = 0.0;
     double area_mag = 0.0;
     FaceClass kind = FaceClass::invalid;
+    bool clamped = false;
 };
 
 inline RawFaceGeo evaluate_face_geometry(
@@ -263,15 +264,44 @@ inline RawFaceGeo evaluate_face_geometry(
     if (!(d2 > 0.0 && s2 > 0.0 && h_ref > 0.0)) {
         return g;
     }
-    const double cosine = ds / std::sqrt(d2 * s2);
-    if (!std::isfinite(cosine) || cosine <= 1e-8) {
+    const double d_mag = std::sqrt(d2);
+    const double s_mag = std::sqrt(s2);
+    const double cosine = ds / (d_mag * s_mag);
+    if (!std::isfinite(cosine)) {
+        return g;
+    }
+    // Keep strict rejection on genuinely inverted internal faces (e.g., flipped winding).
+    if (has_neighbor && cosine <= -0.5) {
+        return g;
+    }
+    // OpenFOAM-equivalent nonOrthDeltaCoeffs stabilization for concave cut-cell sliver faces.
+    if (cosine <= 0.05) {
+        const double ds_eff = std::max(ds, 0.05 * d_mag * s_mag);
+        g.d = d;
+        g.area_mag = s_mag;
+        g.alpha = s2 / ds_eff;
+        g.beta = has_neighbor ? std::clamp(dot(xf - xp, area) / ds_eff, 0.05, 0.95) : 1.0;
+        g.skew = {0.0, 0.0, 0.0};
+        g.k_corr = {0.0, 0.0, 0.0};
+        g.kind = FaceClass::corrected;
+        g.clamped = true;
         return g;
     }
     g.d = d;
-    g.area_mag = std::sqrt(s2);
+    g.area_mag = s_mag;
     g.alpha = s2 / ds;
     if (has_neighbor) {
-        g.beta = dot(xf - xp, area) / ds;
+        const double raw_beta = dot(xf - xp, area) / ds;
+        if (std::isfinite(raw_beta) && raw_beta >= 0.0 && raw_beta <= 1.0) {
+            g.beta = raw_beta;
+        } else {
+            // OpenFOAM-style positive distance-weighted interpolation for non-convex skewed faces
+            // (keeps linear interpolation convex: rho_f, mu_f, d_bar, pmat coefficients strictly > 0).
+            const double d_pf = std::abs(dot(xf - xp, area));
+            const double d_nf = std::abs(dot(xn_or_xf - xf, area));
+            const double sum_d = d_pf + d_nf;
+            g.beta = (sum_d > 1e-30) ? std::clamp(d_pf / sum_d, 0.05, 0.95) : 0.5;
+        }
         g.skew = xf - (xp + d * g.beta);
     } else {
         g.beta = 1.0;
@@ -335,6 +365,7 @@ inline FvmMeshLayout build_fvm_mesh_layout(
     int64_t regular_count = 0;
 
     std::atomic<bool> invalid_face{false};
+    std::atomic<int64_t> clamped_count{0};
     #pragma omp parallel for schedule(static) if (n_faces > 4096)
     for (int64_t f = 0; f < n_faces; ++f) {
         if (invalid_face.load(std::memory_order_relaxed)) continue;
@@ -363,6 +394,9 @@ inline FvmMeshLayout build_fvm_mesh_layout(
             invalid_face.store(true, std::memory_order_relaxed);
             continue;
         }
+        if (g.clamped) {
+            clamped_count.fetch_add(1, std::memory_order_relaxed);
+        }
         raw_geo[static_cast<size_t>(f)] = g;
         const uint8_t seg = has_n ? (g.kind == FaceClass::fast ? 0 : 1)
                                   : (g.kind == FaceClass::fast ? 2 : 3);
@@ -375,7 +409,7 @@ inline FvmMeshLayout build_fvm_mesh_layout(
         }
     }
 
-    if (invalid_face.load()) {
+    if (invalid_face.load() || clamped_count.load() > std::max<int64_t>(8, n_faces / 20)) {
         throw std::domain_error("FaceClass::invalid encountered (non-positive d.S or invalid owner/neighbor)");
     }
 
