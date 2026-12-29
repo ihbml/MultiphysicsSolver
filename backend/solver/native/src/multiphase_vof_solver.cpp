@@ -1,4 +1,5 @@
 #include "cfd_solver_abi.h"
+#include "fvm_bc_common.hpp"
 #include "fvm_mesh_layout.hpp"
 #include "linear_solvers.hpp"
 #include "multiphase_cavitation_dpm.hpp"
@@ -114,6 +115,75 @@ CFD_SOLVER_API int32_t cfd_solver_step_vof_multiphase(
     }
 }
 
+CFD_SOLVER_API int32_t cfd_solver_step_dpm_wallfilm_ex(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const int32_t* face_patch_ids,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const double* u_gas_cell,
+    const double* t_gas_cell,
+    const SolverVofConfigC* vof_cfg,
+    int32_t n_particles,
+    double* part_pos_io,
+    double* part_vel_io,
+    double* part_diam_io,
+    int64_t* part_cell_io,
+    int32_t* part_state_io,
+    int32_t* total_hops_out,
+    double* mass_summary_out,
+    double* mass_escaped_out
+) {
+    try {
+        if (n_cells <= 0 || n_faces <= 0 || !owner || !neighbour || !cell_centres ||
+            !cell_volumes || !face_centres || !face_areas || !u_gas_cell || !vof_cfg ||
+            n_particles < 0 || n_patches < 0) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        if (n_patches > 0 && !patches) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        if (n_particles > 0 && (!part_pos_io || !part_vel_io || !part_diam_io || !part_cell_io || !part_state_io)) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        std::vector<int32_t> fpatch;
+        if (face_patch_ids) {
+            fpatch.assign(face_patch_ids, face_patch_ids + n_faces);
+            for (int64_t f = 0; f < n_faces; ++f) {
+                if (neighbour[f] < 0) {
+                    const int32_t pid = fpatch[static_cast<size_t>(f)];
+                    if (pid < -1 || (n_patches > 0 && pid >= n_patches)) {
+                        return CFD_SOLVER_INVALID_ARGUMENT;
+                    }
+                }
+            }
+        } else if (n_patches > 0 && patches) {
+            const cfd_solver::PatchMap pm = cfd_solver::build_patch_map(n_faces, neighbour, n_patches, patches);
+            fpatch = pm.face_patch_orig;
+        } else {
+            fpatch.assign(static_cast<size_t>(n_faces), -1);
+        }
+        const cfd_solver::FvmMeshLayout mesh = cfd_solver::build_fvm_mesh_layout(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+            face_centres, face_areas, fpatch.data()
+        );
+        cfd_solver::vof::step_dpm_particles_csr(
+            mesh, u_gas_cell, t_gas_cell, *vof_cfg, n_particles,
+            part_pos_io, part_vel_io, part_diam_io, part_cell_io, part_state_io,
+            total_hops_out, mass_summary_out, n_patches, patches, mass_escaped_out
+        );
+        return CFD_SOLVER_OK;
+    } catch (...) {
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
 CFD_SOLVER_API int32_t cfd_solver_step_dpm_wallfilm(
     int64_t n_cells,
     int64_t n_faces,
@@ -135,29 +205,13 @@ CFD_SOLVER_API int32_t cfd_solver_step_dpm_wallfilm(
     int32_t* total_hops_out,
     double* mass_summary_out
 ) {
-    try {
-        if (n_cells <= 0 || n_faces <= 0 || !owner || !neighbour || !cell_centres ||
-            !cell_volumes || !face_centres || !face_areas || !u_gas_cell || !vof_cfg ||
-            n_particles < 0) {
-            return CFD_SOLVER_INVALID_ARGUMENT;
-        }
-        if (n_particles > 0 && (!part_pos_io || !part_vel_io || !part_diam_io || !part_cell_io || !part_state_io)) {
-            return CFD_SOLVER_INVALID_ARGUMENT;
-        }
-        std::vector<int32_t> dummy_patch(static_cast<size_t>(n_faces), -1);
-        const cfd_solver::FvmMeshLayout mesh = cfd_solver::build_fvm_mesh_layout(
-            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
-            face_centres, face_areas, dummy_patch.data()
-        );
-        cfd_solver::vof::step_dpm_particles_csr(
-            mesh, u_gas_cell, t_gas_cell, *vof_cfg, n_particles,
-            part_pos_io, part_vel_io, part_diam_io, part_cell_io, part_state_io,
-            total_hops_out, mass_summary_out
-        );
-        return CFD_SOLVER_OK;
-    } catch (...) {
-        return CFD_SOLVER_EXCEPTION_OR_OOM;
-    }
+    return cfd_solver_step_dpm_wallfilm_ex(
+        n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+        face_centres, face_areas, nullptr, 0, nullptr,
+        u_gas_cell, t_gas_cell, vof_cfg, n_particles,
+        part_pos_io, part_vel_io, part_diam_io, part_cell_io, part_state_io,
+        total_hops_out, mass_summary_out, nullptr
+    );
 }
 
 } // extern "C"

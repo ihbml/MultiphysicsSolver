@@ -455,9 +455,10 @@ inline RansCellSource eval_geko(
     const double f_jet = 0.5 * (1.0 + std::tanh(x_jet));
     const double f_mix = f_sep + (c_mix + 0.13 * c_jet * (f_jet - 1.0)) * (1.0 - f_blend);
 
+    const double f_mix_pos = std::max(f_mix, 0.05);
     const double cd = rhos * (2.0 / sig_w) * dot(grad_k, grad_omega) / omega;
-    const double destr = std::max(c_omega2 * f_mix * rhos * omega * omega, 1e-30);
-    const double f_lim = destr / std::max(destr, 2.0 * cd);
+    const double destr = std::max(c_omega2 * f_mix_pos * rhos * omega * omega, 1e-30);
+    const double f_lim = destr / std::max(destr, 2.0 * std::abs(cd));
     const double f_nw = (cd > 0.0) ? 1.0 : ((c_nw - (cc1 + cc2 * c_nw) * f_d) * f_lim);
 
     const double pk = eval_pk_base(tcfg, mu_t, S, Omega, rhos, k, omega, false, 10.0);
@@ -473,13 +474,14 @@ inline RansCellSource eval_geko(
     out.diag_1 = c_mu * rhos * omega * vol;
 
     out.rhs_2 = c_omega1 * rhos * p_omega_m * vol;
-    const double cd_term = f_nw * cd;
+    double cd_term = f_nw * cd;
     if (cd_term >= 0.0) {
         out.rhs_2 += cd_term * vol;
     } else {
+        // Bound negative cross-diffusion to <= 50% of omega destruction to prevent O(1/omega^2) collapse
+        cd_term = std::max(cd_term, -0.5 * destr);
         out.diag_2 += (-cd_term / omega) * vol;
     }
-    const double f_mix_pos = std::max(f_mix, 0.05);
     out.diag_2 += c_omega2 * f_mix_pos * rhos * omega * vol;
     return out;
 }

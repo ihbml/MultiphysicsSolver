@@ -5,6 +5,7 @@
 #include "fvm_bc_common.hpp"
 #include "fvm_mesh_layout.hpp"
 #include "gpu_linear_solver.hpp"
+#include "krylov_advanced.hpp"
 #include "linear_solvers.hpp"
 #include "turbulence_rans.hpp"
 
@@ -18,15 +19,18 @@ namespace cfd_solver {
 
 struct FlowExDivergenceState {
     double u_scale_ref = 1.0;
+    double p_scale_ref = 1e5;
     double u_div_limit = 1e6;
     double p_div_limit = 1e12;
+    double t_min_limit = 1.0;
+    double t_max_limit = 1e5;
     int rollback_count = 0;
     bool has_valid_prev = false;
     std::vector<double> ux_good, uy_good, uz_good, p_good, t_good;
     std::vector<double> turb1_good, turb2_good, rho_good, fm_good;
     std::vector<Vec3> uf_good, ubar_good;
 
-    FlowExDivergenceState(const PatchMap& pm, double rho) {
+    FlowExDivergenceState(const PatchMap& pm, double rho, const double* u_init = nullptr, int64_t n_cells = 0) {
         double p_bc_ref = 0.0;
         for (const auto& pbc : pm.patches) {
             if (pbc.bc_type == BC_INLET_VELOCITY || pbc.bc_type == BC_MOVING_WALL) {
@@ -36,7 +40,13 @@ struct FlowExDivergenceState {
                 p_bc_ref = std::max(p_bc_ref, std::abs(pbc.p_val));
             }
         }
-        const double p_scale_ref = std::max({1e5, std::abs(rho) * u_scale_ref * u_scale_ref, p_bc_ref});
+        if (u_init && n_cells > 0) {
+            for (int64_t i = 0; i < n_cells; ++i) {
+                const double um = std::hypot(u_init[3 * i + 0], std::hypot(u_init[3 * i + 1], u_init[3 * i + 2]));
+                if (std::isfinite(um)) u_scale_ref = std::max(u_scale_ref, um);
+            }
+        }
+        p_scale_ref = std::max({1e5, std::abs(rho) * u_scale_ref * u_scale_ref, p_bc_ref});
         u_div_limit = std::max(1e6, 1e4 * u_scale_ref);
         p_div_limit = std::max(1e12, 1e6 * p_scale_ref);
     }
@@ -44,7 +54,8 @@ struct FlowExDivergenceState {
     bool is_diverged(
         int outer, const std::vector<int32_t>& region, bool stats_finite, double res_u,
         const std::vector<double>& ux, const std::vector<double>& uy, const std::vector<double>& uz,
-        const std::vector<double>& p, const std::vector<double>& temp
+        const std::vector<double>& p, const std::vector<double>& temp,
+        bool check_temp_bounds = false, bool has_transient = false
     ) const noexcept {
         if (!stats_finite) return true;
         double u_max = 0.0, p_abs_max = 0.0;
@@ -52,10 +63,13 @@ struct FlowExDivergenceState {
             if (region[i] != 0) continue;
             const double um = std::hypot(ux[i], std::hypot(uy[i], uz[i]));
             const double pa = std::abs(p[i]);
-            if (!std::isfinite(um) || !std::isfinite(pa) || !std::isfinite(temp[i])) return true;
+            const double tv = temp[i];
+            if (!std::isfinite(um) || !std::isfinite(pa) || !std::isfinite(tv)) return true;
+            if (check_temp_bounds && (tv < t_min_limit || tv > t_max_limit)) return true;
             u_max = std::max(u_max, um);
             p_abs_max = std::max(p_abs_max, pa);
         }
+        if (has_transient && (u_max > 1e3 * u_scale_ref || p_abs_max > 1e5 * p_scale_ref)) return true;
         return (u_max > u_div_limit) || (p_abs_max > p_div_limit) ||
                (outer >= 5 && std::isfinite(res_u) && res_u > 1e4 && u_max > 1e3 * u_scale_ref);
     }
@@ -107,6 +121,116 @@ inline void write_flow_ex_outputs(
         for (int64_t f = 0; f < mesh.n_faces; ++f) {
             face_mass_out[mesh.faces.orig_face_id[static_cast<size_t>(f)]] = face_mass[static_cast<size_t>(f)];
         }
+    }
+}
+
+inline double bounded_linear_upwind_dc(
+    double m_orig,
+    double phi_p,
+    double phi_n,
+    const Vec3& grad_p,
+    const Vec3& grad_n,
+    const Vec3& xf_minus_xp,
+    const Vec3& xf_minus_xn,
+    double blend = 1.0
+) noexcept {
+    const double w = std::clamp(blend, 0.0, 1.0);
+    if (w <= 0.0) return 0.0;
+    const double phi_upw = (m_orig >= 0.0) ? phi_p : phi_n;
+    const double phi_lu = (m_orig >= 0.0)
+        ? (phi_p + dot(grad_p, xf_minus_xp))
+        : (phi_n + dot(grad_n, xf_minus_xn));
+    const double phi_ho = std::clamp(phi_lu, std::min(phi_p, phi_n), std::max(phi_p, phi_n));
+    return w * m_orig * (phi_ho - phi_upw);
+}
+
+inline void snapshot_corrected_face_vel(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    const std::vector<double>& ux,
+    const std::vector<double>& uy,
+    const std::vector<double>& uz,
+    const std::vector<double>& rho_cell,
+    const std::vector<double>& face_mass,
+    const std::vector<Vec3>& u_bar_curr,
+    std::vector<Vec3>& u_face_prev,
+    std::vector<Vec3>& u_bar_prev,
+    int64_t f
+) noexcept {
+    const size_t sf = static_cast<size_t>(f);
+    const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+    const Vec3 s_f = mesh.farea(f);
+    const double s2 = std::max(norm2(s_f), 1e-30);
+    const double smag = std::sqrt(s2);
+    const Vec3 n_unit = s_f / smag;
+    const double beta = mesh.faces.beta[sf];
+    const double rho_f = (nb >= 0) ? (rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta) : rho_cell[pn];
+    Vec3 ub_corr = u_bar_curr[sf];
+    if (nb >= 0 && region[pn] == 0 && region[nb] == 0) {
+        ub_corr = Vec3{ux[pn], uy[pn], uz[pn]} * (1.0 - beta) + Vec3{ux[nb], uy[nb], uz[nb]} * beta;
+    } else if (nb < 0 && region[pn] == 0) {
+        const int32_t pi = mesh.faces.patch_idx[sf];
+        if (pi >= 0 && pm.patches[static_cast<size_t>(pi)].bc_type == BC_OUTLET_PRESSURE) {
+            ub_corr = Vec3{ux[pn], uy[pn], uz[pn]};
+        }
+    }
+    const double u_n_corr = face_mass[sf] / std::max(rho_f * smag, 1e-30);
+    u_face_prev[sf] = (ub_corr - n_unit * dot(ub_corr, n_unit)) + n_unit * u_n_corr;
+    u_bar_prev[sf] = ub_corr;
+}
+
+inline void apply_flow_ex_anderson(
+    linear::AndersonAccelerator& anderson,
+    const std::vector<int32_t>& region,
+    double rho,
+    bool include_temp,
+    const std::vector<double>& ux_prev,
+    const std::vector<double>& uy_prev,
+    const std::vector<double>& uz_prev,
+    const std::vector<double>& p_prev,
+    const std::vector<double>& t_prev,
+    std::vector<double>& ux,
+    std::vector<double>& uy,
+    std::vector<double>& uz,
+    std::vector<double>& p,
+    std::vector<double>& temp
+) {
+    const size_t nc = ux.size();
+    const size_t stride = include_temp ? 5 : 4;
+    std::vector<double> xk(nc * stride), gk_v(nc * stride), inv_sc(nc * stride, 1.0);
+    // Preserve exact original umax/pmax scaling when isothermal (zero regression on FAIR-01/FAIR-03/SST).
+    double umax = 1.0, pmax = 1.0, t_min = 1e30, t_max = -1e30;
+    for (size_t i = 0; i < nc; ++i) {
+        umax = std::max(umax, std::hypot(ux[i], std::hypot(uy[i], uz[i])));
+        pmax = std::max(pmax, std::abs(p[i]));
+        if (include_temp && region[i] == 0) {
+            t_min = std::min(t_min, temp[i]);
+            t_max = std::max(t_max, temp[i]);
+        }
+    }
+    const double inv_u = 1.0 / umax;
+    const double inv_p = 1.0 / std::max(pmax, rho * umax * umax);
+    const double inv_t = (include_temp && t_max >= t_min) ? (1.0 / std::max(t_max - t_min, 1.0)) : 1.0;
+    for (size_t i = 0; i < nc; ++i) {
+        const size_t base = i * stride;
+        xk[base + 0] = ux_prev[i]; gk_v[base + 0] = ux[i]; inv_sc[base + 0] = inv_u;
+        xk[base + 1] = uy_prev[i]; gk_v[base + 1] = uy[i]; inv_sc[base + 1] = inv_u;
+        xk[base + 2] = uz_prev[i]; gk_v[base + 2] = uz[i]; inv_sc[base + 2] = inv_u;
+        xk[base + 3] = p_prev[i];  gk_v[base + 3] = p[i];  inv_sc[base + 3] = inv_p;
+        if (include_temp) {
+            xk[base + 4] = t_prev[i]; gk_v[base + 4] = temp[i]; inv_sc[base + 4] = inv_t;
+        }
+    }
+    const auto xm = anderson.step_scaled(xk, gk_v, inv_sc.data());
+    for (size_t i = 0; i < nc; ++i) {
+        if (region[i] != 0) continue;
+        const size_t base = i * stride;
+        ux[i] = xm[base + 0];
+        uy[i] = xm[base + 1];
+        uz[i] = xm[base + 2];
+        p[i] = xm[base + 3];
+        if (include_temp) temp[i] = xm[base + 4];
     }
 }
 
@@ -519,7 +643,6 @@ inline void solve_energy_equation(
         const double v_i = std::max(mesh.volume[si], 1e-30);
         double diag_e = has_transient && region[si] == 0 ? (rho_cell[si] * cp_cell[si] * v_i / dt_safe) : 0.0;
         double b_e = has_transient && region[si] == 0 ? (diag_e * t_old_n[si]) : 0.0;
-        double div_m_cp = 0.0;
 
         if (region[si] == 0) {
             if (add_visc) b_e += continuum::viscous_heating_rate(mu_eff[si], gux[si], guy[si], guz[si]) * v_i;
@@ -542,26 +665,27 @@ inline void solve_energy_equation(
                 const double beta = mesh.faces.beta[sf];
                 const double cond = harmonic_kappa(kap_eff[pn], kap_eff[nb], beta) * mesh.faces.alpha[sf];
                 const double mf_cp = (region[pn] == 0 && region[nb] == 0) ? (sgn * face_mass[sf] * 0.5 * (cp_cell[pn] + cp_cell[nb])) : 0.0;
-                div_m_cp += mf_cp;
-                diag_e += cond + std::max(mf_cp, 0.0);
-                emat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(cond + std::max(-mf_cp, 0.0));
+                // Bounded non-conservative form: div(rho*u*cp*T) - T*div(rho*u*cp)
+                // Strictly preserves M-matrix discrete maximum principle even when div_m != 0.
+                const double m_in = std::max(-mf_cp, 0.0);
+                diag_e += cond + m_in;
+                emat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(cond + m_in);
             } else {
                 const int32_t pi = mesh.faces.patch_idx[sf];
                 if (pi >= 0) {
                     const auto& pbc = pm.patches[static_cast<size_t>(pi)];
                     const double mf_cp = (region[si] == 0) ? (sgn * face_mass[sf] * cp_cell[si]) : 0.0;
-                    div_m_cp += mf_cp;
                     double cond = kap_eff[si] * mesh.faces.alpha[sf];
                     if ((pbc.bc_type == BC_WALL_NOSLIP || pbc.bc_type == BC_MOVING_WALL) &&
                         is_wall_cell[si] && wall_h_eff[si] > 0.0) {
                         cond = wall_h_eff[si] * mesh.faces.area_mag[sf];
                     }
                     if (pbc.bc_type == BC_OUTLET_PRESSURE) {
-                        diag_e += std::max(mf_cp, 0.0);
-                        b_e -= std::min(mf_cp, 0.0) * temp[si];
+                        // Zero-gradient outlet/backflow: mf_cp * (T_i - T_i) = 0 in non-conservative form
                     } else if (pbc.bc_type == BC_INLET_VELOCITY && pbc.t_bc_type == TBC_FIXED_VALUE) {
-                        diag_e += cond + std::max(mf_cp, 0.0);
-                        b_e += (cond + std::max(-mf_cp, 0.0)) * pbc.t_val;
+                        const double m_in = std::max(-mf_cp, 0.0);
+                        diag_e += cond + m_in;
+                        b_e += (cond + m_in) * pbc.t_val;
                     } else if (pbc.t_bc_type == TBC_FIXED_VALUE) {
                         diag_e += cond;
                         b_e += cond * pbc.t_val;
@@ -576,9 +700,6 @@ inline void solve_energy_equation(
                 }
             }
         }
-        const double cont_stab = std::max(-div_m_cp, 0.0);
-        diag_e += cont_stab;
-        b_e += cont_stab * temp[si];
         const double diag_tot = std::max(diag_e, 1e-30);
         const double diag_rel = diag_tot / alpha_t;
         b_e += (diag_rel - diag_tot) * temp[si];

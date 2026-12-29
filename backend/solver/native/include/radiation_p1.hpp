@@ -127,7 +127,13 @@ inline void solve_radiation_p1(
     const auto rep = dispatch_linear_solve(mesh, sparsity, mat, rhs, &g_out, true, cfg, exec_cfg, tol, 120);
     lin_iters_acc += rep.iterations;
     for (size_t i = 0; i < ncu; ++i) {
-        g_out[i] = (region[i] == 0) ? std::max(rep.x[i], 0.0) : 0.0;
+        if (region[i] != 0) {
+            g_out[i] = 0.0;
+        } else if (!std::isfinite(rep.x[i])) {
+            g_out[i] = rep.x[i];
+        } else {
+            g_out[i] = (std::max)(rep.x[i], 0.0);
+        }
     }
 
     rad_diag_out.assign(ncu, 0.0);

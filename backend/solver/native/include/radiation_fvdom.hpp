@@ -550,13 +550,19 @@ inline void solve_radiation_fvdom(
                     }
                     for (int i = 0; i < k; ++i) Gm[static_cast<size_t>(i * k + i)] += 1e-14 * (std::max)(1.0, ds);
                     if (solve_dense_lu_small(k, Gm, ra)) {
+                        std::vector<double> cand(vlen);
+                        bool cand_ok = true;
                         for (size_t p = 0; p < vlen; ++p) {
                             double val = x_cur[p] + f_cur[p];
                             for (int i = 0; i < k; ++i) val -= ra[static_cast<size_t>(i)] * (dx_hist[static_cast<size_t>(i)][p] + df_hist[static_cast<size_t>(i)][p]);
-                            x_cur[p] = (std::max)(0.0, val);
+                            if (!std::isfinite(val)) { cand_ok = false; break; }
+                            cand[p] = (std::max)(0.0, val);
                         }
-                        std::copy(x_cur.begin(), x_cur.begin() + static_cast<std::vector<double>::difference_type>(ncu), G_band.begin());
-                        std::copy(x_cur.begin() + static_cast<std::vector<double>::difference_type>(ncu), x_cur.end(), I_wall.begin());
+                        if (cand_ok) {
+                            x_cur.swap(cand);
+                            std::copy(x_cur.begin(), x_cur.begin() + static_cast<std::vector<double>::difference_type>(ncu), G_band.begin());
+                            std::copy(x_cur.begin() + static_cast<std::vector<double>::difference_type>(ncu), x_cur.end(), I_wall.begin());
+                        }
                     }
                 }
             }

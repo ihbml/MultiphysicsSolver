@@ -82,7 +82,7 @@ class RadiationConfig:
     enable_specular_sinkhorn: bool = True
     max_rad_iters: int = 120
     aa_depth: int = 6
-    exact_isotherm_bc: bool = False
+    exact_isotherm_bc: bool = True
     absorption_coeff: float = 1.0
     scattering_coeff: float = 0.0
     phase_anisotropy: float = 0.0

@@ -193,7 +193,7 @@ int32_t run_flow_ex_impl(
     const Vec3 mrf_orig{cfg.mrf_origin[0], cfg.mrf_origin[1], cfg.mrf_origin[2]};
     const double g_vec[3]{cfg.gravity[0], cfg.gravity[1], cfg.gravity[2]};
 
-    FlowExDivergenceState div_guard(pm, cfg.rho);
+    FlowExDivergenceState div_guard(pm, cfg.rho, u_io, n_cells);
 
     linear::AndersonAccelerator anderson(cfg.anderson_m > 0 ? cfg.anderson_m : 0, 1.0);
 
@@ -406,9 +406,20 @@ int32_t run_flow_ex_impl(
                             diag_unrel += diff + std::max(mf, 0.0);
                             mat.val[static_cast<size_t>(sparsity.cell_face_csr_pos[sk])] = -(diff + std::max(-mf, 0.0));
 
-                            // 1st-order bounded upwind (matches OpenFOAM "bounded Gauss upwind" & F-02 contract)
+                            // Keep 1st-order bounded upwind on steady SIMPLE (FAIR-01/FAIR-03 parity; no conv_scheme ABI field yet).
+                            // Use bounded 2nd-order linearUpwind deferred correction on transient PISO/PIMPLE.
                             const bool use_ho_vt = (outer >= 5);
                             const auto& g_vec_f = (comp == 0) ? gux : (comp == 1 ? guy : guz);
+                            if (has_transient) {
+                                const auto& uc_prev = *vel_prev_ptrs[comp];
+                                const double rho_f_dc = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
+                                const double co_f = std::abs(face_mass[sf]) * dt_safe / std::max(rho_f_dc * std::min(mesh.volume[pn], mesh.volume[nb]), 1e-30);
+                                const double dc_w = (co_f <= 1.0) ? 1.0 : (1.0 / co_f);
+                                b_i -= sgn * bounded_linear_upwind_dc(
+                                    face_mass[sf], uc_prev[static_cast<size_t>(pn)], uc_prev[static_cast<size_t>(nb)],
+                                    g_vec_f[pn], g_vec_f[nb], mesh.fcenter(f) - mesh.cell(pn), mesh.fcenter(f) - mesh.cell(nb), dc_w
+                                );
+                            }
 
                             // OpenFOAM "limited corrected 0.5" non-orthogonal cross-diffusion correction
                             const Vec3 gf = g_vec_f[pn] * (1.0 - beta) + g_vec_f[nb] * beta;
@@ -643,11 +654,7 @@ int32_t run_flow_ex_impl(
                     }
                 }
                 if (pass == n_piso - 1) {
-                    const double rho_f = (nb >= 0) ? 0.5 * (rho_cell[pn] + rho_cell[nb]) : rho_cell[pn];
-                    const double s2 = std::max(norm2(s_f), 1e-30);
-                    const double u_n_corr = face_mass[sf] / std::max(rho_f, 1e-30);
-                    u_face_prev[sf] = u_bar_curr[sf] + (s_f * ((u_n_corr - dot(u_bar_curr[sf], s_f)) / s2));
-                    u_bar_prev[sf] = u_bar_curr[sf];
+                    snapshot_corrected_face_vel(mesh, pm, region, ux, uy, uz, rho_cell, face_mass, u_bar_curr, u_face_prev, u_bar_prev, f);
                 }
             }
         }
@@ -670,28 +677,10 @@ int32_t run_flow_ex_impl(
             );
         }
 
-        // 6. Optional Anderson Acceleration with Diagonal Variable Scaling
+        // 6. Optional Anderson Acceleration with Block-Scaled (U, p[, T]) Vector
+        const bool energy_active = (cfg.enable_energy != 0 && t_io != nullptr);
         if (cfg.anderson_m > 0) {
-            std::vector<double> xk(nc * 4), gk_v(nc * 4), inv_sc(nc * 4, 1.0);
-            double umax = 1.0, pmax = 1.0;
-            for (size_t i = 0; i < nc; ++i) {
-                umax = std::max(umax, std::hypot(ux[i], std::hypot(uy[i], uz[i])));
-                pmax = std::max(pmax, std::abs(p[i]));
-            }
-            const double inv_u = 1.0 / umax;
-            const double inv_p = 1.0 / std::max(pmax, cfg.rho * umax * umax);
-            for (size_t i = 0; i < nc; ++i) {
-                xk[i * 4 + 0] = ux_prev[i]; gk_v[i * 4 + 0] = ux[i]; inv_sc[i * 4 + 0] = inv_u;
-                xk[i * 4 + 1] = uy_prev[i]; gk_v[i * 4 + 1] = uy[i]; inv_sc[i * 4 + 1] = inv_u;
-                xk[i * 4 + 2] = uz_prev[i]; gk_v[i * 4 + 2] = uz[i]; inv_sc[i * 4 + 2] = inv_u;
-                xk[i * 4 + 3] = p_prev[i];  gk_v[i * 4 + 3] = p[i];  inv_sc[i * 4 + 3] = inv_p;
-            }
-            const auto xm = anderson.step_scaled(xk, gk_v, inv_sc.data());
-            for (size_t i = 0; i < nc; ++i) {
-                if (region[i] == 0) {
-                    ux[i] = xm[i * 4 + 0]; uy[i] = xm[i * 4 + 1]; uz[i] = xm[i * 4 + 2]; p[i] = xm[i * 4 + 3];
-                }
-            }
+            apply_flow_ex_anderson(anderson, region, cfg.rho, energy_active, ux_prev, uy_prev, uz_prev, p_prev, t_prev, ux, uy, uz, p, temp);
         }
 
         const OuterResidualStats stats = compute_outer_residuals(
@@ -700,8 +689,8 @@ int32_t run_flow_ex_impl(
         );
         res_u = stats.res_u; res_p = stats.res_p; res_t = stats.res_t;
         outer_done = outer + 1;
-        if (div_guard.is_diverged(outer, region, stats.all_finite, res_u, ux, uy, uz, p, temp)) {
-            if (div_guard.rollback_count < 2 && div_guard.has_valid_prev) {
+        if (div_guard.is_diverged(outer, region, stats.all_finite, res_u, ux, uy, uz, p, temp, energy_active, has_transient)) {
+            if (!has_transient && div_guard.rollback_count < 2 && div_guard.has_valid_prev) {
                 div_guard.restore(ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, &u_face_prev, &u_bar_prev);
                 anderson.reset(); cached_p_amg.reset();
                 alpha_u = std::max(0.1, 0.5 * alpha_u);
@@ -722,11 +711,13 @@ int32_t run_flow_ex_impl(
         }
         div_guard.snapshot(ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, u_face_prev, u_bar_prev);
 
-        if (outer >= 2 && std::isfinite(res_u) && std::isfinite(res_p) &&
-            res_u < tol_rel && res_p < tol_rel && (!cfg.enable_energy || (std::isfinite(res_t) && res_t < tol_rel))) {
+        const bool step_conv = std::isfinite(res_u) && std::isfinite(res_p) &&
+            res_u < tol_rel && res_p < tol_rel && (!cfg.enable_energy || (std::isfinite(res_t) && res_t < tol_rel));
+        if (!has_transient && outer >= 2 && step_conv) {
             converged = true;
             break;
         }
+        if (has_transient) converged = step_conv;
         if (has_transient) {
             ux_old_n = ux; uy_old_n = uy; uz_old_n = uz; p_old_n = p; t_old_n = temp;
             tb1_old_n = turb1; tb2_old_n = turb2;

@@ -523,9 +523,9 @@ int32_t compute_boundary_forces_impl(
                 const double mu = mu_eff_cell ? std::max(mu_eff_cell[c], 0.0) : 0.0;
                 // Viscous force exerted ON the solid boundary in flow direction: +mu * dut / dn * area
                 const double coeff = mu * smag / dn;
-                fvx -= coeff * dut.x;
-                fvy -= coeff * dut.y;
-                fvz -= coeff * dut.z;
+                fvx += coeff * dut.x;
+                fvy += coeff * dut.y;
+                fvz += coeff * dut.z;
             }
             if (t_cell && kappa_eff_cell) {
                 const double kap = std::max(kappa_eff_cell[c], 0.0);

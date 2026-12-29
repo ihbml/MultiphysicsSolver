@@ -244,4 +244,30 @@ CFD_SOLVER_API int32_t cfd_solver_step_dpm_wallfilm(
     double* mass_summary_out          /* optional [4]: [m_part_after, m_film_added, m_evap_added, m_balance_err] */
 );
 
+CFD_SOLVER_API int32_t cfd_solver_step_dpm_wallfilm_ex(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    const int32_t* face_patch_ids,    /* optional [n_faces]; if null and patches given, built from patches */
+    int32_t n_patches,                /* number of entries in patches (0 for legacy all-wall fallback) */
+    const SolverPatchBcC* patches,    /* optional [n_patches] BC descriptors */
+    const double* u_gas_cell,         /* [3 * n_cells] */
+    const double* t_gas_cell,         /* [n_cells] */
+    const SolverVofConfigC* vof_cfg,
+    int32_t n_particles,
+    double* part_pos_io,              /* [3 * n_particles] */
+    double* part_vel_io,              /* [3 * n_particles] */
+    double* part_diam_io,             /* [n_particles] */
+    int64_t* part_cell_io,            /* [n_particles] O(1) CellFaceCSR host cell */
+    int32_t* part_state_io,           /* [n_particles] 0=active, 1=deposited, 2=evaporated, 3=escaped */
+    int32_t* total_hops_out,          /* optional scalar: total CellFaceCSR hops */
+    double* mass_summary_out,         /* optional [4]: [m_part_after, m_film_added, m_evap_added, m_balance_err] */
+    double* mass_escaped_out          /* optional scalar: mass escaped through open flow boundaries */
+);
+
 #include "cfd_solver_phase3f_abi.h"

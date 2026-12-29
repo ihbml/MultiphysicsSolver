@@ -5,12 +5,18 @@ from __future__ import annotations
 import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from backend.meshing.models import UnstructuredMesh
-from backend.solver.native_driver import SolverReportC, get_solver_dll
+from backend.solver.native_driver import (
+    PatchBC,
+    SolverPatchBcC,
+    SolverPatchBcType,
+    SolverReportC,
+    get_solver_dll,
+)
 
 
 class VofAdvectionMode(IntEnum):
@@ -118,7 +124,97 @@ def _bind_vof(dll: ctypes.CDLL) -> None:
         ctypes.c_int32, dbl_p, dbl_p, dbl_p, i64_p, i32_p, i32_p, dbl_p,
     ]
     dll.cfd_solver_step_dpm_wallfilm.restype = ctypes.c_int32
+    if hasattr(dll, "cfd_solver_step_dpm_wallfilm_ex"):
+        dll.cfd_solver_step_dpm_wallfilm_ex.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, i64_p, i64_p,
+            dbl_p, dbl_p, dbl_p, dbl_p,
+            i32_p, ctypes.c_int32, ctypes.POINTER(SolverPatchBcC),
+            dbl_p, dbl_p,
+            ctypes.POINTER(SolverVofConfigC),
+            ctypes.c_int32, dbl_p, dbl_p, dbl_p, i64_p, i32_p, i32_p, dbl_p, dbl_p,
+        ]
+        dll.cfd_solver_step_dpm_wallfilm_ex.restype = ctypes.c_int32
     dll._phase3e_bound = True
+
+
+def _infer_dpm_bc_type(name: str, patch_type_str: str = "") -> SolverPatchBcType:
+    pt = patch_type_str.strip().lower()
+    nm = name.strip().lower()
+    if pt == "empty" or "empty" in nm or "frontandback" in nm or "front_and_back" in nm:
+        return SolverPatchBcType.EMPTY
+    if pt in ("symmetry", "symmetryplane") or "symmetry" in nm or nm == "sym":
+        return SolverPatchBcType.SYMMETRY
+    if pt in ("wall", "mappedwall"):
+        return SolverPatchBcType.WALL_NOSLIP
+    if "outlet" in nm or "outflow" in nm or nm == "out" or "pressure_outlet" in nm:
+        return SolverPatchBcType.OUTLET_PRESSURE
+    if "inlet" in nm or "inflow" in nm or nm == "in":
+        return SolverPatchBcType.INLET_VELOCITY
+    return SolverPatchBcType.WALL_NOSLIP
+
+
+def _build_dpm_patch_inputs(
+    mesh: Any,
+    nf: int,
+    patches: Optional[Sequence[PatchBC]] = None,
+    face_patch_ids: Optional[np.ndarray] = None,
+) -> Tuple[Optional[np.ndarray], List[SolverPatchBcC]]:
+    p_c_list: List[SolverPatchBcC] = []
+    fpatch: Optional[np.ndarray] = (
+        np.ascontiguousarray(face_patch_ids, dtype=np.int32).reshape(nf)
+        if face_patch_ids is not None
+        else None
+    )
+    if patches is not None:
+        p_c_list = [p.to_c() for p in patches]
+        if fpatch is None and p_c_list:
+            fpatch = np.full(nf, -1, dtype=np.int32)
+            for idx, p in enumerate(patches):
+                s = int(p.start_face)
+                k = int(p.num_faces)
+                if k > 0 and 0 <= s and s + k <= nf:
+                    fpatch[s : s + k] = idx
+        return fpatch, p_c_list
+
+    boundaries = getattr(mesh, "boundaries", None)
+    if not boundaries:
+        return fpatch, p_c_list
+
+    meta = getattr(mesh, "metadata", None) or {}
+    pt_map = meta.get("patch_types", {}) if isinstance(meta, dict) else {}
+    inferred: List[PatchBC] = []
+    for idx, (pname, pinfo) in enumerate(boundaries.items()):
+        p_type_str = str(pt_map.get(pname, "")) if isinstance(pt_map, dict) else ""
+        if isinstance(pinfo, (tuple, list)) and len(pinfo) >= 2:
+            s_face, n_faces = int(pinfo[0]), int(pinfo[1])
+        elif isinstance(pinfo, dict):
+            s_face = int(pinfo.get("start_face", pinfo.get("startFace", 0)))
+            n_faces = int(pinfo.get("num_faces", pinfo.get("nFaces", 0)))
+            if not p_type_str:
+                p_type_str = str(pinfo.get("type", pinfo.get("patch_type", "")))
+        else:
+            s_face = int(getattr(pinfo, "start_face", getattr(pinfo, "startFace", 0)))
+            n_faces = int(getattr(pinfo, "num_faces", getattr(pinfo, "nFaces", 0)))
+            if not p_type_str:
+                p_type_str = str(getattr(pinfo, "type", getattr(pinfo, "patch_type", "")))
+        if n_faces <= 0 or s_face < 0 or s_face + n_faces > nf:
+            continue
+        inferred.append(
+            PatchBC(
+                name=str(pname),
+                start_face=s_face,
+                num_faces=n_faces,
+                bc_type=_infer_dpm_bc_type(str(pname), p_type_str),
+                patch_id=idx,
+            )
+        )
+    if inferred:
+        p_c_list = [p.to_c() for p in inferred]
+        if fpatch is None:
+            fpatch = np.full(nf, -1, dtype=np.int32)
+            for idx, p in enumerate(inferred):
+                fpatch[p.start_face : p.start_face + p.num_faces] = idx
+    return fpatch, p_c_list
 
 
 class MultiphaseVofSolver:
@@ -199,6 +295,8 @@ class MultiphaseVofSolver:
         *,
         t_gas: Optional[np.ndarray] = None,
         part_state: Optional[np.ndarray] = None,
+        patches: Optional[Sequence[PatchBC]] = None,
+        face_patch_ids: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         nc = int(mesh.num_cells)
         nf = int(mesh.num_faces)
@@ -223,6 +321,7 @@ class MultiphaseVofSolver:
         )
         hops = ctypes.c_int32(0)
         msum = np.zeros(4, dtype=np.float64)
+        mesc = ctypes.c_double(0.0)
         c_cfg = config.to_c()
 
         dbl_p = ctypes.POINTER(ctypes.c_double)
@@ -231,17 +330,36 @@ class MultiphaseVofSolver:
         def _dp(arr: Optional[np.ndarray]) -> Any:
             return arr.ctypes.data_as(dbl_p) if arr is not None else ctypes.cast(0, dbl_p)
 
-        rc = self._dll.cfd_solver_step_dpm_wallfilm(
-            nc, nf,
-            owner.ctypes.data_as(i64_p), neighbour.ctypes.data_as(i64_p),
-            _dp(cc), _dp(cv), _dp(fc), _dp(fa),
-            _dp(ug_a), _dp(tg_a), ctypes.byref(c_cfg),
-            n_p, _dp(pos_io), _dp(vel_io), _dp(diam_io),
-            cell_io.ctypes.data_as(i64_p), state_io.ctypes.data_as(i32_p),
-            ctypes.byref(hops), _dp(msum),
-        )
-        if rc != 0:
-            raise RuntimeError(f"cfd_solver_step_dpm_wallfilm failed with rc={rc}")
+        if hasattr(self._dll, "cfd_solver_step_dpm_wallfilm_ex"):
+            fpatch, p_c_list = _build_dpm_patch_inputs(mesh, nf, patches=patches, face_patch_ids=face_patch_ids)
+            n_patches = len(p_c_list)
+            p_arr = (SolverPatchBcC * n_patches)(*p_c_list) if n_patches > 0 else None
+            rc = self._dll.cfd_solver_step_dpm_wallfilm_ex(
+                nc, nf,
+                owner.ctypes.data_as(i64_p), neighbour.ctypes.data_as(i64_p),
+                _dp(cc), _dp(cv), _dp(fc), _dp(fa),
+                fpatch.ctypes.data_as(i32_p) if fpatch is not None else ctypes.cast(0, i32_p),
+                ctypes.c_int32(n_patches),
+                p_arr if p_arr is not None else ctypes.cast(0, ctypes.POINTER(SolverPatchBcC)),
+                _dp(ug_a), _dp(tg_a), ctypes.byref(c_cfg),
+                n_p, _dp(pos_io), _dp(vel_io), _dp(diam_io),
+                cell_io.ctypes.data_as(i64_p), state_io.ctypes.data_as(i32_p),
+                ctypes.byref(hops), _dp(msum), ctypes.byref(mesc),
+            )
+            if rc != 0:
+                raise RuntimeError(f"cfd_solver_step_dpm_wallfilm_ex failed with rc={rc}")
+        else:
+            rc = self._dll.cfd_solver_step_dpm_wallfilm(
+                nc, nf,
+                owner.ctypes.data_as(i64_p), neighbour.ctypes.data_as(i64_p),
+                _dp(cc), _dp(cv), _dp(fc), _dp(fa),
+                _dp(ug_a), _dp(tg_a), ctypes.byref(c_cfg),
+                n_p, _dp(pos_io), _dp(vel_io), _dp(diam_io),
+                cell_io.ctypes.data_as(i64_p), state_io.ctypes.data_as(i32_p),
+                ctypes.byref(hops), _dp(msum),
+            )
+            if rc != 0:
+                raise RuntimeError(f"cfd_solver_step_dpm_wallfilm failed with rc={rc}")
         return {
             "pos": pos_io,
             "vel": vel_io,
@@ -252,5 +370,6 @@ class MultiphaseVofSolver:
             "mass_after": float(msum[0]),
             "mass_film_added": float(msum[1]),
             "mass_evap_added": float(msum[2]),
+            "mass_escaped": float(mesc.value),
             "mass_balance_err": float(msum[3]),
         }

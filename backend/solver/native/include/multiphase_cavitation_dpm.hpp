@@ -148,7 +148,10 @@ inline void step_dpm_particles_csr(
     int64_t* part_cell_io,
     int32_t* part_state_io,
     int32_t* total_hops_out,
-    double* mass_summary_out
+    double* mass_summary_out,
+    int32_t n_patches = 0,
+    const SolverPatchBcC* patches = nullptr,
+    double* mass_escaped_out = nullptr
 ) {
     constexpr double kPi = 3.14159265358979323846;
     const double dt = std::max(cfg.dt, 0.0);
@@ -162,7 +165,7 @@ inline void step_dpm_particles_csr(
         return (kPi / 6.0) * rho_p * d * d * d;
     };
 
-    double m_init = 0.0, m_after = 0.0, m_film = 0.0, m_evap = 0.0;
+    double m_init = 0.0, m_after = 0.0, m_film = 0.0, m_evap = 0.0, m_esc = 0.0;
     int32_t hops = 0;
 
     for (int32_t p = 0; p < n_particles; ++p) {
@@ -181,6 +184,7 @@ inline void step_dpm_particles_csr(
         double m_cur = mp0;
         double m_film_p = 0.0;
         double m_evap_p = 0.0;
+        double m_esc_p = 0.0;
         int32_t state = 0;
 
         // Coupled per-cell-transit drag + Ranz-Marshall d^2 evaporation + Bai-Gosman wall impact.
@@ -278,7 +282,32 @@ inline void step_dpm_particles_csr(
                 cid = hit_other;
                 ++hops;
             } else {
-                // Boundary wall impact -> Bai-Gosman Weber-number deposition vs rebound/splash
+                // Dispatch boundary interaction by patch BC type when metadata is provided.
+                const int32_t pid = mesh.faces.patch_idx[static_cast<size_t>(hit_face)];
+                int32_t bc_type = BC_WALL_NOSLIP;
+                if (patches && pid >= 0 && pid < n_patches) {
+                    bc_type = patches[static_cast<size_t>(pid)].bc_type;
+                }
+                if (bc_type == BC_OUTLET_PRESSURE || bc_type == BC_INLET_VELOCITY) {
+                    // Open flow boundary: particle escapes the domain (state = 3).
+                    m_esc_p += m_cur;
+                    m_cur = 0.0;
+                    d_cur = 0.0;
+                    state = 3; // escaped
+                    t_rem = 0.0;
+                    break;
+                }
+                if (bc_type == BC_EMPTY || bc_type == BC_SYMMETRY) {
+                    // 2D empty / symmetry plane: specular reflection, zero deposition, keep active.
+                    const double vn_signed = dot(vp, hit_n_out);
+                    if (vn_signed > 0.0) {
+                        vp = vp - hit_n_out * (2.0 * vn_signed);
+                    }
+                    const double eps_nudge = 1e-12 * std::max(1.0, norm(mesh.fcenter(hit_face) - mesh.cell(cid)));
+                    xp = xp - hit_n_out * eps_nudge;
+                    continue;
+                }
+                // Wall / unknown patch (legacy fallback) -> Bai-Gosman Weber-number deposition vs rebound/splash
                 const double vn = std::abs(dot(vp, hit_n_out));
                 const double we = rho_p * vn * vn * d_cur / sigma;
                 if (we < 1320.0) {
@@ -312,15 +341,17 @@ inline void step_dpm_particles_csr(
         part_state_io[p] = state;
         m_film += m_film_p;
         m_evap += m_evap_p;
+        m_esc += m_esc_p;
         if (state == 0) m_after += drop_mass(d_cur);
     }
 
     if (total_hops_out) *total_hops_out = hops;
+    if (mass_escaped_out) *mass_escaped_out = m_esc;
     if (mass_summary_out) {
         mass_summary_out[0] = m_after;
         mass_summary_out[1] = m_film;
         mass_summary_out[2] = m_evap;
-        mass_summary_out[3] = std::abs((m_after + m_film + m_evap) - m_init);
+        mass_summary_out[3] = std::abs((m_after + m_film + m_evap + m_esc) - m_init);
     }
 }
 

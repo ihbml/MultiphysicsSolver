@@ -220,7 +220,7 @@ class SolidFsiSolver:
         Args:
             mesh: Unstructured 3D mesh in SI metres.
             config: Solid-FVM solver configuration.
-            bc_type_face: Per-face BC type [n_faces] (0=traction, 1=Dirichlet, 2=Householder symmetry, 3=pressure).
+            bc_type_face: Per-face BC type [n_faces] (0=traction, 1=Dirichlet, 2=Householder symmetry, 3=pressure, 4=empty 2D plane strain).
             bc_val_face: Per-face BC values [n_faces, 3].
             t_cell: Optional cell temperatures [n_cells] in Kelvin.
             u_init: Optional initial displacement [n_cells, 3].

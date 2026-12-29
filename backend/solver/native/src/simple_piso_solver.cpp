@@ -15,6 +15,204 @@
 
 namespace cfd_solver {
 
+namespace {
+
+// Diagonal Incomplete LU (DILU) preconditioned BiCGSTAB for sorted CSR rows.
+// Falls back cleanly to Jacobi-preconditioned linear::solve_bicgstab on singular or non-finite factors.
+linear::SolveReport solve_bicgstab_dilu(
+    const linear::CSR<double>& a,
+    const std::vector<double>& b,
+    const std::vector<int>& diag_pos,
+    double tol,
+    int max_steps,
+    const std::vector<double>* x_init = nullptr,
+    double rel_drop = 0.0
+) {
+    const int n = a.n;
+    if (n <= 0 || static_cast<int>(diag_pos.size()) != n) {
+        return linear::solve_bicgstab(a, b, nullptr, tol, max_steps, x_init, rel_drop);
+    }
+    std::vector<double> d_work(static_cast<size_t>(n), 0.0);
+    std::vector<double> inv_d(static_cast<size_t>(n), 1.0);
+    for (int i = 0; i < n; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        const int dp = diag_pos[si];
+        if (dp < a.row[si] || dp >= a.row[si + 1]) {
+            return linear::solve_bicgstab(a, b, nullptr, tol, max_steps, x_init, rel_drop);
+        }
+        d_work[si] = a.val[static_cast<size_t>(dp)];
+    }
+    for (int i = 0; i < n; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        const double di = d_work[si];
+        const double aii = a.val[static_cast<size_t>(diag_pos[si])];
+        if (!std::isfinite(di) || std::abs(di) < 1e-30 || (aii > 0.0 && di <= 0.0)) {
+            return linear::solve_bicgstab(a, b, nullptr, tol, max_steps, x_init, rel_drop);
+        }
+        const double id = 1.0 / di;
+        inv_d[si] = id;
+        const int r_end = a.row[si + 1];
+        for (int k = diag_pos[si] + 1; k < r_end; ++k) {
+            const int j = a.col[static_cast<size_t>(k)];
+            if (j <= i) continue;
+            const int jb = a.row[static_cast<size_t>(j)];
+            const int je = diag_pos[static_cast<size_t>(j)];
+            auto it = std::lower_bound(a.col.begin() + jb, a.col.begin() + je, i);
+            if (it != a.col.begin() + je && *it == i) {
+                const size_t pos_ji = static_cast<size_t>(it - a.col.begin());
+                d_work[static_cast<size_t>(j)] -= a.val[pos_ji] * id * a.val[static_cast<size_t>(k)];
+            }
+        }
+    }
+    if (!is_all_finite(inv_d)) {
+        return linear::solve_bicgstab(a, b, nullptr, tol, max_steps, x_init, rel_drop);
+    }
+    auto apply_dilu = [&](const std::vector<double>& vin, std::vector<double>& zout) {
+        for (int i = 0; i < n; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            double s = vin[si];
+            const int dp = diag_pos[si];
+            for (int k = a.row[si]; k < dp; ++k) {
+                s -= a.val[static_cast<size_t>(k)] * zout[static_cast<size_t>(a.col[static_cast<size_t>(k)])];
+            }
+            zout[si] = s * inv_d[si];
+        }
+        for (int i = n - 1; i >= 0; --i) {
+            const size_t si = static_cast<size_t>(i);
+            const int dp = diag_pos[si];
+            const int re = a.row[si + 1];
+            double s = 0.0;
+            for (int k = dp + 1; k < re; ++k) {
+                s += a.val[static_cast<size_t>(k)] * zout[static_cast<size_t>(a.col[static_cast<size_t>(k)])];
+            }
+            zout[si] -= s * inv_d[si];
+        }
+    };
+
+    linear::SolveReport out;
+    out.x = x_init ? *x_init : std::vector<double>(static_cast<size_t>(n), 0.0);
+    std::vector<double> ax(static_cast<size_t>(n), 0.0), r(static_cast<size_t>(n));
+    a.multiply_into(out.x, ax);
+    #pragma omp parallel for schedule(static) if (n > 4096)
+    for (int i = 0; i < n; ++i) r[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - ax[static_cast<size_t>(i)];
+    const double b_norm = std::max(tree_norm(b), 1e-30);
+    const double r0_norm = tree_norm(r);
+    const double target = std::max(tol * b_norm, (rel_drop > 0.0) ? (rel_drop * r0_norm) : 0.0);
+    if (r0_norm <= tol * b_norm) {
+        out.converged = true;
+        linear::assess_residual(a, b, out);
+        return out;
+    }
+
+    std::vector<double> r0 = r, pv(static_cast<size_t>(n), 0.0), v(static_cast<size_t>(n), 0.0);
+    std::vector<double> s(static_cast<size_t>(n), 0.0), ph(static_cast<size_t>(n), 0.0);
+    std::vector<double> sh(static_cast<size_t>(n), 0.0), t(static_cast<size_t>(n), 0.0);
+    double rho_old = 1.0, alpha = 1.0, omega = 1.0;
+
+    for (int it = 0; it < max_steps; ++it) {
+        const double rn = tree_norm(r);
+        if (!std::isfinite(rn)) return linear::solve_bicgstab(a, b, nullptr, tol, max_steps, x_init, rel_drop);
+        if (it > 0 && rn <= target) { out.converged = true; break; }
+        const double rho = tree_dot(r0, r);
+        if (!std::isfinite(rho) || std::abs(rho) < 1e-300 || std::abs(omega) < 1e-300) { out.stagnated = true; break; }
+        const double beta = (rho / rho_old) * (alpha / omega);
+        #pragma omp parallel for schedule(static) if (n > 4096)
+        for (int i = 0; i < n; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            pv[si] = r[si] + beta * (pv[si] - omega * v[si]);
+        }
+        apply_dilu(pv, ph);
+        a.multiply_into(ph, v);
+        const double den = tree_dot(r0, v);
+        if (!std::isfinite(den) || std::abs(den) < 1e-300) { out.stagnated = true; break; }
+        alpha = rho / den;
+        #pragma omp parallel for schedule(static) if (n > 4096)
+        for (int i = 0; i < n; ++i) s[static_cast<size_t>(i)] = r[static_cast<size_t>(i)] - alpha * v[static_cast<size_t>(i)];
+        if (tree_norm(s) <= target) {
+            #pragma omp parallel for schedule(static) if (n > 4096)
+            for (int i = 0; i < n; ++i) out.x[static_cast<size_t>(i)] += alpha * ph[static_cast<size_t>(i)];
+            ++out.iterations;
+            out.converged = true;
+            break;
+        }
+        apply_dilu(s, sh);
+        a.multiply_into(sh, t);
+        const double tt = tree_dot(t, t);
+        if (!std::isfinite(tt) || tt < 1e-300) { out.stagnated = true; break; }
+        omega = tree_dot(t, s) / tt;
+        #pragma omp parallel for schedule(static) if (n > 4096)
+        for (int i = 0; i < n; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            out.x[si] += alpha * ph[si] + omega * sh[si];
+            r[si] = s[si] - omega * t[si];
+        }
+        rho_old = rho;
+        ++out.iterations;
+        if (it % 8 == 7) {
+            a.multiply_into(out.x, ax);
+            #pragma omp parallel for schedule(static) if (n > 4096)
+            for (int i = 0; i < n; ++i) r[static_cast<size_t>(i)] = b[static_cast<size_t>(i)] - ax[static_cast<size_t>(i)];
+        }
+    }
+    if (!is_all_finite(out.x)) return linear::solve_bicgstab(a, b, nullptr, tol, max_steps, x_init, rel_drop);
+    if (rel_drop <= 0.0) linear::assess_residual(a, b, out);
+    return out;
+}
+
+struct SimpleDivGuard {
+    double u_scale_ref = 1.0, u_div_limit = 1e6, p_div_limit = 1e12;
+    bool has_valid_prev = false;
+    std::vector<double> ux_g, uy_g, uz_g, p_g, t_g, fm_g;
+
+    SimpleDivGuard(const PatchMap& pm, double rho, const std::vector<double>& ux0, const std::vector<double>& uy0, const std::vector<double>& uz0) {
+        double p_bc_ref = 0.0;
+        for (const auto& pbc : pm.patches) {
+            if (pbc.bc_type == BC_INLET_VELOCITY || pbc.bc_type == BC_MOVING_WALL) {
+                u_scale_ref = std::max(u_scale_ref, std::hypot(pbc.u_val[0], std::hypot(pbc.u_val[1], pbc.u_val[2])));
+            }
+            if (pbc.bc_type == BC_OUTLET_PRESSURE) p_bc_ref = std::max(p_bc_ref, std::abs(pbc.p_val));
+        }
+        for (size_t i = 0; i < ux0.size(); ++i) {
+            u_scale_ref = std::max(u_scale_ref, std::hypot(ux0[i], std::hypot(uy0[i], uz0[i])));
+        }
+        const double p_scale_ref = std::max({1e5, std::abs(rho) * u_scale_ref * u_scale_ref, p_bc_ref});
+        u_div_limit = std::max(1e6, 1e4 * u_scale_ref);
+        p_div_limit = std::max(1e12, 1e6 * p_scale_ref);
+    }
+
+    bool is_diverged(
+        int outer, bool has_transient, const std::vector<int32_t>& region, bool stats_finite, double res_u,
+        const std::vector<double>& ux, const std::vector<double>& uy, const std::vector<double>& uz,
+        const std::vector<double>& p, const std::vector<double>& temp, bool check_t
+    ) const noexcept {
+        if (!stats_finite) return true;
+        double u_max = 0.0, p_abs_max = 0.0;
+        for (size_t i = 0; i < ux.size(); ++i) {
+            if (region[i] != 0) continue;
+            const double um = std::hypot(ux[i], std::hypot(uy[i], uz[i]));
+            const double pa = std::abs(p[i]);
+            if (!std::isfinite(um) || !std::isfinite(pa) || (check_t && !std::isfinite(temp[i]))) return true;
+            u_max = std::max(u_max, um);
+            p_abs_max = std::max(p_abs_max, pa);
+        }
+        if (u_max > u_div_limit || p_abs_max > p_div_limit) return true;
+        if (has_transient && u_max > 1e3 * u_scale_ref && std::isfinite(res_u) && res_u > 1e2) return true;
+        return (outer >= 5 && std::isfinite(res_u) && res_u > 1e4 && u_max > 1e3 * u_scale_ref);
+    }
+
+    void snapshot(const std::vector<double>& ux, const std::vector<double>& uy, const std::vector<double>& uz,
+                  const std::vector<double>& p, const std::vector<double>& t, const std::vector<double>& fm) {
+        has_valid_prev = true; ux_g = ux; uy_g = uy; uz_g = uz; p_g = p; t_g = t; fm_g = fm;
+    }
+    void restore(std::vector<double>& ux, std::vector<double>& uy, std::vector<double>& uz,
+                 std::vector<double>& p, std::vector<double>& t, std::vector<double>& fm) const {
+        if (!has_valid_prev) return;
+        ux = ux_g; uy = uy_g; uz = uz_g; p = p_g; t = t_g; fm = fm_g;
+    }
+};
+
+} // namespace
+
 int32_t run_flow_impl(
     int64_t n_cells,
     int64_t n_faces,
@@ -172,7 +370,9 @@ int32_t run_flow_impl(
 
     const bool is_simple = (cfg.coupling_mode == SOLVER_MODE_SIMPLE);
     const bool is_piso = (cfg.coupling_mode == SOLVER_MODE_PISO);
+    const bool is_pimple = (cfg.coupling_mode == SOLVER_MODE_PIMPLE);
     const bool has_transient = !is_simple && (cfg.dt > 0.0);
+    SimpleDivGuard div_guard(pm, cfg.rho, ux, uy, uz);
     const double dt_safe = (cfg.dt > 0.0) ? cfg.dt : 1e30;
     const double alpha_u = is_simple ? std::clamp(cfg.alpha_u > 0.0 ? cfg.alpha_u : 0.7, 0.05, 1.0) : 1.0;
     const double alpha_p = is_simple ? std::clamp(cfg.alpha_p > 0.0 ? cfg.alpha_p : 0.3, 0.05, 1.0) : 1.0;
@@ -216,6 +416,9 @@ int32_t run_flow_impl(
     };
 
     std::vector<double> ux_old_t = ux, uy_old_t = uy, uz_old_t = uz, t_old_t = temp;
+    std::vector<double> ux_old2_t = ux, uy_old2_t = uy, uz_old2_t = uz, t_old2_t = temp;
+    std::vector<Vec3> u_face_old2_n = u_face_prev, u_bar_old2_n = u_bar_prev;
+    bool has_old2 = false;
     std::unique_ptr<linear::AMG> cached_p_amg;
 
     for (int outer = 0; outer < n_outer; ++outer) {
@@ -226,7 +429,12 @@ int32_t run_flow_impl(
         const std::vector<double> fm_prev = face_mass;
         const std::vector<double> t_prev = temp;
 
-        if (is_piso) {
+        if (is_piso || is_pimple) {
+            if (outer >= 1) {
+                ux_old2_t = ux_old_t; uy_old2_t = uy_old_t; uz_old2_t = uz_old_t; t_old2_t = t_old_t;
+                u_face_old2_n = u_face_old_n; u_bar_old2_n = u_bar_old_n;
+                has_old2 = true;
+            }
             ux_old_t = ux;
             uy_old_t = uy;
             uz_old_t = uz;
@@ -246,6 +454,7 @@ int32_t run_flow_impl(
             std::vector<double> vel_comps[3]{ux, uy, uz};
             const std::vector<double>* vel_prev_ptrs[3]{&ux_prev, &uy_prev, &uz_prev};
             const std::vector<double>* vel_old_t_ptrs[3]{&ux_old_t, &uy_old_t, &uz_old_t};
+            const std::vector<double>* vel_old2_t_ptrs[3]{&ux_old2_t, &uy_old2_t, &uz_old2_t};
             const std::vector<Vec3>* grad_u_ptrs[3]{&grad_ux, &grad_uy, &grad_uz};
 
             for (int comp = 0; comp < 3; ++comp) {
@@ -264,10 +473,16 @@ int32_t run_flow_impl(
                             continue;
                         }
                         const double v_i = mesh.volume[si];
-                        const double transient_diag = has_transient ? (cfg.rho * v_i / dt_safe) : 0.0;
+                        const double a_dt = has_transient ? (cfg.rho * v_i / dt_safe) : 0.0;
+                        const double transient_diag = has_old2 ? (1.5 * a_dt) : a_dt;
                         double diag_unrel = transient_diag + std::max(-div_m[si], 0.0);
                         const double gp_comp = (comp == 0) ? gradp[si].x : (comp == 1 ? gradp[si].y : gradp[si].z);
-                        double rhs_i = transient_diag * (*vel_old_t_ptrs[comp])[si] - v_i * gp_comp;
+                        const double rhs_time = has_transient
+                            ? (a_dt * (has_old2
+                                ? (2.0 * (*vel_old_t_ptrs[comp])[si] - 0.5 * (*vel_old2_t_ptrs[comp])[si])
+                                : (*vel_old_t_ptrs[comp])[si]))
+                            : 0.0;
+                        double rhs_i = rhs_time - v_i * gp_comp;
 
                         int64_t r0 = 0, r1 = 0;
                         mesh.cell_faces.row_bounds(i, r0, r1);
@@ -363,8 +578,8 @@ int32_t run_flow_impl(
                 if (failed.load()) {
                     throw std::runtime_error("momentum assembly failed in OpenMP region");
                 }
-                const auto srep = linear::solve_bicgstab(
-                    mat, rhs, nullptr, std::min(lin_tol, 1e-8),
+                const auto srep = solve_bicgstab_dilu(
+                    mat, rhs, sparsity.diag_pos, std::min(lin_tol, 1e-8),
                     is_simple ? 35 : 400, vel_prev_ptrs[comp], is_simple ? 0.05 : 0.0
                 );
                 total_linear_iters += srep.iterations;
@@ -403,10 +618,12 @@ int32_t run_flow_impl(
                             const double d_bar = directional_mobility(d_bar_v, s_f);
                             const double ap_bar = directional_mobility(ap_bar_v, s_f);
                             const double v_f = (1.0 - beta) * mesh.volume[static_cast<size_t>(pn)] + beta * mesh.volume[static_cast<size_t>(nb)];
+                            const Vec3 uf_old_eff = has_old2 ? (u_face_old_n[sf] * 2.0 - u_face_old2_n[sf] * 0.5) : u_face_old_n[sf];
+                            const Vec3 ub_old_eff = has_old2 ? (u_bar_old_n[sf] * 2.0 - u_bar_old2_n[sf] * 0.5) : u_bar_old_n[sf];
                             const auto uf_t = ops::consistent_rhie_chow_face_velocity<double>(
                                 ops::Vec3T<double>(u_bar), ops::Vec3T<double>(u_face_prev[sf]),
-                                ops::Vec3T<double>(u_bar_prev[sf]), ops::Vec3T<double>(u_face_old_n[sf]),
-                                ops::Vec3T<double>(u_bar_old_n[sf]),
+                                ops::Vec3T<double>(u_bar_prev[sf]), ops::Vec3T<double>(uf_old_eff),
+                                ops::Vec3T<double>(ub_old_eff),
                                 d_bar, mesh.faces.alpha[sf], ops::Vec3T<double>(s_f), ops::Vec3T<double>(mesh.fdelta(f)),
                                 p[static_cast<size_t>(nb)] - p[static_cast<size_t>(pn)], ops::Vec3T<double>(gp_bar),
                                 alpha_u, cfg.rho, v_f, dt_safe, ap_bar, has_transient
@@ -432,10 +649,12 @@ int32_t run_flow_impl(
                                 const Vec3 s_f = mesh.farea(f);
                                 const double d_dir = directional_mobility(d_u[static_cast<size_t>(pn)], s_f);
                                 const double ap_dir = directional_mobility(a_p_unrel[static_cast<size_t>(pn)], s_f);
+                                const Vec3 uf_old_eff = has_old2 ? (u_face_old_n[sf] * 2.0 - u_face_old2_n[sf] * 0.5) : u_face_old_n[sf];
+                                const Vec3 ub_old_eff = has_old2 ? (u_bar_old_n[sf] * 2.0 - u_bar_old2_n[sf] * 0.5) : u_bar_old_n[sf];
                                 const auto uf_t = ops::consistent_rhie_chow_face_velocity<double>(
                                     ops::Vec3T<double>(up), ops::Vec3T<double>(u_face_prev[sf]),
-                                    ops::Vec3T<double>(u_bar_prev[sf]), ops::Vec3T<double>(u_face_old_n[sf]),
-                                    ops::Vec3T<double>(u_bar_old_n[sf]),
+                                    ops::Vec3T<double>(u_bar_prev[sf]), ops::Vec3T<double>(uf_old_eff),
+                                    ops::Vec3T<double>(ub_old_eff),
                                     d_dir, mesh.faces.alpha[sf], ops::Vec3T<double>(s_f), ops::Vec3T<double>(mesh.fdelta(f)),
                                     pb - p[static_cast<size_t>(pn)], ops::Vec3T<double>(gp_now[static_cast<size_t>(pn)]),
                                     alpha_u, cfg.rho, mesh.volume[static_cast<size_t>(pn)], dt_safe,
@@ -583,17 +802,31 @@ int32_t run_flow_impl(
                     project_component_zero_mean(p, mesh.volume, pa);
                 }
 
-                // Snapshot face velocity history for consistent Rhie-Chow
+                // Snapshot corrected face velocity history for consistent Rhie-Chow
                 for (int64_t f = 0; f < n_faces; ++f) {
                     const size_t sf = static_cast<size_t>(f);
                     const double smag2 = norm2(mesh.farea(f));
                     if (smag2 > 1e-30) {
+                        const int64_t pn = mesh.faces.owner[sf], nb = mesh.faces.neighbor[sf];
+                        Vec3 ub_corr = u_bar_curr[sf];
+                        if (nb >= 0 && region[static_cast<size_t>(pn)] == 0 && region[static_cast<size_t>(nb)] == 0) {
+                            const double beta = mesh.faces.beta[sf];
+                            ub_corr = Vec3{ux[static_cast<size_t>(pn)], uy[static_cast<size_t>(pn)], uz[static_cast<size_t>(pn)]} * (1.0 - beta) +
+                                      Vec3{ux[static_cast<size_t>(nb)], uy[static_cast<size_t>(nb)], uz[static_cast<size_t>(nb)]} * beta;
+                        } else if (nb < 0 && region[static_cast<size_t>(pn)] == 0) {
+                            const int32_t pi = mesh.faces.patch_idx[sf];
+                            const int32_t bt = (pi >= 0) ? pm.patches[static_cast<size_t>(pi)].bc_type : BC_WALL_NOSLIP;
+                            if (bt == BC_OUTLET_PRESSURE) {
+                                ub_corr = Vec3{ux[static_cast<size_t>(pn)], uy[static_cast<size_t>(pn)], uz[static_cast<size_t>(pn)]};
+                            }
+                        }
                         const Vec3 sf_vec = mesh.farea(f);
-                        const double u_n = face_mass[sf] / (cfg.rho * std::sqrt(smag2));
-                        const Vec3 n_unit = sf_vec / std::sqrt(smag2);
-                        const Vec3 tang = u_bar_curr[sf] - n_unit * dot(u_bar_curr[sf], n_unit);
+                        const double smag = std::sqrt(smag2);
+                        const double u_n = face_mass[sf] / (cfg.rho * smag);
+                        const Vec3 n_unit = sf_vec / smag;
+                        const Vec3 tang = ub_corr - n_unit * dot(ub_corr, n_unit);
                         u_face_prev[sf] = tang + n_unit * u_n;
-                        u_bar_prev[sf] = u_bar_curr[sf];
+                        u_bar_prev[sf] = ub_corr;
                     }
                 }
             }
@@ -621,9 +854,10 @@ int32_t run_flow_impl(
             for (int64_t i = 0; i < n_cells; ++i) {
                 const size_t si = static_cast<size_t>(i);
                 const double v_i = mesh.volume[si];
-                const double stor = has_transient ? (cfg.rho * cfg.cp * v_i / dt_safe) : 0.0;
+                const double a_dt_t = has_transient ? (cfg.rho * cfg.cp * v_i / dt_safe) : 0.0;
+                const double stor = has_old2 ? (1.5 * a_dt_t) : a_dt_t;
                 double diag_unrel = stor;
-                double rhs_i = stor * t_old_t[si];
+                double rhs_i = has_transient ? (a_dt_t * (has_old2 ? (2.0 * t_old_t[si] - 0.5 * t_old2_t[si]) : t_old_t[si])) : 0.0;
 
                 int64_t r0 = 0, r1 = 0;
                 mesh.cell_faces.row_bounds(i, r0, r1);
@@ -684,7 +918,7 @@ int32_t run_flow_impl(
                 tmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = diag_rel;
                 trhs[si] = rhs_i;
             }
-            const auto ts = linear::solve_bicgstab(tmat, trhs, nullptr, std::min(lin_tol, 1e-10), 600, &temp);
+            const auto ts = solve_bicgstab_dilu(tmat, trhs, sparsity.diag_pos, std::min(lin_tol, 1e-10), 600, &temp);
             total_linear_iters += ts.iterations;
             temp = ts.x;
         }
@@ -711,15 +945,46 @@ int32_t run_flow_impl(
             mesh, region, has_fluid_cells, cfg.rho, tol_rel,
             ux, uy, uz, p, temp, ux_prev, uy_prev, uz_prev, p_prev, t_prev, face_mass, cfg.enable_energy != 0
         );
-        if (!stats.all_finite) {
-            throw std::domain_error("Non-finite field encountered during SIMPLE/PISO iteration");
-        }
         res_u = stats.res_u;
         res_p = stats.res_p;
         res_t = stats.res_t;
         max_cont_err = stats.max_cont_err;
         mass_imb = stats.mass_imb;
         outer_done = outer + 1;
+        if (div_guard.is_diverged(outer, has_transient, region, stats.all_finite, res_u, ux, uy, uz, p, temp, cfg.enable_energy != 0)) {
+            div_guard.restore(ux, uy, uz, p, temp, face_mass);
+            for (int64_t i = 0; i < n_cells; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                u_io[3 * i + 0] = ux[si]; u_io[3 * i + 1] = uy[si]; u_io[3 * i + 2] = uz[si];
+                p_io[i] = p[si];
+                if (cfg.enable_energy && t_io) t_io[i] = temp[si];
+            }
+            if (face_mass_out) {
+                for (int64_t f = 0; f < n_faces; ++f) {
+                    face_mass_out[mesh.faces.orig_face_id[static_cast<size_t>(f)]] = face_mass[static_cast<size_t>(f)];
+                }
+            }
+            const auto t_div = std::chrono::steady_clock::now();
+            if (report_out) {
+                *report_out = SolverReportC{};
+                report_out->status = CFD_SOLVER_DIVERGED;
+                report_out->iterations = outer_done;
+                report_out->converged = 0;
+                report_out->pressure_solves = total_p_solves;
+                report_out->n_seg0_fast = mesh.n_seg0();
+                report_out->n_seg1_corr = mesh.n_seg1();
+                report_out->residual_u = res_u;
+                report_out->residual_p = res_p;
+                report_out->residual_t = res_t;
+                report_out->max_continuity_err = max_cont_err;
+                report_out->mass_imbalance = mass_imb;
+                report_out->linear_iters_total = total_linear_iters;
+                report_out->aa_steps_accepted = aa.accepted_steps;
+                report_out->elapsed_ms = std::chrono::duration<double, std::milli>(t_div - t0).count();
+            }
+            return CFD_SOLVER_DIVERGED;
+        }
+        div_guard.snapshot(ux, uy, uz, p, temp, face_mass);
 
         const bool flow_ok = !has_fluid_cells ||
             (std::isfinite(res_u) && std::isfinite(res_p) && std::isfinite(max_cont_err) &&
