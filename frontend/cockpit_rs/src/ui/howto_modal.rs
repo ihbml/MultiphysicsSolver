@@ -103,48 +103,41 @@ pub fn draw_howto_modal(ctx: &egui::Context, state: &mut CockpitState) {
 
 fn draw_workflow_tab(ui: &mut egui::Ui, state: &mut CockpitState, close_clicked: &mut bool) {
     let t = current_tokens(ui.ctx());
-    let steps: [(&str, &str, &str, Color32, WorkspaceTab); 6] = [
+    let steps: [(&str, &str, &str, Color32, WorkspaceTab); 5] = [
         (
             "01",
-            "CAD & Domain",
-            "Import .step / .stl / .obj / .prt in SI metres, check watertight status and farfield blockage gizmos.",
+            "Setup (Outline Tree & Task Pages)",
+            "Import CAD, configure Mesh/y+, pick Ansys-dense Models, Materials (Studio), Cell Zones, and Per-Patch BCs.",
             ELECTRIC_BLUE,
-            WorkspaceTab::CadDomain,
+            WorkspaceTab::Setup,
         ),
         (
             "02",
-            "Meshing",
-            "Inspect surface skewness with unlit Ampel LUT, verify boundary layers and target y+ before solving.",
-            ACID_LIME,
-            WorkspaceTab::Meshing,
-        ),
-        (
-            "03",
-            "Physics & Ansys Constants",
-            "Configure k-omega SST / k-epsilon constants, thermal Wall BCs, Shell Conduction, Radiation, and Coupling Graph.",
-            AMBER_GOLD,
-            WorkspaceTab::Physics,
-        ),
-        (
-            "04",
             "Solve & Mesh Quality",
-            "Run coupled FVM iterations, watch residuals, inspect defect cell callouts, and pause/resume anytime.",
+            "Switch Solution Methods/Controls/Init, run coupled iterations, watch residuals, and inspect defect callouts.",
             ELECTRIC_VIOLET,
             WorkspaceTab::Solve,
         ),
         (
-            "05",
+            "03",
             "Post-Processing",
-            "Analyze unlit Oklab fields (Inferno / Viridis), drag section planes & line probes, or run SI calculator.",
+            "Analyze unlit Oklab fields (Inferno / Viridis), drag section planes & splines, or export HTML/CSV reports.",
             ROSE_RED,
             WorkspaceTab::Post,
         ),
         (
-            "06",
+            "04",
             "Compare & Pareto",
             "Compare A/B designs with Wipe/Split mode, zero-locked dT diverging scale, and Pareto KPI ledger.",
             EMERALD_OK,
             WorkspaceTab::Compare,
+        ),
+        (
+            "05",
+            "Param & Opt (Block Stack & DAG)",
+            "Edit [P]-bound parameters, inspect the Coupling Graph, manage Design Points (DP0..DPn), and send to Compare.",
+            AMBER_GOLD,
+            WorkspaceTab::ParamOpt,
         ),
     ];
 

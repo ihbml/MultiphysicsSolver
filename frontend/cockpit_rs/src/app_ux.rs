@@ -55,14 +55,17 @@ pub fn handle_extended_shortcuts(
         if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) {
             state.redo();
         }
+        if i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
+            state.setup_tree.tree_collapsed = false;
+            state.setup_tree.focus_filter_requested = true;
+        }
         if i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift {
             let target_tab = [
-                (egui::Key::Num1, WorkspaceTab::CadDomain),
-                (egui::Key::Num2, WorkspaceTab::Meshing),
-                (egui::Key::Num3, WorkspaceTab::Physics),
-                (egui::Key::Num4, WorkspaceTab::Solve),
-                (egui::Key::Num5, WorkspaceTab::Post),
-                (egui::Key::Num6, WorkspaceTab::Compare),
+                (egui::Key::Num1, WorkspaceTab::Setup),
+                (egui::Key::Num2, WorkspaceTab::Solve),
+                (egui::Key::Num3, WorkspaceTab::Post),
+                (egui::Key::Num4, WorkspaceTab::Compare),
+                (egui::Key::Num5, WorkspaceTab::ParamOpt),
             ]
             .into_iter()
             .find_map(|(k, tab)| i.key_pressed(k).then_some(tab));

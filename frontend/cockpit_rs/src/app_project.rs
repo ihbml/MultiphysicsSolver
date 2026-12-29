@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 
 use crate::app_post_viz::{apply_project_field_presets, collect_project_field_presets};
-use crate::io::{ProjectIntent, ProjectMeshConfig, ProjectRefinementZone};
+use crate::io::{
+    ProjectCellZone, ProjectDesignPoint, ProjectInitConfig, ProjectIntent, ProjectMeshConfig,
+    ProjectParamBinding, ProjectPatchBc, ProjectRefinementZone, ProjectReportDef,
+};
 use crate::ipc::IpcClient;
 use crate::state::backend_session::{BackendAction, RefinementZoneSpec, SolverExecMode};
 use crate::state::physics_catalog;
@@ -154,6 +157,115 @@ pub fn trigger_open_project(state: &mut CockpitState) {
         }
     }
     apply_project_field_presets(state, intent.field_presets);
+    if !intent.patch_bcs.is_empty() {
+        for pb in intent.patch_bcs {
+            let entry = state.setup_tree.patch_bcs.entry(pb.patch_id).or_insert_with(|| {
+                crate::state::setup_tree::PatchBcConfig::from_patch_entry(&crate::state::PatchEntry {
+                    id: pb.patch_id,
+                    name: pb.patch_name.clone(),
+                    bc_type: pb.flow_bc_kind.clone(),
+                    visible: true,
+                    triangle_count: 0,
+                })
+            });
+            entry.patch_name = pb.patch_name;
+            entry.flow_bc_kind = pb.flow_bc_kind;
+            entry.velocity_mag_ms = pb.velocity_mag_ms;
+            entry.gauge_pressure_pa = pb.gauge_pressure_pa;
+            entry.thermal_bc_mode = pb.thermal_bc_mode;
+            entry.wall_temp_k = pb.wall_temp_k;
+            entry.heat_flux_w_m2 = pb.heat_flux_w_m2;
+            entry.h_conv_w_m2k = pb.h_conv_w_m2k;
+            entry.t_free_stream_k = pb.t_free_stream_k;
+            entry.shell_conduction_enabled = pb.shell_enabled;
+            entry.shell_thickness_m = pb.shell_thickness_m;
+            entry.shell_layers = pb.shell_layers;
+            entry.shell_k_wm_k = pb.shell_k_wm_k;
+            entry.r_contact_m2kw = pb.r_contact_m2kw;
+            entry.spatial_rule_dsl = pb.spatial_rule_dsl;
+        }
+    }
+    if !intent.cell_zones.is_empty() {
+        state.setup_tree.cell_zones = intent
+            .cell_zones
+            .into_iter()
+            .map(|z| {
+                let mut cz = crate::state::setup_tree::CellZoneConfig {
+                    name: z.name,
+                    kind: z.kind,
+                    material: z.material,
+                    mrf_enabled: z.mrf_enabled,
+                    mrf_rpm: z.mrf_rpm,
+                    mrf_axis: [0.0, 1.0, 0.0],
+                    mrf_origin: [0.0; 3],
+                    porous_enabled: z.porous_enabled,
+                    darcy_d: [1.0e5; 3],
+                    forchheimer_f: [0.0; 3],
+                    heat_source_w_m3: z.heat_source_w_m3,
+                    fixed_values_enabled: false,
+                    battery_role: z.battery_role,
+                };
+                if cz.kind.is_empty() { cz.kind = "fluid".into(); }
+                cz
+            })
+            .collect();
+    }
+    if !intent.report_defs.is_empty() {
+        state.setup_tree.report_defs = intent
+            .report_defs
+            .into_iter()
+            .map(|r| crate::state::setup_tree::ReportDefinitionEntry {
+                name: r.name,
+                kind: r.kind,
+                targets: r.targets_csv.split(',').map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).collect(),
+                field: r.field,
+                direction: [1.0, 0.0, 0.0],
+                report_plot: r.report_plot,
+                report_file: r.report_file,
+                stop_enabled: r.stop_enabled,
+                stop_std_tol: r.stop_std_tol,
+                stop_window_iters: 25,
+                valid: true,
+            })
+            .collect();
+    }
+    if let Some(ic) = intent.initialization {
+        state.setup_tree.init_cfg.method = ic.method;
+        state.setup_tree.init_cfg.ref_zone = ic.ref_zone;
+        state.setup_tree.init_cfg.init_p_pa = ic.init_p_pa;
+        state.setup_tree.init_cfg.init_t_k = ic.init_t_k;
+        state.setup_tree.init_cfg.init_u_ms = ic.init_u_ms;
+        state.setup_tree.init_cfg.warmstart_ip_path = ic.warmstart_ip_path;
+    }
+    if !intent.param_bindings.is_empty() {
+        state.setup_tree.param_bindings = intent
+            .param_bindings
+            .into_iter()
+            .map(|b| crate::state::setup_tree::ParamBinding {
+                id: b.id,
+                label: b.label,
+                unit: b.unit,
+                base_value: b.base_value,
+                min_value: b.min_value,
+                max_value: b.max_value,
+            })
+            .collect();
+    }
+    if !intent.design_points.is_empty() {
+        state.setup_tree.design_points = intent
+            .design_points
+            .into_iter()
+            .map(|dp| crate::state::setup_tree::DesignPointRow {
+                name: dp.name,
+                inputs: dp.inputs_csv.split(',').filter_map(|p| p.split_once('=').and_then(|(k, v)| v.trim().parse().ok().map(|f| (k.trim().to_string(), f)))).collect(),
+                cd_counts: dp.cd_counts,
+                dp0_loss_pct: dp.dp0_loss_pct,
+                tmax_k: dp.tmax_k,
+                mass_kg: dp.mass_kg,
+                status: dp.status,
+            })
+            .collect();
+    }
     if let Some(th) = intent.ui_theme.as_deref().and_then(CockpitThemeId::from_id_str) {
         state.ui_theme = th;
         state.theme_dirty = true;
@@ -180,7 +292,7 @@ pub fn trigger_save_project(state: &mut CockpitState) {
         }
     }
     let intent = ProjectIntent {
-        schema_version: 4,
+        schema_version: 5,
         geometry_name: state.surface.name.clone(),
         import_unit: state.import_unit.clone(),
         fluid_material: state.selected_fluid_material.clone(),
@@ -240,6 +352,44 @@ pub fn trigger_save_project(state: &mut CockpitState) {
             state.backend.display_units.length.label().to_string(),
         ]),
         module_params,
+        patch_bcs: state.setup_tree.patch_bcs.values().map(|pb| ProjectPatchBc {
+            patch_id: pb.patch_id, patch_name: pb.patch_name.clone(), flow_bc_kind: pb.flow_bc_kind.clone(),
+            velocity_mag_ms: pb.velocity_mag_ms, gauge_pressure_pa: pb.gauge_pressure_pa,
+            thermal_bc_mode: pb.thermal_bc_mode.clone(), wall_temp_k: pb.wall_temp_k,
+            heat_flux_w_m2: pb.heat_flux_w_m2, h_conv_w_m2k: pb.h_conv_w_m2k,
+            t_free_stream_k: pb.t_free_stream_k, shell_enabled: pb.shell_conduction_enabled,
+            shell_thickness_m: pb.shell_thickness_m, shell_layers: pb.shell_layers,
+            shell_k_wm_k: pb.shell_k_wm_k, r_contact_m2kw: pb.r_contact_m2kw,
+            spatial_rule_dsl: pb.spatial_rule_dsl.clone(),
+        }).collect(),
+        cell_zones: state.setup_tree.cell_zones.iter().map(|z| ProjectCellZone {
+            name: z.name.clone(), kind: z.kind.clone(), material: z.material.clone(),
+            mrf_enabled: z.mrf_enabled, mrf_rpm: z.mrf_rpm, porous_enabled: z.porous_enabled,
+            heat_source_w_m3: z.heat_source_w_m3, battery_role: z.battery_role.clone(),
+        }).collect(),
+        report_defs: state.setup_tree.report_defs.iter().map(|r| ProjectReportDef {
+            name: r.name.clone(), kind: r.kind.clone(), field: r.field.clone(),
+            targets_csv: r.targets.join(","), report_plot: r.report_plot,
+            report_file: r.report_file, stop_enabled: r.stop_enabled, stop_std_tol: r.stop_std_tol,
+        }).collect(),
+        initialization: Some(ProjectInitConfig {
+            method: state.setup_tree.init_cfg.method.clone(),
+            ref_zone: state.setup_tree.init_cfg.ref_zone.clone(),
+            init_p_pa: state.setup_tree.init_cfg.init_p_pa,
+            init_t_k: state.setup_tree.init_cfg.init_t_k,
+            init_u_ms: state.setup_tree.init_cfg.init_u_ms,
+            warmstart_ip_path: state.setup_tree.init_cfg.warmstart_ip_path.clone(),
+        }),
+        param_bindings: state.setup_tree.param_bindings.iter().map(|b| ProjectParamBinding {
+            id: b.id.clone(), label: b.label.clone(), unit: b.unit.clone(),
+            base_value: b.base_value, min_value: b.min_value, max_value: b.max_value,
+        }).collect(),
+        design_points: state.setup_tree.design_points.iter().map(|dp| ProjectDesignPoint {
+            name: dp.name.clone(),
+            inputs_csv: dp.inputs.iter().map(|(k, v)| format!("{k}={v:.6}")).collect::<Vec<_>>().join(","),
+            cd_counts: dp.cd_counts, dp0_loss_pct: dp.dp0_loss_pct,
+            tmax_k: dp.tmax_k, mass_kg: dp.mass_kg, status: dp.status.clone(),
+        }).collect(),
     };
     state.last_status_msg = match intent.save_to_path(&path) {
         Ok(()) => format!("Saved {}", path.display()),

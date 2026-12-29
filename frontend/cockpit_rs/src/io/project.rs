@@ -3,31 +3,24 @@
 use std::fs;
 use std::path::Path;
 
+use super::project_v5::{
+    append_v5_sections, v5_section_from_header, PendingV5, ProjectCellZone, ProjectDesignPoint,
+    ProjectInitConfig, ProjectParamBinding, ProjectPatchBc, ProjectReportDef, V5Section,
+};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectFieldPreset {
-    pub field: String,
-    pub colormap: String,
-    pub discrete_bands: u32,
-    pub reverse_lut: bool,
-    pub log_scale: bool,
-    pub zero_lock: bool,
+    pub field: String, pub colormap: String, pub discrete_bands: u32,
+    pub reverse_lut: bool, pub log_scale: bool, pub zero_lock: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ProjectRefinementZone {
-    pub target_patch: String,
-    pub level: u32,
-    pub radius_m: f64,
-    pub size_m: Option<f64>,
-}
+pub struct ProjectRefinementZone { pub target_patch: String, pub level: u32, pub radius_m: f64, pub size_m: Option<f64> }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectMeshConfig {
-    pub base_cell_mm: f64,
-    pub domain_mode: String,
-    pub bl_layers: u32,
-    pub bl_growth_ratio: f64,
-    pub bl_first_layer_um: f64,
+    pub base_cell_mm: f64, pub domain_mode: String, pub bl_layers: u32,
+    pub bl_growth_ratio: f64, pub bl_first_layer_um: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +49,12 @@ pub struct ProjectIntent {
     pub target_residual: Option<f64>,
     pub display_units: Option<[String; 3]>,
     pub module_params: Vec<(String, String, String)>,
+    pub patch_bcs: Vec<ProjectPatchBc>,
+    pub cell_zones: Vec<ProjectCellZone>,
+    pub report_defs: Vec<ProjectReportDef>,
+    pub initialization: Option<ProjectInitConfig>,
+    pub param_bindings: Vec<ProjectParamBinding>,
+    pub design_points: Vec<ProjectDesignPoint>,
 }
 
 impl ProjectIntent {
@@ -139,12 +138,16 @@ impl ProjectIntent {
             out.push_str(&format!("variant = \"{}\"\n", escape_toml_str(variant)));
         }
 
-        for (key, module, val) in &self.module_params {
+        for (module, key, val) in &self.module_params {
             out.push_str("\n[[module_params]]\n");
             out.push_str(&format!("key = \"{}\"\n", escape_toml_str(key)));
             out.push_str(&format!("module = \"{}\"\n", escape_toml_str(module)));
             out.push_str(&format!("val = \"{}\"\n", escape_toml_str(val)));
         }
+        append_v5_sections(
+            &self.patch_bcs, &self.cell_zones, &self.report_defs,
+            self.initialization.as_ref(), &self.param_bindings, &self.design_points, &mut out,
+        );
         out
     }
 
@@ -254,7 +257,7 @@ impl ProjectIntent {
                     }
                 }
                 Section::ModuleParams => {
-                    let (k, m, v) = cur_param.as_mut().ok_or_else(|| format!("line {line_no}: internal module_params parser error"))?;
+                    let (m, k, v) = cur_param.as_mut().ok_or_else(|| format!("line {line_no}: internal module_params parser error"))?;
                     match key {
                         "key" => set_once(k, parse_toml_str(val, line_no)?, section, key, line_no)?,
                         "module" => set_once(m, parse_toml_str(val, line_no)?, section, key, line_no)?,
@@ -262,6 +265,7 @@ impl ProjectIntent {
                         _ => return Err(format!("line {line_no}: unknown key '{key}' in [[module_params]]")),
                     }
                 }
+                Section::V5(vs) => p.v5.parse_v5_line(vs, key, val, line_no)?,
             }
         }
         flush_active(section, &mut cur_mod, &mut cur_param, &mut cur_zone, &mut cur_preset, &mut p, s.lines().count().max(1))?;
@@ -284,7 +288,7 @@ impl ProjectIntent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Section { None, Project, Materials, Coupling, Domain, Mesh, Solver, Display, RefinementZones, FieldPresets, Modules, ModuleParams }
+enum Section { None, Project, Materials, Coupling, Domain, Mesh, Solver, Display, RefinementZones, FieldPresets, Modules, ModuleParams, V5(V5Section) }
 
 impl Section {
     fn name(self) -> &'static str {
@@ -294,6 +298,7 @@ impl Section {
             Self::Solver => "[solver]", Self::Display => "[display]",
             Self::RefinementZones => "[[refinement_zones]]", Self::FieldPresets => "[[field_presets]]",
             Self::Modules => "[[modules]]", Self::ModuleParams => "[[module_params]]",
+            Self::V5(vs) => vs.name(),
         }
     }
 }
@@ -334,10 +339,12 @@ struct PendingProject {
     write_interval: Option<f64>, target_residual: Option<f64>,
     disp_temp: Option<String>, disp_pressure: Option<String>, disp_length: Option<String>,
     refinement_zones: Vec<ProjectRefinementZone>, field_presets: Vec<ProjectFieldPreset>,
+    v5: PendingV5,
 }
 
 impl PendingProject {
     fn finish(self) -> Result<ProjectIntent, String> {
+        let v5 = self.v5.finish()?;
         let mesh = if self.seen_mesh { Some(self.mesh.finish()?) } else { None };
         let display_units = if self.seen_display {
             Some([
@@ -363,6 +370,8 @@ impl PendingProject {
             solver_mode: self.solver_mode, mpi_ranks: self.mpi_ranks, end_time: self.end_time,
             write_interval: self.write_interval, target_residual: self.target_residual,
             display_units, module_params: self.module_params,
+            patch_bcs: v5.patch_bcs, cell_zones: v5.cell_zones, report_defs: v5.report_defs,
+            initialization: v5.initialization, param_bindings: v5.param_bindings, design_points: v5.design_points,
         })
     }
 }
@@ -380,7 +389,14 @@ fn parse_section_header(line: &str, p: &mut PendingProject, line_no: usize) -> R
         "[[field_presets]]" => Section::FieldPresets,
         "[[modules]]" => Section::Modules,
         "[[module_params]]" => Section::ModuleParams,
-        _ => return Err(format!("line {line_no}: unknown or malformed section '{line}'")),
+        other => {
+            if let Some(vs) = v5_section_from_header(other) {
+                p.v5.enter_section(vs, line_no)?;
+                Section::V5(vs)
+            } else {
+                return Err(format!("line {line_no}: unknown or malformed section '{line}'"));
+            }
+        }
     };
     Ok(sec)
 }
@@ -399,15 +415,16 @@ fn flush_active(
         Section::ModuleParams => flush_module_param(cur_param, &mut p.module_params, line_no),
         Section::RefinementZones => flush_zone(cur_zone, &mut p.refinement_zones, line_no),
         Section::FieldPresets => flush_field_preset(cur_preset, &mut p.field_presets, line_no),
+        Section::V5(vs) => p.v5.flush_section(vs, line_no),
         _ => Ok(()),
     }
 }
 
 fn flush_module_param(cur: &mut Option<(Option<String>, Option<String>, Option<String>)>, out: &mut Vec<(String, String, String)>, line_no: usize) -> Result<(), String> {
-    if let Some((k, m, v)) = cur.take() {
+    if let Some((m, k, v)) = cur.take() {
         out.push((
-            k.ok_or_else(|| format!("line {line_no}: [[module_params]] entry missing 'key'"))?,
             m.ok_or_else(|| format!("line {line_no}: [[module_params]] entry missing 'module'"))?,
+            k.ok_or_else(|| format!("line {line_no}: [[module_params]] entry missing 'key'"))?,
             v.ok_or_else(|| format!("line {line_no}: [[module_params]] entry missing 'val'"))?,
         ));
     }
@@ -459,7 +476,7 @@ fn flush_field_preset(cur: &mut Option<PendingFieldPreset>, out: &mut Vec<Projec
     Ok(())
 }
 
-fn parse_bool(raw: &str, line_no: usize) -> Result<bool, String> {
+pub(super) fn parse_bool(raw: &str, line_no: usize) -> Result<bool, String> {
     match raw {
         "true" => Ok(true),
         "false" => Ok(false),
@@ -489,7 +506,7 @@ fn strip_inline_comment(raw: &str) -> &str {
     raw
 }
 
-fn escape_toml_str(s: &str) -> String {
+pub(super) fn escape_toml_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -503,7 +520,7 @@ fn escape_toml_str(s: &str) -> String {
     out
 }
 
-fn parse_toml_str(raw: &str, line_no: usize) -> Result<String, String> {
+pub(super) fn parse_toml_str(raw: &str, line_no: usize) -> Result<String, String> {
     if let Some(inner) = raw.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
         if inner.contains('\'') { return Err(format!("line {line_no}: unexpected quote in literal string")); }
         return Ok(inner.to_string());
@@ -536,7 +553,7 @@ fn parse_unicode_escape(chars: &mut std::str::Chars<'_>, digits: usize, line_no:
     char::from_u32(code).ok_or_else(|| format!("line {line_no}: invalid unicode scalar 0x{hex}"))
 }
 
-fn parse_u32(raw: &str, line_no: usize) -> Result<u32, String> {
+pub(super) fn parse_u32(raw: &str, line_no: usize) -> Result<u32, String> {
     raw.parse::<u32>().map_err(|_| format!("line {line_no}: invalid u32 '{raw}'"))
 }
 
@@ -544,7 +561,7 @@ fn parse_usize(raw: &str, line_no: usize) -> Result<usize, String> {
     raw.parse::<usize>().map_err(|_| format!("line {line_no}: invalid usize '{raw}'"))
 }
 
-fn parse_f64(raw: &str, line_no: usize) -> Result<f64, String> {
+pub(super) fn parse_f64(raw: &str, line_no: usize) -> Result<f64, String> {
     match raw {
         "nan" | "+nan" | "-nan" => Ok(f64::NAN),
         "inf" | "+inf" => Ok(f64::INFINITY),
@@ -572,7 +589,7 @@ fn parse_f32_triple(raw: &str, line_no: usize) -> Result<[f32; 3], String> {
     Ok([parse_f32(parts[0], line_no)?, parse_f32(parts[1], line_no)?, parse_f32(parts[2], line_no)?])
 }
 
-fn fmt_f64(v: f64) -> String {
+pub(super) fn fmt_f64(v: f64) -> String {
     if v.is_nan() { return "nan".to_string(); }
     if v.is_infinite() { return if v.is_sign_negative() { "-inf" } else { "inf" }.to_string(); }
     let s = format!("{v}");
@@ -610,6 +627,7 @@ mod tests {
             mesh: None, refinement_zones: Vec::new(), field_presets: Vec::new(), ui_theme: None,
             cad_path: None, case_dir: None, solver_mode: None, mpi_ranks: None, end_time: None,
             write_interval: None, target_residual: None, display_units: None, module_params: Vec::new(),
+            patch_bcs: Vec::new(), cell_zones: Vec::new(), report_defs: Vec::new(), initialization: None, param_bindings: Vec::new(), design_points: Vec::new(),
         };
         let t1 = intent.to_toml_string();
         let parsed = ProjectIntent::from_toml_string(&t1).expect("valid TOML");
@@ -640,6 +658,7 @@ mod tests {
             field_presets: Vec::new(), ui_theme: None,
             cad_path: None, case_dir: None, solver_mode: None, mpi_ranks: None, end_time: None,
             write_interval: None, target_residual: None, display_units: None, module_params: Vec::new(),
+            patch_bcs: Vec::new(), cell_zones: Vec::new(), report_defs: Vec::new(), initialization: None, param_bindings: Vec::new(), design_points: Vec::new(),
         };
         let toml_v2 = v2.to_toml_string();
         assert!(toml_v2.find("[domain]").unwrap() < toml_v2.find("[mesh]").unwrap());
@@ -668,6 +687,7 @@ mod tests {
             ui_theme: Some("t4".to_string()),
             cad_path: None, case_dir: None, solver_mode: None, mpi_ranks: None, end_time: None,
             write_interval: None, target_residual: None, display_units: None, module_params: Vec::new(),
+            patch_bcs: Vec::new(), cell_zones: Vec::new(), report_defs: Vec::new(), initialization: None, param_bindings: Vec::new(), design_points: Vec::new(),
         };
         let toml_v3 = v3.to_toml_string();
         assert!(toml_v3.contains("[[field_presets]]"));
@@ -687,24 +707,61 @@ mod tests {
             mesh: Some(ProjectMeshConfig { base_cell_mm: 2.5, domain_mode: "external".to_string(), bl_layers: 8, bl_growth_ratio: 1.15, bl_first_layer_um: 25.0 }),
             refinement_zones: vec![ProjectRefinementZone { target_patch: "throat".to_string(), level: 3, radius_m: 0.02, size_m: Some(0.0005) }],
             field_presets: vec![ProjectFieldPreset { field: "Pressure".to_string(), colormap: "CoolWarm".to_string(), discrete_bands: 16, reverse_lut: false, log_scale: false, zero_lock: true }],
-            ui_theme: Some("t1".to_string()),
-            cad_path: Some("C:\\models\\nozzle_v4.step".to_string()),
-            case_dir: Some("C:\\cases\\nozzle_run1".to_string()),
-            solver_mode: Some("multiphysics".to_string()),
-            mpi_ranks: Some(8),
-            end_time: Some(250.0),
-            write_interval: Some(25.0),
-            target_residual: Some(1.0e-6),
+            ui_theme: Some("t1".to_string()), cad_path: Some("C:\\models\\nozzle_v4.step".to_string()),
+            case_dir: Some("C:\\cases\\nozzle_run1".to_string()), solver_mode: Some("multiphysics".to_string()),
+            mpi_ranks: Some(8), end_time: Some(250.0), write_interval: Some(25.0), target_residual: Some(1.0e-6),
             display_units: Some(["C".to_string(), "kPa".to_string(), "mm".to_string()]),
             module_params: vec![
-                ("turbulence_model".to_string(), "Flow".to_string(), "kOmegaSST".to_string()),
-                ("radiation".to_string(), "Energy".to_string(), "P1".to_string()),
+                ("Flow".to_string(), "turbulence_model".to_string(), "kOmegaSST".to_string()),
+                ("Energy".to_string(), "radiation".to_string(), "P1".to_string()),
             ],
+            patch_bcs: Vec::new(), cell_zones: Vec::new(), report_defs: Vec::new(), initialization: None, param_bindings: Vec::new(), design_points: Vec::new(),
         };
         let toml_v4 = v4.to_toml_string();
         assert!(toml_v4.contains("[solver]") && toml_v4.contains("[display]") && toml_v4.contains("[[module_params]]"));
+        assert!(toml_v4.contains("key = \"turbulence_model\"\nmodule = \"Flow\"\nval = \"kOmegaSST\""));
         let parsed = ProjectIntent::from_toml_string(&toml_v4).expect("parse v4 TOML");
         assert_eq!(parsed, v4);
         assert_eq!(parsed.to_toml_string(), toml_v4);
+    }
+
+    #[test]
+    fn project_toml_v5_roundtrip_and_v4_backcompat() {
+        let v5 = ProjectIntent {
+            schema_version: 5, geometry_name: "pack_v5.step".to_string(), import_unit: "mm".to_string(),
+            fluid_material: "Air".to_string(), solid_material: "Al_6061".to_string(),
+            active_modules: vec![("Flow".to_string(), "RANS".to_string())],
+            cht_scheme: "Coupled".to_string(), cht_r_contact: 1.5e-5, spatial_rules_count: 1,
+            farfield_multipliers: [3.0, 5.0, 2.5], mrf_rpm: 2400.0, mesh: None,
+            refinement_zones: Vec::new(), field_presets: Vec::new(), ui_theme: Some("t2".to_string()),
+            cad_path: None, case_dir: None, solver_mode: None, mpi_ranks: Some(4), end_time: Some(100.0),
+            write_interval: None, target_residual: Some(1.0e-5), display_units: None,
+            module_params: vec![("Energy".to_string(), "thermal_bc_mode".to_string(), "s:Mixed".to_string())],
+            patch_bcs: vec![ProjectPatchBc {
+                patch_id: 2, patch_name: "hot_wall".to_string(), flow_bc_kind: "No-Slip Wall".to_string(),
+                velocity_mag_ms: 0.0, gauge_pressure_pa: 0.0, thermal_bc_mode: "Mixed".to_string(),
+                wall_temp_k: 360.0, heat_flux_w_m2: 1200.0, h_conv_w_m2k: 45.0, t_free_stream_k: 298.15,
+                shell_enabled: true, shell_thickness_m: 0.002, shell_layers: 3, shell_k_wm_k: 167.0,
+                r_contact_m2kw: 2.0e-5, spatial_rule_dsl: Some("y > 0.01".to_string()),
+            }],
+            cell_zones: vec![ProjectCellZone { name: "impeller".into(), kind: "fluid".into(), material: "Air".into(), mrf_enabled: true, mrf_rpm: 2400.0, porous_enabled: false, heat_source_w_m3: 0.0, battery_role: "none".into() }],
+            report_defs: vec![ProjectReportDef { name: "dp_total".into(), kind: "surface_area_avg".into(), field: "p".into(), targets_csv: "inlet,outlet".into(), report_plot: true, report_file: true, stop_enabled: true, stop_std_tol: 1.0e-4 }],
+            initialization: Some(ProjectInitConfig { method: "hybrid".into(), ref_zone: "impeller".into(), init_p_pa: 101325.0, init_t_k: 300.0, init_u_ms: [12.5, 0.0, -1.25], warmstart_ip_path: "run0/warm.ip".into() }),
+            param_bindings: vec![ProjectParamBinding { id: "inlet_u".into(), label: "Inlet Velocity".into(), unit: "m/s".into(), base_value: 12.5, min_value: 5.0, max_value: 25.0 }],
+            design_points: vec![ProjectDesignPoint { name: "DP0".into(), inputs_csv: "inlet_u=12.5".into(), cd_counts: 285.4, dp0_loss_pct: 1.8, tmax_k: 358.2, mass_kg: 1.42, status: "up_to_date".into() }],
+        };
+        let toml_v5 = v5.to_toml_string();
+        assert!(toml_v5.contains("key = \"thermal_bc_mode\"\nmodule = \"Energy\"\nval = \"s:Mixed\""));
+        for hdr in ["[initialization]", "[[patch_bcs]]", "[[cell_zones]]", "[[report_defs]]", "[[param_bindings]]", "[[design_points]]"] {
+            assert!(toml_v5.contains(hdr), "missing section {hdr}");
+        }
+        let parsed_v5 = ProjectIntent::from_toml_string(&toml_v5).expect("parse v5 TOML");
+        assert_eq!(parsed_v5, v5);
+        assert_eq!(parsed_v5.to_toml_string(), toml_v5);
+        let v4_toml = "[project]\ngeometry_name = \"old_v4.stp\"\nimport_unit = \"m\"\nschema_version = 4\n\n[materials]\nfluid_material = \"Air\"\nsolid_material = \"Steel\"\n\n[coupling]\ncht_r_contact = 0.0\ncht_scheme = \"Coupled\"\n\n[domain]\nfarfield_multipliers = [2.0, 4.0, 2.0]\nmrf_rpm = 0.0\nspatial_rules_count = 0\n\n[[module_params]]\nkey = \"urf_p\"\nmodule = \"Numerics\"\nval = \"f:0.3\"\n";
+        let p4 = ProjectIntent::from_toml_string(v4_toml).expect("parse v4 backcompat");
+        assert_eq!(p4.schema_version, 4);
+        assert_eq!(p4.module_params, vec![("Numerics".to_string(), "urf_p".to_string(), "f:0.3".to_string())]);
+        assert!(p4.patch_bcs.is_empty() && p4.cell_zones.is_empty() && p4.report_defs.is_empty() && p4.initialization.is_none() && p4.param_bindings.is_empty() && p4.design_points.is_empty());
     }
 }

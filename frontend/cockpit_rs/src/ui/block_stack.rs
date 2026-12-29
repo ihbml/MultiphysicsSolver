@@ -19,7 +19,7 @@ use crate::ui::theme::{
 };
 
 pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
-    if state.zen_mode || state.tab == WorkspaceTab::Solve {
+    if state.zen_mode || !matches!(state.tab, WorkspaceTab::Post | WorkspaceTab::ParamOpt) {
         return;
     }
     let t = current_tokens(ctx);
@@ -40,11 +40,11 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                 return;
             }
 
-            let show_core_blocks = state.tab != WorkspaceTab::Physics;
+            let show_core_blocks = state.tab != WorkspaceTab::ParamOpt;
             let total_active = state.active_blocks.len() + if show_core_blocks { 2 } else { 0 };
             ui.horizontal(|ui| {
-                let heading = if state.tab == WorkspaceTab::Physics {
-                    "Active Physics Pipeline"
+                let heading = if state.tab == WorkspaceTab::ParamOpt {
+                    "Param & Pipeline Stack"
                 } else {
                     "Simulation Setup"
                 };
@@ -84,7 +84,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
                     let tab_key = state.tab as u8;
                     let geo_exp_id = ui.id().with(("blk_01_geo_expanded", tab_key));
                     let mut geo_expanded = ui.data_mut(|d| {
-                        *d.get_temp_mut_or(geo_exp_id, state.tab == WorkspaceTab::CadDomain)
+                        *d.get_temp_mut_or(geo_exp_id, false)
                     });
 
                     draw_striped_card(ui, ELECTRIC_BLUE, |ui| {
@@ -184,7 +184,7 @@ pub fn draw_block_stack(ctx: &egui::Context, state: &mut CockpitState) {
 
                     let mesh_exp_id = ui.id().with(("blk_02_mesh_expanded", tab_key));
                     let mut mesh_expanded = ui.data_mut(|d| {
-                        *d.get_temp_mut_or(mesh_exp_id, state.tab == WorkspaceTab::Meshing)
+                        *d.get_temp_mut_or(mesh_exp_id, false)
                     });
                     let yplus_tmp_id = ui.id().with("blk_02_target_y_plus");
                     let linked_yplus = state.active_blocks.iter().find_map(|b| {

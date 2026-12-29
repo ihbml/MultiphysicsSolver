@@ -230,4 +230,191 @@ Gemäß `AGENTS.md` Regel 6 bleibt jede Rust-Datei fokussiert und strikt `< 800`
 * [ ] **Solve & Post Produktivität:** Live-Monitor-Plots (`Cd`, `Cl`, `Δp0`, `T_max`, `mass_imbalance`), Run-Log-Viewer, Surface-/Volume-Integrals, Scalar-Threshold, Video-/PNG-Sequenz-Export, Volumennetz-Slicing im `Meshing`-Tab.
 * [ ] **AnsysOptions-Subdialoge & Ergonomie:** `WJ-BSL-EARSM`/GEKO, Multiphase `Phases`/`Interaction`, DPM `Injections...`, Battery `Conductive Zones`/`Contacts`, HEX `Define...`, Species-Mechanismus-Picker, alle 24 Backend-Module; vollständiges Undo/Redo, Dirty-Exit-Guard, Drag-and-Drop, Multi-Patch-Auswahl, `hovered_patch`-Highlight, konsistente `DisplayUnitPrefs`, Parametric-DOE & volle Phase-4-Optimierungs-UI.
 
+---
+
+## 8. Architektur-Leitfaden: Material Library & Creator („Material Studio“) im Rust-Cockpit (`frontend/cockpit_rs/`, Stand: 2026-12-29 — **Kern & UI umgesetzt**)
+
+> **Ziel:** Ablösung des bisherigen starren Einzelformulars ([`material_editor_modal.rs`](file:///G:/Datein/Projects/CFDSolver/frontend/cockpit_rs/src/ui/material_editor_modal.rs)) durch ein vollwertiges **Engineering-Data-Studio** in **Ansys-Mechanik-Tiefe** und **gleichwertiger Fluid-/Multiphysik-Tiefe** — inklusive 4 Eingabemodi, animierter Hover-Erklärungen, Experiment-Curve-Fitting und eingebautem Stoff-Simulator (Backend-Gegenstück: [`SUGGESTIONS_BACKEND.md` §19](SUGGESTIONS_BACKEND.md)).
+
+### 8.1 Layout & UI-Struktur (3 Bereiche, 100 % `current_tokens`-themed für `T1`–`T6`)
+1. **Linke Spalte — Durchsuchbare Material-Bibliothek & Ansys-artige Eigenschafts-Toolbox:**
+   * **Tab 1 (`Library`):** Filter (`All | Gas | Liquid | Solid | Catalyst/Porous | Mixture | Custom`), Volltextsuche, Badges (`Built-in` read-only vs. `Custom`), Aktionen `+ New`, `Clone to Custom`, `Delete`, `Import Cantera/Chemkin/CSV` sowie eine **Kompatibilitäts-Ampel** gegen die aktuell aktiven Physik-Module (*„Fehlt für aktive Module: `emissivity`, `lj_sigma`“*).
+   * **Tab 2 (`Property Toolbox`):** Datengetrieben aus `materials.catalog_schema` gruppiert (Mechanik in voller Ansys-Tiefe: Linear/Hyperelastisch, Plastizität, Kriechen, Lebensdauer, Festigkeit/Tsai-Wu/Puck, Viskoelastisch/Prony, CZM/Bruch, Geomechanik, SMA, Verbund; sowie gleich tiefe Fluid-/Multiphysik-Gruppen: EOS/Realgas, Rheologie/Viskoelastisches Fluid, Transport/LJ, Phasenwechsel/Kavitation, Strahlung/Fresnel, Katalyse/Monolith/CVI, Poroakustik JCA, EM/$B(H)$/Piezo, Batterie HPPC/Thermal Abuse). Klick auf `+` hängt genau das benötigte Modell an das Material an (kein Überladen mit 200 leeren Feldern!).
+   * **Ehrliche Support-Badges pro Modell:** `Native C++20/GPU` (grün), `OpenFOAM` (amber), `Export/Spec` (neutral) — der Nutzer sieht sofort, was lokal gerechnet vs. nur exportiert wird.
+2. **Zentrale/Rechte Spalte — 4-Modi-Eigenschaftseditor + Live-Kurven-Plotter (`egui_plot`):**
+   * **4 umschaltbare Eingabemodi pro Eigenschaft:**
+     1. **`Konstant`:** Einzelner SI-Wert (mit `DisplayUnitPrefs`-Umrechnung `K ↔ °C`, `Pa ↔ bar`, `mm ↔ m` bei strikt interner SI-Speicherung).
+     2. **`Tabellarisch`:** Editierbare 1D/2D-Tabelle inkl. **Clipboard Copy-Paste aus Excel/CSV**, Wahl von `Linear / Akima / PCHIP / Log` und automatischer Monotonie-/Duplikat-Prüfung.
+     3. **`Gleichung / Expression`:** Entweder typisiertes Gesetz-Formular (`Sutherland`, `NASA-7`, `Peng-Robinson`, `Carreau-Yasuda`, `Ogden`, `Johnson-Cook`, `Prony`, `JCA`, …) oder freie 7D-SI-Expression mit Live-Dimensionsprüfung.
+     4. **`Experiment → Auto-Fit`:** Import/Paste von Versuchsdaten (Zug/Biaxial/Schub, Rheometer, DMA, DSC, $B(H)$, HPPC) + Klick auf **`Auto-Fit`** (`materials.fit`) → zeigt Rohmesspunkte (Scatter) + gefittete Kurve (Linie) + $R^2$, RMSE und Stabilitäts-Check (z. B. Drucker-Stabilität) direkt im `egui_plot`.
+   * **Live-Evaluator-Plot (`materials.evaluate`):** Stellt $c_p(T)$, $\rho(T,p)$, $\mu(T,\dot{\gamma})$, $k(T)$, $\text{Pr}(T)$, $\sigma(\varepsilon)$ oder $\alpha(f)$ über frei wählbarem $[T_{\min}, T_{\max}]$- und Druck-Bereich dar — inkl. gestrichelter Markierung von $T_{\text{mid}}$ / $T_{\text{sol}}$ / $T_{\text{liq}}$, Hover-Fadenkreuz und Physik-Warnbanner bei negativen Werten, Unstetigkeiten oder nicht-SPD-Tensoren.
+3. **Zweiter Studio-Reiter — „Stoffeigenschaften simulieren“ (`Virtual Test Lab & RVE`):**
+   * **0D-Prüfbank (`materials.simulate_0d`):** Interaktive Slider für Temperatur $T$, Dehnrate $\dot{\varepsilon}$, Scherrate $\dot{\gamma}$, Druck $p$ oder Absorberdicke $d$ mit Live-Kurvenvergleich (z. B. Johnson-Cook bei 300 K vs. 800 K, Peng-Robinson vs. Ideal Gas, JCA-Impedanzrohr $\alpha(f)$, 0D-Batterie-Thermal-Runaway).
+   * **3D-RVE-Homogenisierung (`materials.simulate_rve`):** Eingabe von Matrix + Faser/Pore + Volumenanteil $\phi$, Porosität $\varepsilon$, Faserwinkel/Lagenaufbau → zeigt sofort die analytische Schnellvorschau (Halpin-Tsai/Mori-Tanaka/Kozeny-Carman), bietet optional einen Button **„Exaktes 3D-RVE rechnen“** (asynchroner Job mit Fortschritt über unseren C++20-Solver) und einen 1-Klick-Button **„Ergebnis ins Material übernehmen“** (schreibt $\mathbf{K}_{\text{eff}}$, $\mathbf{C}_{\text{eff}}$, Darcy $\mathbf{K}$ direkt als Materialeigenschaft mit Quelle `[Simulated RVE]`).
+
+### 8.2 Hover-Erklärungen (Kurztext + Live-Animation / `.webp`/`.gif` — **FREIGEGEBEN & AUDITIERT 2026-12-29**)
+* **Verbindliche Spickzettel-Grundlage ([`INDEX.md` §7n & Snippet 55](resources/reference_spickzettel/INDEX.md)):**
+  * **Basis (`9,1/10`, live `8/8` `--release` auf `egui 0.31.1`, `9,6–18,8 µs/Frame`):** [`Hover1Opus56`](resources/reference_spickzettel/LMArena/Frontend/Hover1Opus56/rust/hover_explainer/src/state.rs) — **nackter `Order::Tooltip`-Layer-Painter** (kein `egui::Area`, vermeidet `fade_in`- und `sizing_pass`-Repaints!), **0 Hz Idle-Repaint**, `220 ms` Debounce, `27,8 FPS` Cap mit `0.5 * predicted_dt`-Kompensation, sofortiges Schließen & VRAM-Eviction bei `!focused`/`any_down()`/Hover-Exit sowie **In-Place Single-Slot-Streaming** (`Arc::make_mut` + `TextureHandle::set_partial([0,0], ...)` — 0 `wgpu::Texture`-Neuanlagen, max. 1 Textur `≤ 256×128`).
+  * **Cherry-Picks aus [`Hover2Opus55max`](resources/reference_spickzettel/LMArena/Frontend/Hover2Opus55max/rust/material_explainer/src/explainer/mod.rs) (`8,1/10`):** `WARM = 0.300 s` Warm-Hand-off über Zeilenlücken, asymmetrischer Cursor-Abstand (`+16,+18` / `-8`) + `4 px`-Rand auf `960×600`, die 3 stärkeren Szenen (`ViscoelasticProny` SLS, `ThermalRunawayLightOff` 4-Stufen, `AnisotropicRve` Flux-Triade) + `ShearThinningRheo`-Tracer und WCAG-Kontrast-Unit-Test. (**Ausschluss:** `Hover1Haiku55low` — kompiliert nicht auf `egui 0.31.1`.)
+  * **Pflicht-Integration für `cockpit_rs`:** 8 `Arc<Galley>`s cachen (0 `String`-Allocs/Frame), mattes CAE-Chrome (`CornerRadius::same(2)`, `Shadow::NONE`), `ThemeTokens`-Mapping über `ok_col`/`warn_col`/`info_col` (nicht `primary_cta #004AFD`), Tastatur-Fokus (`has_focus()`), Click-to-Pin & `Esc`-Intercept **vor** `material_editor_modal.rs#L42`.
+
+### 8.3 Modulaufteilung im Rust-Crate (`< 800` Zeilen je Datei)
+* `src/ui/hover_explainer/{mod.rs, scenes.rs, stream.rs, catalog.rs}` — Ressourcensparendes Hover-System (sofort wiederverwendbar in Material Studio, Material Editor, Physics-Modellen & Solver-Settings; inkl. der 5 Pflicht-Unit-Tests aus `Hover1Opus56` + WCAG-Test).
+* `src/state/material_studio.rs` — Schema-v2-DTOs (`PropertySource`, `MaterialSpecV2`, `FitResult`, `SimLabState`), Dirty-Flag & Validierung.
+* `src/ui/material_studio.rs` — Haupt-Split-Fenster (Browser, Toolbox, Kompatibilitäts-Leiste, Modal-Scrim & Scroll-Container).
+* `src/ui/material_property_editor.rs` — 4-Modi-Editor (Konstant, Tabelle + CSV-Paste, Gleichung, Experiment-Fit) + `egui_plot`-Live-Kurve.
+* `src/ui/material_sim_lab.rs` — Reiter „Stoffeigenschaften simulieren“ (0D-Prüfbank & 3D-RVE-Homogenisierer + 1-Klick-Übernahme).
+* `src/ipc/protocol_ops.rs` & `src/app_backend.rs` — Typisierte RPCs für `materials.{list,get,upsert,clone,delete,evaluate,fit,simulate_0d,simulate_rve,import_file,catalog_schema}` + Sync in `state.materials` (für `Node Inspector`, `Cell Zones` und `CaseGenerator`).
+
+---
+
+## 9. Meilenstein M14 — Verbindliche Spezifikation: Hybrid-CAE-Navigation & Ansys-Einstelltiefe (**UMGESETZT & VERIFIZIERT — Stand: 2026-12-29**)
+
+> **Architektur-Entscheidung (Nutzer-Freigabe 2026-12-29):**  
+> Nach dem Direktvergleich der M11-Screenshots (`m11_01`–`m11_07`) gegen **Ansys Fluent (`Outline View`)**, **Ansys Mechanical (`Details of ...`)** und alle 16 Referenzdialoge unter [`frontend/design_reference/assets/AnsysOptions/`](frontend/design_reference/assets/AnsysOptions/) trennen wir die beiden Arbeitswelten strikt nach ihrer Stärke:
+> 1. **Normale Simulation (`Setup` · `Solve` · `Post` · `Compare`):** Fester, filterbarer **Hierarchischer `Outline Tree`** links + **angedockte, dichte `Details / Task Page`** (blockiert nie den 3D-Viewport beim Patch-Picking!).
+> 2. **Parametrisierung & Optimierung (`Param & Opt`):** Unser bestehender **farbcodierter nTop-Block-Stack (`block_stack.rs`)** + **bidirektionaler Node-Graph (`node_graph.rs`)** + **Design-Points / DOE / TopOpt-Adjoint**.
+> 3. **Bestehende Stärken bleiben 100 % erhalten:** Vulkan/`wgpu`-Viewport, Reverse-Z, ViewCube, Unlit-Oklab-LUTs, Section Cuts, CAD-Splines, A/B-Compare, Pie-Menu, `T1`–`T6` Matte Themes, 0 % Idle-GPU und alle `backend/ipc`-Verträge.
+
+### 9.1 Neue Top-Bar-Workspaces (`WorkspaceTab` in `src/state/mod.rs`)
+Statt der 6 teils inkonsistenten Tabs (`CAD & Domain | Meshing | Physics | Solve | Post | Compare`, bei denen in `Solve` das linke Panel verschwindet und in `Meshing` Physik-Blöcke angezeigt werden) gibt es **5 klar getrennte Workspaces** (`Alt+1..5`; alte CLI-/TOML-Namen `CadDomain`/`Meshing`/`Physics` mappen rückwärtskompatibel auf `Setup`):
+
+| Workspace (`Alt+1..5`) | Linke Zone | Zweite Zone / Details | 3D-Viewport & Bottom-Drawer |
+| :--- | :--- | :--- | :--- |
+| **`1. Setup`** *(Standard beim Start: Geometry, Mesh, Models, Materials, Cell Zones, BCs, Solution-Vorbereitung)* | **Fester `Outline Tree`** (`255 px`, Suchfilter oben) | **Angedockte `Details / Task Page`** (`Stacked` unter dem Baum bei `< 1400 px`, `Side-by-Side` `320 px` rechts neben dem Baum bei `>= 1400 px`; manuell umschaltbar + einklappbar) | Voller 3D-Viewport + **kompakter 30-px-Kontext-Ribbon** (`Import CAD · Mesh · Models ▾ · Material Studio · Init · Validate · Generate`) + optionaler `BC/Mesh`-Schnell-Status |
+| **`2. Solve`** *(Rechnen & Überwachen)* | **Exakt derselbe `Outline Tree`** (fokussiert auf `Solution`-Ast: `Methods`, `Controls`, `Report Definitions`, `Monitors`, `Init`, `Run`) | Angedockte `Task Page` für den gewählten `Solution`-Knoten (`Run Calculation` als Default) + rechts eingeklappbare `Mesh Metrics` | 3D-Viewport (Live-SHM / Defektzellen-Callout) + **Bottom-Drawer**: Live-Residuen + Live-Report-Monitor-Plots + Telemetrie |
+| **`3. Post`** *(Auswertung)* | Kompakter `Results`-Baum / bestehende Viz-Karten (`Surfaces`, `Graphics`, `Plots`, `Reports`) | — (maximale 3D-Fläche!) | Unverändert unser starker M9–M12 Post-Viewport + Bottom-Spline-/Engineering-Drawer |
+| **`4. Compare`** *(A/B & Pareto)* | — (Zen-Inspect-Default) | — | Unverändert unser starker A/B Wipe/Split + LIC + KPI-Delta + Pareto-Workspace |
+| **`5. Param & Opt`** *(Parametrisierung, DOE & TopOpt/Adjoint)* | **Bestehender nTop-`block_stack.rs`** (fokussiert auf Parameter-Inputs `[P]`, Kopplungs-Pipeline, Ziele/Nebenbedingungen & Optimierer) | **`node_inspector.rs`** rechts unten | **Bidirektionaler `node_graph.rs`** (Workflow-/Optimierungs-DAG) + **Design-Points-Tabelle (`DP0..DPn`)** mit 1-Klick `Send to Compare A/B` + Live-Pareto |
+
+### 9.2 Fester Hierarchischer `Outline Tree` (`src/ui/simulation_tree.rs`, `< 650` Zeilen)
+Orientiert am realen Ansys-Fluent-`Outline View` & Mechanical-Baum, vollständig `current_tokens`-themed (`T1`–`T6`), mit **`Filter Text`-Suchfeld** oben (live Filterung inkl. Auto-Expand der Treffer, `Esc` löscht Filter) und präzisen Ein-Zeilen-Statusmarkern (`(On)` in `ok_col`, `(Off)` in `text_muted`, `(Warn)` in `warn_col`, `(Invalid)` in `err_col`, `[P]`-Badge für parametrisierte Felder):
+
+```text
+[ Filter tree... (Ctrl+F) ]                              [Stack|Side] [Collapse]
+▾ Geometry & Domain
+    ▸ Bodies & Regions (Turbine_Blade_Rev1 · Solid/Fluid)     [Watertight OK]
+    ▸ Named Selections & Spatial Rules (4)                    [0 Overlaps]
+    ▸ Coordinate Systems & Reference Frames (Global, MRF_01)
+▾ Mesh
+    Global Sizing & HexCore                                   [rev 0 · 15mm]
+    Boundary Layer Inflation                                  [5L · y+=0.90]
+    Refinement Zones (0)
+    Mesh Quality & CheckMesh                                  [Skew 4.21 !]
+▾ Setup
+    General                                                   [Steady · C++20/GPU]
+    ▾ Models
+        Multiphase                                            (Off)
+        Energy                                                (On · sensibleEnthalpy)
+        Viscous                                               (On · k-ω SST)
+        Radiation                                             (On · fvDOM S8)
+        Heat Exchanger / Porous                               (Off)
+        Species & Chemistry                                   (On · Arrhenius)
+        Discrete Phase (DPM)                                  (Off)
+        Solidification & Melting                              (Off)
+        Acoustics                                             (Off)
+        Structure / FSI                                       (Off)
+        Eulerian Wall Film (EWF)                              (Off)
+        Potential / Electrochemistry                          (Off)
+        Battery Model                                         (Off)
+        ▸ Specialized (MHD · VBM · Fiber · Icing/Ablation · ROM)
+    ▾ Materials                                               [Open Studio...]
+        ▸ Fluid (Air, Water, ...)
+        ▸ Solid (Inconel_718, Steel_1.4301, ...)
+        ▸ Mixture (...)
+    ▾ Cell Zone Conditions
+        ▸ Fluid (fluid_domain · Air · MRF Off · Porous Off)
+        ▸ Solid (solid_blade · Inconel_718 · Source Off)
+    ▾ Boundary Conditions
+        ▸ Inlet (Leading_Edge_Inlet · velocity-inlet)
+        ▸ Outlet (Trailing_Edge_Outlet · pressure-outlet)
+        ▸ Wall (Blade_Wall · CHT coupled, Root_Wall · adiabatic)
+        ▸ Internal / Interfaces / Cyclic / Symmetry
+    Mesh Interfaces (CHT mappedWall, AMI)
+    Dynamic / Moving Mesh                                     (Off)
+    Operating & Reference Values                              [101325 Pa · 300 K]
+    Named Expressions (SI-checked)                            (0)
+▾ Solution
+    Methods                                                   [Coupled 5x5 · 2nd]
+    Controls                                                  [CPR-AMG · GPU Auto]
+    ▾ Report Definitions                                      (3 valid)
+        report-cd (Force · Blade_Wall)                        [Valid]
+        report-mass-balance (Flux)                            [Valid]
+        report-tmax (Volume Max · T)                          [Valid]
+    ▾ Monitors
+        Residuals                                             [1e-6]
+        Report Files & Report Plots
+        Convergence Conditions                                (Off)
+    Cell Registers                                            (0)
+    Initialization & Patching                                 [Hybrid]
+    Calculation Activities                                    [Autosave: 50]
+    Run Calculation                                           [500 iters]
+▾ Results
+    ▸ Surfaces (Section Planes P1..P3, Iso-Surfaces, Wall Splines)
+    ▸ Graphics (Contours, Vectors, Streamlines, Volume, LIC)
+    ▸ Plots (Wall Gradient, Cp/u+, XY, Mesh Histograms)
+    ▸ Reports & Integrals (Surface/Volume/Forces/Heat)
+```
+
+* **Bidirektionale 3D-Selektion:**
+  * Klick auf einen Patch unter `Boundary Conditions` oder `Named Selections` hebt diesen sofort im 3D-Viewport (`primary_cta`) hervor und öffnet seine Per-Patch-Task-Page.
+  * Klick auf eine Fläche im 3D-Viewport (GPU `R32Uint`-Pick) selektiert und scrollt automatisch zum passenden Eintrag unter `Boundary Conditions` im `Outline Tree`!
+  * Rechtsklick auf jeden Baumknoten bietet kontextsensitive Aktionen (`Enable/Disable`, `Duplicate`, `Delete`, `Isolate in 3D`, `Hide/Show`, `Reset to Defaults`, `Promote to Parameter [P]`).
+
+### 9.3 Angedockte `Details / Task Page` & Kompakte 2-Spalten-Modelldialoge (`AnsysOptions`-Dichte)
+Ersetzt die bisherigen großen, halbleeren Modals (`m11_02_t1_physics_modal.png`) im Alltags-Workflow:
+
+1. **Standard-Verhalten (`src/ui/task_page.rs`):**
+   * Klick auf **jeden** Knoten im `Outline Tree` zeigt dessen Einstellungen **sofort angedockt** — der 3D-Viewport bleibt bedienbar (Orbit, Zoom, Patch-Picking).
+   * Einheitliche Fußleiste in der Task Page: `Apply` (mit Dirty-Punkt), `Revert`, `Reset Defaults` sowie optionaler **`Expand ↗`**-Button für komplexe 2-Spalten-/Multi-Tab-Modelle.
+   * **Direkte `HoverExplainerState`-Integration (§8.2):** Hovern über Modell-Optionen, Konstanten (`a1`, `Beta_i`, `Mushy Zone Constant`, `Prt`, `C_mu`, `R_contact`) zeigt sofort den 0-Hz-Idle-Rich-Tooltip.
+   * **Direkte `[P]`-Parametrisierung:** Neben jeder numerischen Eingabe existiert ein dezenter 14-px-`[P]`-Toggle — aktivierte Felder erscheinen automatisch als Eingabeparameter im **`Param & Opt`**-Workspace!
+2. **Pflicht-Tiefe der neuen Task Pages (1:1 gegen [`AnsysOptions/`](frontend/design_reference/assets/AnsysOptions/) & Backend):**
+   * **`Per-Patch Boundary Conditions` (`src/ui/task_page_bc.rs`):** Eigene Sub-Tabs je nach Patch-Typ & aktiven Modulen:
+     - `Momentum` (`velocity-inlet`: Magnitude/Normal/Components/Mass-Flow; `pressure-outlet`: Gauge Pressure, Backflow; `wall`: No-Slip/Moving/Rotating/Roughness `Ks, Cs` + Spatial-Rule-DSL-Bindung),
+     - `Turbulence` (Specification Method: `Intensity & Length Scale` / `Intensity & Hydraulic Diameter` / `k & omega`),
+     - `Thermal` (alle 7 Ansys-Wandmodi inkl. `Heat Flux`, `Temperature`, `Convection`, `Radiation`, `Mixed`, `Coupled (CHT)`, `System Coupling` + `Shell Conduction` + `R_contact` — strikt **pro Patch**, kein globaler Broadcast mehr!),
+     - `Radiation` (Internal Emissivity, Diffuse Fraction, BC-Typ), `Species` (Massen-/Molenbrüche je Spezies), `Multiphase` (`alpha` je Phase), `DPM` (`reflect/trap/escape`).
+   * **`Cell Zone Conditions` (`src/ui/task_page_zones.rs`):** Pro Region (`Fluid`/`Solid`): Material-Dropdown (aus Material Studio), `Frame Motion (MRF)` (RPM, Achse, Ursprung + Live-3D-Gizmo), `Porous Zone` (Darcy `D` & Forchheimer `F` Hauptachsen), `Source Terms` (Masse/Impuls/Energie/Spezies), `Fixed Values`, `Battery Active Zone Role` (Tab/Cell/Busbar).
+   * **`Models` — Dichte 2-Spalten-Layouts exakt nach [`AnsysOptions/`](frontend/design_reference/assets/AnsysOptions/):**
+     - `Viscous` ([`005336.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005336.png)): Links `Model` (11 Radio-Optionen), `k-omega Model` (`Standard/GEKO/BSL/SST/WJ-BSL-EARSM`), `Near-Wall Treatment`, `Options` (`Viscous Work`, `Curvature`, `Corner Flow`, `Kato-Launder`, `Prod. Limiter`), `Transition`; Rechts **direkt sichtbar** alle 13 `Model Constants` ohne Tab-Wechsel!
+     - `Multiphase` ([`005408.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005408.png)): 4 kompakte Tabs (`Models | Phases | Phase Interaction | Population Balance`) inkl. `Coupled Level Set + VOF`, `Open Channel`, `Implicit Body Force`, `Explicit/Implicit`, `Sharp/Dispersed`, `Interfacial Anti-Diffusion`.
+     - `DPM` ([`005444.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005444.png), [`005449.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005449.png)): 5 Tabs (`Tracking | Physical Models [alle 10 Force/Collision/Boiling/Erosion-Flags] | UDF | Numerics | Parallel`) + `Injections...`.
+     - `Battery` ([`005601.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005601.png)): 6 Tabs (`Model Options | Conductive Zones | Electric Contacts | Model Parameters | UDF | Advanced`), `CHT/MSMD`, `NTGK/ECM/Newman P2D`, `Cluster Cells (Nx,Ny,Nz)`, `C-Rate/Current/Voltage/Power/Resistance` & Stop-Kriterien.
+     - `Radiation` ([`005249.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005249.png)), `HEX` ([`005301.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005301.png)), `Species` ([`005421.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005421.png)), `Structural` ([`005505.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005505.png)), `Acoustics` ([`005515.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005515.png)), `EWF` ([`005525.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005525.png)), `Potential/Electrochem` ([`005535.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005535.png)), `Solidification & Melting` ([`005546.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005546.png)), `VBM` ([`005633.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005633.png)), `Fiber` ([`005702.png`](frontend/design_reference/assets/AnsysOptions/Screenshot%202026-12-20%20005702.png)) — alle mit ehrlichen `SUPPORTED` / `PLANNED` / `EXPORT`-Badges aus `feature_support_matrix`.
+   * **`Solution` Task Pages (`src/ui/task_page_solution.rs`):**
+     - `Methods`: `Coupled 4x4/5x5 JFNK` / `SIMPLE` / `SIMPLEC` / `PISO` / `PIMPLE`; `Gradient (WLS/Green-Gauss)`, `Momentum/Energy/Turbulence Schemes`, `Transient (Steady / BDF1 / BDF2 / Harmonic Balance N_H)`, `Non-Ortho Correctors`.
+     - `Controls`: URFs (`p, u, T, k, omega, rho`), `Pseudo-Time CFL`, `Linear Solver (Two-Stage CPR / buoyantLSC / FP32-AMG / BiCGStab)`, `Hardware Backend` (`Auto / CPU OpenMP / CUDA FP32-AMG / CUDA FP64` direkt aus `physics.capabilities`!).
+     - `Report Definitions & Monitors`: CRUD-Tabelle (`Add Force / Surface Integral / Volume Integral / Mass Flux`), Zuordnung zu Patches/Zonen, Plot-/File-Toggle, `Convergence Conditions` (Auto-Stop wenn `std(Cd) < 1e-4` über letzte `N` Iterationen).
+     - `Initialization & Patching`: `Hybrid` / `Standard` (Compute from Patch) / `Warm-Start (.ip)` + Regionen-Patch-Regeln (`Cell Register -> Field = Value`).
+     - `Calculation Activities` & `Run Calculation`: Autosave-Intervall, `.set`/`.ip`-Export, Iterations-/Zeitschritt-Steuerung, `Start / Resume / Write Now / Stop / Abort`.
+
+### 9.4 Dedizierter `Param & Opt`-Workspace (`src/ui/param_opt_workspace.rs`, `< 650` Zeilen)
+* **Vollständige Zweitverwertung von `block_stack.rs`, `node_graph.rs` & `node_inspector.rs`:**
+  * Links (`block_stack.rs` im Param-Modus): Alle mit `[P]` markierten Parameter aus dem `Outline Tree` (`Input Parameters`), gekoppelte Pipeline-Blöcke, Zielfunktionen (`Objectives`), Nebenbedingungen (`Constraints`) & Optimierer-Block (`Brinkman 5×5 TopOpt + GCMMA`, `NURBS Shape Adjoint`, `DOE / Latin Hypercube`).
+  * Mitte/Oben: Bidirektionaler `node_graph.rs` (zeigt Datenfluss `Params → CAD/Morph → Mesh → Coupled Solve → Reports → Adjoint/Optimizer`).
+  * Mitte/Unten: **Design-Points-Tabelle (`DP0..DPn`)** mit editierbaren Parameterwerten, `Run Selected / Run All`, Output-KPIs (`Cd`, `Δp0`, `T_max`, `Mass`) und **1-Klick `Send to Compare A / B`**!
+  * Rechts unten: `node_inspector.rs` + Live-Pareto-Mini-Chart.
+
+### 9.5 Modulaufteilung & State-Erweiterungen (`< 800` Zeilen je Datei)
+| Neue / geänderte Datei in `frontend/cockpit_rs/src/` | Verantwortung |
+| :--- | :--- |
+| `state/setup_tree.rs` *(neu, ~450 Z.)* | `TreeNodeId`, `TaskPageDockMode` (`Stacked`/`SideBySide`), `PatchBcConfig`, `CellZoneConfig`, `ReportDefinitionEntry`, `InitConfig`, `ParamBinding` (`[P]`), `DesignPointRow` |
+| `ui/simulation_tree.rs` *(neu, ~600 Z.)* | Persistenter `Outline Tree` inkl. `Filter Text`, Status-Badges, Rechtsklick-Menü & bidirektionalem 3D-Patch-Sync |
+| `ui/task_page.rs` *(neu, ~550 Z.)* | Docked `Details / Task Page`-Host (`Stacked` / `Side-by-Side`), `Apply/Revert/Reset/Expand`, `[P]`-Toggles, `HoverExplainerState`-Wiring & dichte 2-Spalten-Modelldialoge (ersetzt halbleere Modals; `module_config_modal.rs` wird zum optionalen `Expand ↗`-Dialog verdichtet) |
+| `ui/task_page_bc.rs` *(neu, ~500 Z.)* | Per-Patch-BC-Editor (`Momentum/Turbulence/Thermal/Radiation/Species/Multiphase/DPM`) & `Cell Zone Conditions` |
+| `ui/task_page_solution.rs` *(neu, ~480 Z.)* | `Methods`, `Controls` (`physics.capabilities` GPU/CPR), `Report Definitions`, `Monitors`, `Initialization & Patching`, `Calculation Activities`, `Run Calculation` |
+| `ui/param_opt_workspace.rs` *(neu, ~450 Z.)* | `Param & Opt`-Tab mit umgewidmetem `block_stack.rs`, `node_graph.rs`, `node_inspector.rs` & Design-Points-Tabelle |
+| `io/project.rs` *(Update auf `project.toml` v5)* | Rückwärtskompatible (v1–v4 lesbar!) Persistenz für `patch_bcs`, `cell_zones`, `report_definitions`, `initialization`, `param_bindings` & `design_points` |
+
+### 9.6 Abnahmekriterien M14 (Definition of Done)
+1. [x] **Kein Verlust bestehender Features:** `102/102` Unit-Tests (`101` Debug in `0,06 s` + Release-Hover-Benchmark `procedural_frame_under_150us` in `0,11 s`, `0` Compiler-Warnungen). Live-E2E `backend_ipc_parity`: `3/5` grün (`hello/schema/cfdgeo01`, `BladeRev1CFD.prt`, `mesh/case/results`); `2/5` (`v031`, `v032`) scheitern weiterhin im unberührten parallelen Backend-WIP (`cfd_solver_native status=-20: FaceClass::invalid`).
+2. [x] **Muskelgedächtnis & Dichte:** `Outline Tree` bleibt in `Setup` und `Solve` links verankert (`Filter tree... (Ctrl+F)` inkl. Auto-Expand); `Model: Viscous` zeigt Modell/Optionen links und alle 13 SST-Konstanten inkl. `[P]`-Pins rechts ohne Tab-Wechsel (`m14_p2_01_setup_viscous_dark.png`).
+3. [x] **3D <-> Baum-Synchronität:** `select_patch(Some(pid))` synchronisiert im `Setup`-Tab automatisch `TreeNodeId::PatchBc(pid)` inkl. Scroll-in-View und öffnet die Per-Patch-BC-Task-Page (`m14_p2_02_setup_bc_t1.png`).
+4. [x] **Param & Opt Durchgängigkeit:** `[P]`-Bindings aus Baum/Task-Pages fließen in `state.setup_tree.param_bindings` und in die Design-Points-Tabelle (`DP0..DPn` + `-> A`/`-> B` + Live-Pareto) neben `block_stack.rs` und `node_graph.rs` (`m14_p2_09_param_opt_dark.png`); verlustfreie `project.toml`-v5-Persistenz inkl. `(module, key, val)`-Tupel-Fix und Paket-3.G-Payload-Buildern (`cell_zones`, `initialization`, `report_definitions`).
+5. [x] **Material Studio (§8) & Hover Explainer (§8.2):** 44 Katalogeinträge, 10 prozedurale Szenen (inkl. 4 Cherry-Picks aus `Hover2Opus55max`), nackter `Order::Tooltip`-Painter, 8 gecachte Galleys, 0 Hz Idle, WCAG-Tests über `T1`–`T6`, `Library`/`Toolbox`, 4-Modi-Editor + `Auto-Fit`, 0D-Testbank (Peng-Robinson vs. Ideal Gas) & 3D-RVE-Homogenisierung (`Halpin-Tsai`, `Kozeny-Carman`). *Hinweis:* Backend-RPCs aus `SUGGESTIONS_BACKEND.md` §19 (exakter 3D-RVE-Job, `catalog_schema`, `fit`, `import_file`) stehen noch aus und laufen aktuell ehrlich über lokale Vorschau/OLS-Rechner bzw. `materials.upsert`.
+6. [x] **Hygiene & Responsive Audit:** Jede `.rs`-Datei unter `frontend/cockpit_rs/src/` strikt `< 800` Zeilen (Max: `app.rs` = 794, `io/binary_buffers.rs` = 793, `app_backend.rs` = 769, `io/project.rs` = 767); `0` Compiler-Warnungen; `0 %` Idle-GPU; 10 Workflow-Screenshots (`m14_p2_01..10`) über `1600×960` (`Side-by-Side`), `960×600` (`Stacked`), `T1` Light & `T3` Dark in Pass 2 visuell bestanden.
+
+
+
 

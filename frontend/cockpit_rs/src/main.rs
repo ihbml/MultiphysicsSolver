@@ -15,15 +15,53 @@ fn parse_args() -> LaunchConfig {
             }
             "--tab" => {
                 if let Some(t) = args.next() {
-                    cfg.initial_tab = match t.to_ascii_lowercase().as_str() {
-                        "cad" => Some(WorkspaceTab::CadDomain),
-                        "meshing" => Some(WorkspaceTab::Meshing),
-                        "physics" => Some(WorkspaceTab::Physics),
-                        "solve" => Some(WorkspaceTab::Solve),
-                        "post" => Some(WorkspaceTab::Post),
-                        "compare" => Some(WorkspaceTab::Compare),
-                        _ => None,
-                    };
+                    match t.to_ascii_lowercase().as_str() {
+                        "setup" => cfg.initial_tab = Some(WorkspaceTab::Setup),
+                        "cad" => {
+                            cfg.initial_tab = Some(WorkspaceTab::Setup);
+                            cfg.initial_node.get_or_insert_with(|| "bodies".into());
+                        }
+                        "meshing" | "mesh" => {
+                            cfg.initial_tab = Some(WorkspaceTab::Setup);
+                            cfg.initial_node.get_or_insert_with(|| "mesh".into());
+                        }
+                        "physics" => {
+                            cfg.initial_tab = Some(WorkspaceTab::Setup);
+                            cfg.initial_node.get_or_insert_with(|| "viscous".into());
+                        }
+                        "solve" => cfg.initial_tab = Some(WorkspaceTab::Solve),
+                        "post" => cfg.initial_tab = Some(WorkspaceTab::Post),
+                        "compare" => cfg.initial_tab = Some(WorkspaceTab::Compare),
+                        "param" | "opt" | "param_opt" => cfg.initial_tab = Some(WorkspaceTab::ParamOpt),
+                        _ => {}
+                    }
+                }
+            }
+            "--node" => {
+                if let Some(n) = args.next() {
+                    cfg.initial_node = Some(n);
+                }
+            }
+            "--hover-demo" => {
+                cfg.hover_demo = true;
+            }
+            "--materials-tab" => {
+                if let Some(mt) = args.next() {
+                    if mt.eq_ignore_ascii_case("rve") {
+                        cfg.materials_simlab = true;
+                        cfg.materials_rve = true;
+                    } else {
+                        cfg.materials_simlab = mt.eq_ignore_ascii_case("simlab");
+                    }
+                }
+            }
+            "--size" => {
+                if let Some(sz) = args.next() {
+                    if let Some((w, h)) = sz.split_once('x') {
+                        if let (Ok(wf), Ok(hf)) = (w.parse::<f32>(), h.parse::<f32>()) {
+                            cfg.window_size = Some([wf.max(960.0), hf.max(600.0)]);
+                        }
+                    }
                 }
             }
             "--shading" => {
@@ -93,12 +131,13 @@ fn parse_args() -> LaunchConfig {
 
 fn main() -> eframe::Result<()> {
     let cfg = parse_args();
+    let init_size = cfg.window_size.unwrap_or([1600.0, 960.0]);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1600.0, 960.0])
+            .with_inner_size(init_size)
             .with_min_inner_size([960.0, 600.0])
-            .with_title("CFDSolver — Multiphysics CAE Cockpit"),
+            .with_title("CFDSolver - Multiphysics CAE Cockpit"),
         ..Default::default()
     };
 

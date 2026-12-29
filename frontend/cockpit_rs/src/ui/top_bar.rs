@@ -320,8 +320,8 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
             let gap = if narrow { 1.0_f32 } else { 2.0_f32 };
             let mut total_tabs_w = 0.0_f32;
             for (i, tab) in WorkspaceTab::ALL.iter().enumerate() {
-                let lbl = if narrow && *tab == WorkspaceTab::CadDomain {
-                    "CAD"
+                let lbl = if narrow && *tab == WorkspaceTab::ParamOpt {
+                    "Param"
                 } else {
                     tab.label()
                 };
@@ -345,8 +345,8 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
                     for (i, tab) in WorkspaceTab::ALL.iter().enumerate() {
                         let active = state.tab == *tab;
                         let fill = if active { t.active_pill } else { Color32::TRANSPARENT };
-                        let lbl = if narrow && *tab == WorkspaceTab::CadDomain {
-                            "CAD"
+                        let lbl = if narrow && *tab == WorkspaceTab::ParamOpt {
+                            "Param"
                         } else {
                             tab.label()
                         };
@@ -381,5 +381,67 @@ pub fn draw_top_bar(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActi
             });
         });
 
+    actions
+}
+
+/// Compact 28px contextual action ribbon rendered on `WorkspaceTab::Setup`.
+pub fn draw_setup_context_ribbon(ctx: &egui::Context, state: &mut CockpitState) -> TopBarActions {
+    let mut actions = TopBarActions::default();
+    if state.zen_mode || state.tab != WorkspaceTab::Setup {
+        return actions;
+    }
+    let t = current_tokens(ctx);
+    egui::TopBottomPanel::top("cfd_setup_context_ribbon")
+        .exact_height(28.0)
+        .frame(
+            egui::Frame::new()
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0_f32, t.hairline))
+                .inner_margin(egui::Margin::symmetric(8, 2)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0_f32;
+                let btn = |ui: &mut egui::Ui, lbl: &str| {
+                    ui.add(
+                        egui::Button::new(RichText::new(lbl).size(10.5_f32).color(t.text_primary))
+                            .fill(t.elevated)
+                            .stroke(Stroke::new(1.0_f32, t.hairline))
+                            .corner_radius(CornerRadius::same(2)),
+                    )
+                };
+                if btn(ui, "Import CAD").clicked() { actions.import_cad_clicked = true; }
+                if btn(ui, "Mesh").clicked() {
+                    state.setup_tree.selected = crate::state::setup_tree::TreeNodeId::MeshGlobal;
+                    state.setup_tree.details_collapsed = false;
+                }
+                if btn(ui, "Models").clicked() {
+                    state.setup_tree.selected = crate::state::setup_tree::TreeNodeId::Model("Viscous".into());
+                    state.setup_tree.details_collapsed = false;
+                }
+                if btn(ui, "Material Studio").clicked() { actions.material_editor_clicked = true; }
+                if btn(ui, "Init").clicked() {
+                    state.setup_tree.selected = crate::state::setup_tree::TreeNodeId::SolInit;
+                    state.setup_tree.details_collapsed = false;
+                }
+                if btn(ui, "Validate").clicked() { actions.validate_case_clicked = true; }
+                if btn(ui, "Generate").clicked() { actions.generate_case_clicked = true; }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.setup_tree.tree_collapsed && btn(ui, "Show Tree").clicked() {
+                        state.setup_tree.tree_collapsed = false;
+                    }
+                    let n_p = state.setup_tree.param_bindings.len();
+                    if n_p > 0 {
+                        ui.label(RichText::new(format!("[P] {n_p} bound")).monospace().size(9.5_f32).color(t.info_col));
+                    }
+                    let status = if state.surface.open_edge_count == 0 {
+                        ("Watertight OK", t.ok_col)
+                    } else {
+                        ("Open Edges", t.warn_col)
+                    };
+                    ui.label(RichText::new(status.0).monospace().size(9.5_f32).color(status.1));
+                });
+            });
+        });
     actions
 }

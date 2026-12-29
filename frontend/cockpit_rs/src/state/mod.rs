@@ -3,11 +3,13 @@
 pub mod backend_session;
 pub mod compare_state;
 pub mod gizmos;
+pub mod material_studio;
 pub mod physics_catalog;
 pub mod physics_catalog_ext;
 pub mod post_state;
 pub mod post_viz_state;
 pub mod rule_dsl;
+pub mod setup_tree;
 pub mod solve_state;
 pub mod spatial_rules;
 pub mod spline_probe;
@@ -30,32 +32,29 @@ use crate::state::workflow_graph::WorkflowGraphState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceTab {
-    CadDomain,
-    Meshing,
-    Physics,
+    Setup,
     Solve,
     Post,
     Compare,
+    ParamOpt,
 }
 
 impl WorkspaceTab {
-    pub const ALL: [Self; 6] = [
-        Self::CadDomain,
-        Self::Meshing,
-        Self::Physics,
+    pub const ALL: [Self; 5] = [
+        Self::Setup,
         Self::Solve,
         Self::Post,
         Self::Compare,
+        Self::ParamOpt,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::CadDomain => "CAD & Domain",
-            Self::Meshing => "Meshing",
-            Self::Physics => "Physics",
+            Self::Setup => "Setup",
             Self::Solve => "Solve",
             Self::Post => "Post",
             Self::Compare => "Compare",
+            Self::ParamOpt => "Param & Opt",
         }
     }
 }
@@ -255,6 +254,8 @@ pub struct CockpitState {
     pub focused_rule_id: Option<String>,
 
     pub spatial_rules: SpatialRuleStore,
+    pub setup_tree: setup_tree::SetupTreeState,
+    pub material_studio: material_studio::MaterialStudioState,
     pub gizmos: ActorGizmoState,
     pub graph: WorkflowGraphState,
     pub post: PostState,
@@ -356,15 +357,20 @@ impl Default for CockpitState {
             spatial_rules.overlaps.len(),
         );
 
+        let mut setup_tree = setup_tree::SetupTreeState::default();
+        setup_tree.sync_patch_bcs(&patches);
+        let mut material_studio = material_studio::MaterialStudioState::default();
+        material_studio.hydrate_from_entries(&materials);
+
         Self {
-            tab: WorkspaceTab::CadDomain,
+            tab: WorkspaceTab::Setup,
             zen_mode: false,
             shading: ShadingMode::MatCapEdges,
             show_grid: true,
             show_open_edge_warnings: true,
             overlay_mode: OverlayMode::Pins,
             show_flow_arrows: false,
-            show_right_panel: true,
+            show_right_panel: false,
             show_graph_drawer: false,
             show_log_drawer: false,
             command_palette_open: false,
@@ -399,6 +405,8 @@ impl Default for CockpitState {
             focused_rule_id: None,
 
             spatial_rules,
+            setup_tree,
+            material_studio,
             gizmos,
             graph,
             post,
@@ -423,33 +431,12 @@ impl CockpitState {
         self.tab = tab;
         self.zen_mode = matches!(tab, WorkspaceTab::Compare);
         match tab {
-            WorkspaceTab::CadDomain => {
-                self.show_right_panel = true;
+            WorkspaceTab::Setup => {
+                self.show_right_panel = false;
                 self.show_graph_drawer = false;
-                if matches!(self.shading, ShadingMode::XRay | ShadingMode::UnlitScientific) {
+                if self.shading == ShadingMode::UnlitScientific {
                     self.shading = ShadingMode::MatCapEdges;
                 }
-            }
-            WorkspaceTab::Meshing => {
-                self.show_right_panel = true;
-                self.show_graph_drawer = false;
-                self.shading = ShadingMode::UnlitScientific;
-                self.post.active_field = ScalarFieldId::Skewness;
-                self.post.colormap = ColormapId::Ampel;
-                self.post.flat_per_cell = true;
-                self.post.discrete_bands = 10;
-                self.post.section_plane.enabled = false;
-                self.post.line_probe.enabled = false;
-                self.post.rebuild_field_buffers(&self.surface);
-                self.sci_lut_dirty = true;
-                self.sci_field_dirty = true;
-            }
-            WorkspaceTab::Physics => {
-                self.show_right_panel = false;
-                self.show_graph_drawer = true;
-                self.shading = ShadingMode::XRay;
-                self.show_flow_arrows = true;
-                self.sync_graph();
             }
             WorkspaceTab::Solve => {
                 self.show_graph_drawer = false;
@@ -465,6 +452,19 @@ impl CockpitState {
                 self.post.rebuild_field_buffers(&self.surface);
                 self.sci_lut_dirty = true;
                 self.sci_field_dirty = true;
+                if !matches!(
+                    self.setup_tree.selected,
+                    setup_tree::TreeNodeId::SolMethods
+                        | setup_tree::TreeNodeId::SolControls
+                        | setup_tree::TreeNodeId::SolReportDefs
+                        | setup_tree::TreeNodeId::SolMonitors
+                        | setup_tree::TreeNodeId::SolCellRegisters
+                        | setup_tree::TreeNodeId::SolInit
+                        | setup_tree::TreeNodeId::SolActivities
+                        | setup_tree::TreeNodeId::SolRun
+                ) {
+                    self.setup_tree.selected = setup_tree::TreeNodeId::SolRun;
+                }
             }
             WorkspaceTab::Post => {
                 self.show_graph_drawer = false;
@@ -502,6 +502,13 @@ impl CockpitState {
                 self.sci_lut_dirty = true;
                 self.custom_field_upload_pending = true;
             }
+            WorkspaceTab::ParamOpt => {
+                self.show_right_panel = false;
+                self.show_graph_drawer = true;
+                self.shading = ShadingMode::XRay;
+                self.show_flow_arrows = true;
+                self.sync_graph();
+            }
         }
         self.previz_dirty = true;
         self.viewport_dirty = true;
@@ -519,6 +526,7 @@ impl CockpitState {
 
     pub fn set_surface(&mut self, surface: SurfaceRenderData) {
         self.patches = build_patches_from_surface(&surface);
+        self.setup_tree.sync_patch_bcs(&self.patches);
         self.spatial_rules = SpatialRuleStore::from_surface(&surface);
         self.post = PostState::from_surface(&surface);
         self.solve = SolveState::from_surface(&surface);
@@ -626,6 +634,10 @@ impl CockpitState {
             self.selected_patch = next;
             if let Some(pid) = next {
                 self.spatial_rules.propose_from_patch(pid);
+                if self.tab == WorkspaceTab::Setup {
+                    self.setup_tree.selected = setup_tree::TreeNodeId::PatchBc(pid);
+                    self.setup_tree.pending_scroll_to_selected = true;
+                }
             } else {
                 self.spatial_rules.proposed = None;
             }

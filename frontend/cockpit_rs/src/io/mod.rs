@@ -3,6 +3,7 @@ pub mod field_buffer;
 pub mod foam_adapter;
 pub mod materials;
 pub mod project;
+pub mod project_v5;
 pub mod report_export;
 pub mod shm_consumer;
 
@@ -15,6 +16,10 @@ pub use field_buffer::{parse_cfdfld01, CfdFld01Owned, CFDFLD01_HEADER_SIZE, MAGI
 pub use foam_adapter::{foam_mesh_to_surface, open_shm_ring};
 pub use materials::{load_materials_db, MaterialEntry};
 pub use project::{ProjectFieldPreset, ProjectIntent, ProjectMeshConfig, ProjectRefinementZone};
+pub use project_v5::{
+    ProjectCellZone, ProjectDesignPoint, ProjectInitConfig, ProjectParamBinding, ProjectPatchBc,
+    ProjectReportDef,
+};
 pub use report_export::{
     encode_base64, export_engineering_report_html, export_engineering_report_md, export_probe_csv,
     export_residuals_csv, render_svg_curve_plot, ReportConfig, ReportSnapshot,

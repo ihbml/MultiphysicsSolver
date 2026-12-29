@@ -559,7 +559,15 @@ pub fn build_sci_uniforms(state: &CockpitState, vp_width_px: u32) -> crate::rend
         );
     if wipe_on { flags |= 32; }
     if state.compare.show_surface_lic { flags |= 64; }
-    if matches!(state.tab, WorkspaceTab::Solve | WorkspaceTab::Meshing) { flags |= 128; }
+    let mesh_focus = state.tab == WorkspaceTab::Setup
+        && matches!(
+            state.setup_tree.selected,
+            crate::state::setup_tree::TreeNodeId::MeshGlobal
+                | crate::state::setup_tree::TreeNodeId::MeshInflation
+                | crate::state::setup_tree::TreeNodeId::MeshRefinementZones
+                | crate::state::setup_tree::TreeNodeId::MeshQuality
+        );
+    if state.tab == WorkspaceTab::Solve || mesh_focus { flags |= 128; }
     if p.viz.log_scale { flags |= 256; }
     let split_frac = if cmp_mode == crate::state::compare_state::CompareMode::Split {
         0.5_f32

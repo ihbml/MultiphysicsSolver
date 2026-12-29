@@ -27,8 +27,9 @@ pub fn draw_solve_monitor_drawer(ctx: &egui::Context, state: &mut CockpitState) 
         .frame(egui::Frame::new().fill(t.canvas).stroke(Stroke::new(1.0_f32, t.hairline)).inner_margin(egui::Margin::same(8)))
         .show(ctx, |ui| {
             let (total_w, total_h) = (ui.available_width(), ui.available_height());
-            let left_w = (total_w * 0.65_f32 - 6.0_f32).max(240.0_f32);
-            let right_w = (total_w - left_w - 12.0_f32).max(230.0_f32);
+            let left_frac = if total_w < 860.0_f32 { 0.56_f32 } else { 0.65_f32 };
+            let left_w = (total_w * left_frac - 6.0_f32).max(220.0_f32);
+            let right_w = (total_w - left_w - 12.0_f32).max(240.0_f32);
 
             ui.horizontal_top(|ui| {
                 // Left ~72%: Residual History Plot
@@ -126,8 +127,8 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
 
     egui::SidePanel::right("cfd_solve_inspector")
         .resizable(true)
-        .default_width(308.0_f32)
-        .width_range(250.0_f32..=390.0_f32)
+        .default_width(268.0_f32)
+        .width_range(240.0_f32..=360.0_f32)
         .frame(egui::Frame::new().fill(t.panel).stroke(Stroke::new(1.0_f32, t.hairline)).inner_margin(egui::Margin::same(8)))
         .show(ctx, |ui| {
             ui.label(RichText::new("Mesh Metrics").strong().size(12.5_f32).color(t.text_primary));
@@ -141,15 +142,11 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                 ui.add_space(5.0_f32);
                 draw_histogram_card(ui, "Aspect Ratio", &q.ar_hist, &format!("Mean: {:.1} | Max: {:.1}", q.mean_ar, q.max_ar), None, t.info_col);
 
-                if state.tab == WorkspaceTab::Meshing {
-                    ui.add_space(8.0_f32);
-                    draw_yplus_calculator_card(ui, state);
-                }
-
-                if state.tab == WorkspaceTab::Solve {
-                ui.add_space(10.0_f32);
-                ui.label(RichText::new("Solver Controls").strong().size(12.0_f32).color(t.text_primary));
-                ui.separator();
+                ui.add_space(8.0_f32);
+                egui::CollapsingHeader::new(RichText::new("Quick Solver Controls").strong().size(11.0_f32))
+                    .id_salt("solve_quick_controls_hdr")
+                    .default_open(false)
+                    .show(ui, |ui| {
 
                 ui.horizontal(|ui| {
                     if ui
@@ -264,12 +261,12 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                     state.sci_field_dirty = true;
                     state.viewport_dirty = true;
                 }
-                }
+                });
 
                 ui.add_space(8.0_f32);
                 egui::CollapsingHeader::new(RichText::new("Refinement Zones").strong().size(11.0_f32))
                     .id_salt("solve_refinement_zones_hdr")
-                    .default_open(state.tab == WorkspaceTab::Meshing)
+                    .default_open(false)
                     .show(ui, |ui| {
                         let patch_names: Vec<String> = state.patches.iter().map(|p| p.name.clone()).collect();
                         if action_button(ui, "+ Add Zone", t.text_primary, t.info_col).clicked() {
@@ -387,94 +384,6 @@ pub fn draw_solve_right_inspector(ctx: &egui::Context, state: &mut CockpitState)
                 }
             });
         });
-}
-
-#[derive(Clone, Copy)]
-struct YPlusCalcState {
-    target_y_plus: f64,
-    u_inf_ms: f64,
-    l_ref_m: f64,
-    rho_kg_m3: f64,
-    mu_pa_s: f64,
-}
-
-impl Default for YPlusCalcState {
-    fn default() -> Self {
-        Self {
-            target_y_plus: 1.0_f64,
-            u_inf_ms: 100.0_f64,
-            l_ref_m: 0.1_f64,
-            rho_kg_m3: 1.225_f64,
-            mu_pa_s: 1.81e-5_f64,
-        }
-    }
-}
-
-fn draw_yplus_calculator_card(ui: &mut egui::Ui, state: &mut CockpitState) {
-    let t = current_tokens(ui.ctx());
-    let id = egui::Id::new("meshing_yplus_calc_state");
-    let mut cfg = ui.data_mut(|d| *d.get_temp_mut_or_default::<YPlusCalcState>(id));
-
-    egui::Frame::new()
-        .fill(t.elevated)
-        .stroke(Stroke::new(1.0_f32, t.hairline))
-        .corner_radius(CornerRadius::same(2))
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("y+ <-> 1st Layer Calculator").strong().size(11.0_f32).color(t.text_primary));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new("Schlichting").monospace().size(9.0_f32).color(t.info_col));
-                });
-            });
-            ui.add_space(3.0_f32);
-            egui::Grid::new("yplus_calc_grid").num_columns(2).spacing([8.0_f32, 4.0_f32]).show(ui, |ui| {
-                ui.label(RichText::new("Target y+").size(10.0_f32).color(t.text_muted));
-                ui.add(egui::DragValue::new(&mut cfg.target_y_plus).range(0.05_f64..=300.0_f64).speed(0.05_f64).max_decimals(2));
-                ui.end_row();
-                ui.label(RichText::new("U_inf [m/s]").size(10.0_f32).color(t.text_muted));
-                ui.add(egui::DragValue::new(&mut cfg.u_inf_ms).range(0.01_f64..=2000.0_f64).speed(0.5_f64).max_decimals(2));
-                ui.end_row();
-                ui.label(RichText::new("L_ref [m]").size(10.0_f32).color(t.text_muted));
-                ui.add(egui::DragValue::new(&mut cfg.l_ref_m).range(1.0e-5_f64..=100.0_f64).speed(0.005_f64).max_decimals(4));
-                ui.end_row();
-                ui.label(RichText::new("rho [kg/m^3]").size(10.0_f32).color(t.text_muted));
-                ui.add(egui::DragValue::new(&mut cfg.rho_kg_m3).range(1.0e-4_f64..=20000.0_f64).speed(0.05_f64).max_decimals(4));
-                ui.end_row();
-                ui.label(RichText::new("mu [Pa*s]").size(10.0_f32).color(t.text_muted));
-                ui.add(egui::DragValue::new(&mut cfg.mu_pa_s).range(1.0e-7_f64..=10.0_f64).speed(1.0e-6_f64).custom_formatter(|v, _| format!("{v:.2e}")));
-                ui.end_row();
-            });
-
-            let re = (cfg.rho_kg_m3 * cfg.u_inf_ms * cfg.l_ref_m / cfg.mu_pa_s.max(1.0e-12_f64)).max(1.0_f64);
-            let cf = 0.058_f64 * re.powf(-0.2_f64);
-            let tau_w = 0.5_f64 * cf * cfg.rho_kg_m3 * cfg.u_inf_ms * cfg.u_inf_ms;
-            let u_tau = (tau_w / cfg.rho_kg_m3.max(1.0e-12_f64)).max(1.0e-12_f64).sqrt();
-            let dy1_um = (cfg.target_y_plus * cfg.mu_pa_s / (cfg.rho_kg_m3.max(1.0e-12_f64) * u_tau)) * 1.0e6_f64;
-
-            ui.add_space(4.0_f32);
-            ui.label(RichText::new(format!("Re = {re:.2e} | Cf = {cf:.4e}")).monospace().size(9.5_f32).color(t.text_muted));
-            ui.label(RichText::new(format!("u_tau = {u_tau:.3} m/s | dy1 = {dy1_um:.2} um")).monospace().size(9.5_f32).color(t.ok_col));
-            ui.add_space(4.0_f32);
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Apply dy1 to BL").size(10.5_f32).color(t.text_primary))
-                        .min_size(egui::vec2(ui.available_width(), 22.0_f32))
-                        .fill(t.active_pill)
-                        .stroke(Stroke::new(1.0_f32, t.ok_col))
-                        .corner_radius(CornerRadius::same(2)),
-                )
-                .clicked()
-                && dy1_um.is_finite()
-                && dy1_um > 0.0_f64
-            {
-                state.backend.bl_first_layer_um = dy1_um;
-                state.last_status_msg = format!("Applied BL 1st layer dy1 = {dy1_um:.2} um");
-            }
-        });
-
-    ui.data_mut(|d| d.insert_temp(id, cfg));
 }
 
 /// Projects `state.solve.quality.worst_cell_pos` and paints an Acid-Lime (`#B9F500`)

@@ -28,17 +28,21 @@ use crate::ui::{
     compare_hud::{draw_compare_overlays, draw_radial_pie_menu},
     context_menu::{draw_viewport_context_menu, ViewportContextMenu},
     howto_modal::draw_howto_modal,
-    material_editor_modal::draw_material_editor_modal,
+    hover_explainer::HoverExplainerState,
+    material_studio::draw_material_studio_modal,
     module_config_modal::draw_module_config_modal,
     node_graph::draw_workflow_graph_drawer,
     outliner::draw_outliner_and_inspector,
+    param_opt_workspace::draw_param_opt_drawer,
     post_drawer::{draw_post_legend_overlay, draw_post_plot_drawer},
+    simulation_tree::draw_simulation_tree,
     solve_drawer::{
         draw_defect_cell_callout, draw_solve_monitor_drawer, draw_solve_right_inspector,
     },
+    task_page::draw_task_page_panel,
     theme::{apply_cockpit_theme, CockpitThemeId},
     toasts::{draw_modal_scrim, draw_toast_stack, prune_expired_toasts},
-    top_bar::draw_top_bar,
+    top_bar::{draw_setup_context_ribbon, draw_top_bar},
     viewcube::{draw_viewcube, ViewCubeAction},
     viewport_chrome::{
         draw_arrow_legend_pill, draw_command_palette, draw_scale_jump_hud, draw_status_bar,
@@ -61,6 +65,11 @@ pub struct LaunchConfig {
     pub export_report_path: Option<PathBuf>,
     pub initial_cad_path: Option<PathBuf>,
     pub initial_theme: Option<CockpitThemeId>,
+    pub initial_node: Option<String>,
+    pub hover_demo: bool,
+    pub materials_simlab: bool,
+    pub materials_rve: bool,
+    pub window_size: Option<[f32; 2]>,
 }
 
 pub struct CfdCockpitApp {
@@ -79,6 +88,7 @@ pub struct CfdCockpitApp {
     screenshot_requested: bool,
     frame_counter: u32,
     viewport_ctx_menu: ViewportContextMenu,
+    hover_explainer: HoverExplainerState,
     ux: ViewportUxState,
     last_toast_msg: String,
     startup_instant: std::time::Instant,
@@ -97,7 +107,23 @@ impl CfdCockpitApp {
         if cfg.open_pie_menu { state.compare.pie_menu_open = true; }
         if cfg.open_howto { state.howto_open = true; }
         if cfg.open_material_editor { state.backend.material_editor_open = true; }
+        if cfg.materials_simlab {
+            state.material_studio.main_tab = crate::state::material_studio::StudioMainTab::SimLab;
+        }
+        if cfg.materials_rve {
+            state.material_studio.sim_lab.active_tab = crate::state::material_studio::SimLabTab::RveHomogenization;
+        }
+        if let Some(node_name) = cfg.initial_node.as_deref() {
+            if let Some(nid) = crate::state::setup_tree::SetupTreeState::node_from_cli(node_name, &state.patches) {
+                state.setup_tree.selected = nid;
+            }
+        }
         if let Some(mod_id) = cfg.open_config_module { state.config_modal_module_id = Some(mod_id); }
+        let mut hover_explainer = HoverExplainerState::default();
+        if cfg.hover_demo {
+            state.material_studio.left_tab = crate::state::material_studio::StudioLeftTab::Toolbox;
+            hover_explainer.force_open_for_demo(0, egui::pos2(510.0, 260.0));
+        }
         let mut camera = CameraState::default();
         camera.fit_aabb(state.surface.aabb_min, state.surface.aabb_max);
         if cfg.initial_tab == Some(WorkspaceTab::Post) || cfg.post_mode.is_some() {
@@ -183,6 +209,7 @@ impl CfdCockpitApp {
             screenshot_requested: false,
             frame_counter: 0,
             viewport_ctx_menu: ViewportContextMenu::default(),
+            hover_explainer,
             ux: ViewportUxState::default(),
             last_toast_msg: String::new(),
             startup_instant: std::time::Instant::now(),
@@ -426,7 +453,12 @@ impl eframe::App for CfdCockpitApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
-        let top_actions = draw_top_bar(ctx, &mut self.state);
+        let mut top_actions = draw_top_bar(ctx, &mut self.state);
+        let rib_actions = draw_setup_context_ribbon(ctx, &mut self.state);
+        if rib_actions.import_cad_clicked { top_actions.import_cad_clicked = true; }
+        if rib_actions.material_editor_clicked { top_actions.material_editor_clicked = true; }
+        if rib_actions.validate_case_clicked { top_actions.validate_case_clicked = true; }
+        if rib_actions.generate_case_clicked { top_actions.generate_case_clicked = true; }
         if top_actions.import_cad_clicked { self.trigger_import_dialog(); }
         if let Some(sample_path) = top_actions.load_sample_cad { self.trigger_import_path(sample_path); }
         if top_actions.reset_demo_blade_clicked {
@@ -464,19 +496,22 @@ impl eframe::App for CfdCockpitApp {
             .unwrap_or_default();
         draw_status_bar(ctx, &mut self.state, &logs);
         draw_block_stack(ctx, &mut self.state);
+        draw_simulation_tree(ctx, &mut self.state, &mut self.hover_explainer);
+        draw_task_page_panel(ctx, &mut self.state, &mut self.hover_explainer);
         if self.state.import_cad_requested {
             self.state.import_cad_requested = false;
             self.trigger_import_dialog();
         }
         draw_outliner_and_inspector(ctx, &mut self.state);
-        if matches!(self.state.tab, WorkspaceTab::Solve | WorkspaceTab::Meshing) {
-            draw_solve_right_inspector(ctx, &mut self.state);
-        }
         draw_workflow_graph_drawer(ctx, &mut self.state);
+        draw_param_opt_drawer(ctx, &mut self.state);
         if self.state.tab == WorkspaceTab::Post {
             draw_post_plot_drawer(ctx, &mut self.state);
         } else if self.state.tab == WorkspaceTab::Solve {
             draw_solve_monitor_drawer(ctx, &mut self.state);
+        }
+        if self.state.tab == WorkspaceTab::Solve {
+            draw_solve_right_inspector(ctx, &mut self.state);
         }
         let ctx_act = draw_viewport_context_menu(ctx, &mut self.state, &mut self.viewport_ctx_menu);
         if let Some(p) = ctx_act.preset {
@@ -692,24 +727,15 @@ impl eframe::App for CfdCockpitApp {
                     }
 
                     // Contextual 3D overlays: BC HUD (CAD/Physics), Defect Cell (Solve), Legend (Post), ViewCube + Home
-                    if self.state.tab == WorkspaceTab::Physics {
-                        draw_bc_hud_overlays(
-                            ui,
-                            vp_rect,
-                            &self.camera,
-                            render_origin,
-                            &mut self.state,
-                        );
+                    if self.state.tab == WorkspaceTab::ParamOpt {
+                        draw_bc_hud_overlays(ui, vp_rect, &self.camera, render_origin, &mut self.state);
                         draw_arrow_legend_pill(ui, vp_rect, self.state.show_flow_arrows);
-                    } else if self.state.tab == WorkspaceTab::CadDomain {
+                    } else if self.state.tab == WorkspaceTab::Setup {
                         if self.state.overlay_mode == OverlayMode::ExpandedBcs {
-                            draw_bc_hud_overlays(
-                                ui,
-                                vp_rect,
-                                &self.camera,
-                                render_origin,
-                                &mut self.state,
-                            );
+                            draw_bc_hud_overlays(ui, vp_rect, &self.camera, render_origin, &mut self.state);
+                        }
+                        if self.state.show_flow_arrows {
+                            draw_arrow_legend_pill(ui, vp_rect, true);
                         }
                     } else if self.state.tab == WorkspaceTab::Solve {
                         draw_defect_cell_callout(
@@ -760,8 +786,9 @@ impl eframe::App for CfdCockpitApp {
         draw_modal_scrim(ctx, modal_open);
         draw_command_palette(ctx, &mut self.state);
         draw_module_config_modal(ctx, &mut self.state);
-        draw_material_editor_modal(ctx, &mut self.state);
+        draw_material_studio_modal(ctx, &mut self.state, &mut self.hover_explainer);
         draw_howto_modal(ctx, &mut self.state);
         draw_toast_stack(ctx, &mut self.state.toasts);
+        self.hover_explainer.show(ctx, self.state.ui_theme, false);
     }
 }

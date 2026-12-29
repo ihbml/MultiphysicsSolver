@@ -69,77 +69,113 @@ pub fn extract_module_params_json(state: &CockpitState, module_id: &str) -> Opti
     Some(Value::Object(params))
 }
 
-/// Builds the rich v0.3.1 patch specification array including thermal/shell config and DSL rules.
+fn global_energy_thermal_defaults(state: &CockpitState) -> (Value, Map<String, Value>, Value) {
+    let Some(b) = state.active_blocks.iter().find(|b| b.module_id == "Energy") else {
+        return (Value::Null, Map::new(), Value::Null);
+    };
+    let mode = match b.values.get("thermal_bc_mode") {
+        Some(ParamValue::Text(s)) => Value::String(s.clone()),
+        _ => Value::Null,
+    };
+    let mut tp = Map::new();
+    for &k in THERMAL_PARAM_KEYS {
+        if let Some(v) = b.values.get(k) { tp.insert(k.to_string(), param_value_to_json(v)); }
+    }
+    let enabled = matches!(b.values.get("shell_conduction_enabled"), Some(ParamValue::Bool(true)));
+    let shell = if enabled {
+        let mut s = Map::from_iter([("enabled".into(), Value::Bool(true))]);
+        for (src, dst) in [("shell_thickness_m", "thickness_m"), ("shell_layers", "layers"), ("shell_k_wm_k", "k_wm_k")] {
+            if let Some(v) = b.values.get(src) { s.insert(dst.into(), param_value_to_json(v)); }
+        }
+        Value::Object(s)
+    } else { json!({ "enabled": false }) };
+    (mode, tp, shell)
+}
+
+/// Builds the rich v0.3.1 patch specification array with per-patch BC isolation and DSL rules.
 pub fn build_rich_patches_json(state: &CockpitState) -> Value {
-    let energy = state.active_blocks.iter().find(|b| b.module_id == "Energy");
-    let thermal_bc_mode = energy.and_then(|b| match b.values.get("thermal_bc_mode") {
-        Some(ParamValue::Text(s)) => Some(Value::String(s.clone())),
-        _ => None,
-    });
-    let mut thermal_params = Map::new();
-    if let Some(b) = energy {
-        for &key in THERMAL_PARAM_KEYS {
-            if let Some(v) = b.values.get(key) {
-                thermal_params.insert(key.to_string(), param_value_to_json(v));
+    let (global_mode, global_params, global_shell) = global_energy_thermal_defaults(state);
+    let items: Vec<Value> = state.patches.iter().map(|patch| {
+        let store_dsl = state.spatial_rules.rules.iter()
+            .find(|r| r.enabled && (r.target_groups.contains(&patch.id) || r.name.eq_ignore_ascii_case(&patch.name)))
+            .and_then(|r| r.predicate.as_ref().map(|p| p.to_rhai()).or_else(|| {
+                let s = r.rhai_preview.trim();
+                (!s.is_empty()).then(|| s.to_string())
+            }));
+        let bc = state.setup_tree.patch_bcs.get(&patch.id);
+        let flow_bc_kind = bc.map(|c| c.flow_bc_kind.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or(patch.bc_type.as_str());
+        let patch_type = map_patch_bc_type(flow_bc_kind);
+        let (thermal_bc_mode, thermal_params, shell_conduction) = if patch_type != "wall" {
+            (Value::Null, Map::new(), Value::Null)
+        } else if let Some(c) = bc {
+            let mode = if c.thermal_bc_mode.trim().is_empty() { Value::Null } else { Value::String(c.thermal_bc_mode.clone()) };
+            let mut tp = Map::new();
+            for (k, v) in [
+                ("wall_temp_k", c.wall_temp_k), ("heat_flux_w_m2", c.heat_flux_w_m2),
+                ("h_conv_w_m2k", c.h_conv_w_m2k), ("t_free_stream_k", c.t_free_stream_k),
+                ("ext_emissivity", c.ext_emissivity), ("t_ext_rad_k", c.t_ext_rad_k),
+                ("r_contact_m2kw", c.r_contact_m2kw), ("internal_heat_gen_w_m3", c.internal_heat_gen_w_m3),
+            ] { tp.insert(k.into(), json!(v)); }
+            let shell = if c.shell_conduction_enabled {
+                json!({ "enabled": true, "thickness_m": c.shell_thickness_m, "layers": c.shell_layers, "k_wm_k": c.shell_k_wm_k })
+            } else { json!({ "enabled": false }) };
+            (mode, tp, shell)
+        } else {
+            (global_mode.clone(), global_params.clone(), global_shell.clone())
+        };
+        let dsl = bc.and_then(|c| c.spatial_rule_dsl.clone()).filter(|s| !s.trim().is_empty()).or(store_dsl);
+        let mut obj = Map::from_iter([
+            ("patch_name".into(), Value::String(patch.name.clone())),
+            ("patch_type".into(), Value::String(patch_type.to_string())),
+            ("flow_bc_kind".into(), Value::String(flow_bc_kind.to_string())),
+            ("thermal_bc_mode".into(), thermal_bc_mode),
+            ("thermal_params".into(), Value::Object(thermal_params)),
+            ("shell_conduction".into(), shell_conduction),
+            ("spatial_rule_dsl".into(), dsl.map(Value::String).unwrap_or(Value::Null)),
+        ]);
+        if let Some(c) = bc {
+            if patch_type == "velocity_inlet" { obj.insert("velocity_mag_ms".into(), json!(c.velocity_mag_ms)); }
+            if patch_type == "pressure_outlet" || c.gauge_pressure_pa.abs() > 0.0 {
+                obj.insert("gauge_pressure_pa".into(), json!(c.gauge_pressure_pa));
             }
         }
-    }
-    let shell_conduction = energy
-        .map(|b| {
-            let enabled = matches!(b.values.get("shell_conduction_enabled"), Some(ParamValue::Bool(true)));
-            if enabled {
-                let mut shell = Map::new();
-                shell.insert("enabled".into(), Value::Bool(true));
-                for (src, dst) in [
-                    ("shell_thickness_m", "thickness_m"),
-                    ("shell_layers", "layers"),
-                    ("shell_k_wm_k", "k_wm_k"),
-                ] {
-                    if let Some(v) = b.values.get(src) {
-                        shell.insert(dst.into(), param_value_to_json(v));
-                    }
-                }
-                Value::Object(shell)
-            } else {
-                json!({ "enabled": false })
-            }
-        })
-        .unwrap_or(Value::Null);
-
-    let items: Vec<Value> = state
-        .patches
-        .iter()
-        .map(|patch| {
-            let spatial_rule_dsl = state
-                .spatial_rules
-                .rules
-                .iter()
-                .find(|r| {
-                    r.enabled
-                        && (r.target_groups.contains(&patch.id)
-                            || r.name.eq_ignore_ascii_case(&patch.name))
-                })
-                .and_then(|r| {
-                    r.predicate
-                        .as_ref()
-                        .map(|p| p.to_rhai())
-                        .or_else(|| {
-                            let s = r.rhai_preview.trim();
-                            (!s.is_empty()).then(|| s.to_string())
-                        })
-                });
-            json!({
-                "patch_name": patch.name,
-                "patch_type": map_patch_bc_type(&patch.bc_type),
-                "flow_bc_kind": patch.bc_type,
-                "thermal_bc_mode": thermal_bc_mode.clone().unwrap_or(Value::Null),
-                "thermal_params": Value::Object(thermal_params.clone()),
-                "shell_conduction": shell_conduction.clone(),
-                "spatial_rule_dsl": spatial_rule_dsl,
-            })
-        })
-        .collect();
+        Value::Object(obj)
+    }).collect();
     Value::Array(items)
+}
+
+/// Builds the Paket 3.G cell zone specification array from `state.setup_tree.cell_zones`.
+pub fn build_cell_zones_json(state: &CockpitState) -> Value {
+    Value::Array(state.setup_tree.cell_zones.iter().map(|z| json!({
+        "name": z.name, "kind": z.kind, "material": z.material,
+        "mrf": { "enabled": z.mrf_enabled, "rpm": z.mrf_rpm, "axis": z.mrf_axis, "origin": z.mrf_origin },
+        "porous": { "enabled": z.porous_enabled, "darcy_d": z.darcy_d, "forchheimer_f": z.forchheimer_f },
+        "heat_source_w_m3": z.heat_source_w_m3, "battery_role": z.battery_role,
+    })).collect())
+}
+
+/// Builds the Paket 3.G solver initialization payload from `state.setup_tree.init_cfg`.
+pub fn build_initialization_json(state: &CockpitState) -> Value {
+    let init = &state.setup_tree.init_cfg;
+    let region_patches: Vec<Value> = init.region_patches.iter()
+        .map(|rp| json!({ "zone_or_register": rp.zone_or_register, "field": rp.field, "value": rp.value }))
+        .collect();
+    let trimmed = init.warmstart_ip_path.trim();
+    let warmstart_ip = if trimmed.is_empty() { Value::Null } else { Value::String(trimmed.to_string()) };
+    json!({
+        "method": init.method, "ref_zone": init.ref_zone, "init_p_pa": init.init_p_pa,
+        "init_u_ms": init.init_u_ms, "init_t_k": init.init_t_k, "init_k": init.init_k,
+        "init_omega": init.init_omega, "warmstart_ip_path": warmstart_ip,
+        "region_patches": Value::Array(region_patches),
+    })
+}
+
+/// Builds the Paket 3.G report definition and stopping-criterion array.
+pub fn build_report_definitions_json(state: &CockpitState) -> Value {
+    Value::Array(state.setup_tree.report_defs.iter().map(|r| json!({
+        "name": r.name, "kind": r.kind, "targets": r.targets, "field": r.field, "direction": r.direction,
+        "stop_criterion": { "enabled": r.stop_enabled, "std_tol": r.stop_std_tol, "window_iters": r.stop_window_iters },
+    })).collect())
 }
 
 /// Builds the full `mesh.generate` request payload including inflation and farfield padding.
@@ -291,19 +327,89 @@ mod tests {
     }
 
     #[test]
-    fn builds_rich_patches_with_energy_and_dsl() {
+    fn builds_rich_patches_with_per_patch_bc_isolation() {
+        use crate::state::PatchEntry;
+
         let mut state = CockpitState::default();
         if let Some(e) = state.active_blocks.iter_mut().find(|b| b.module_id == "Energy") {
-            e.values.insert("thermal_bc_mode".into(), ParamValue::Text("Temperature".into()));
+            e.values.insert("thermal_bc_mode".into(), ParamValue::Text("HeatFlux".into()));
             e.values.insert("shell_conduction_enabled".into(), ParamValue::Bool(true));
         }
+        state.patches = vec![
+            PatchEntry { id: 10, name: "inlet_main".into(), bc_type: "Velocity Inlet".into(), visible: true, triangle_count: 10 },
+            PatchEntry { id: 20, name: "hot_wall".into(), bc_type: "No-Slip Wall".into(), visible: true, triangle_count: 20 },
+            PatchEntry { id: 30, name: "fallback_wall".into(), bc_type: "No-Slip Wall".into(), visible: true, triangle_count: 15 },
+            PatchEntry { id: 40, name: "outlet_main".into(), bc_type: "Pressure Outlet".into(), visible: true, triangle_count: 12 },
+        ];
+        state.setup_tree.sync_patch_bcs(&state.patches);
+        state.setup_tree.patch_bcs.remove(&30);
+        state.setup_tree.patch_bcs.remove(&40);
+        let inlet_cfg = state.setup_tree.patch_bcs.get_mut(&10).unwrap();
+        inlet_cfg.velocity_mag_ms = 22.5;
+        let wall_cfg = state.setup_tree.patch_bcs.get_mut(&20).unwrap();
+        wall_cfg.thermal_bc_mode = "Mixed".into();
+        wall_cfg.wall_temp_k = 410.0;
+        wall_cfg.shell_conduction_enabled = true;
+        wall_cfg.shell_thickness_m = 0.002;
+        wall_cfg.shell_layers = 3;
+        wall_cfg.shell_k_wm_k = 167.0;
+        wall_cfg.spatial_rule_dsl = Some("x > 0.05".into());
+
         let patches = build_rich_patches_json(&state);
         let arr = patches.as_array().expect("patch array");
-        assert!(!arr.is_empty());
-        assert_eq!(arr[0]["thermal_bc_mode"], json!("Temperature"));
-        assert_eq!(arr[0]["shell_conduction"]["enabled"], Value::Bool(true));
-        assert!(arr[0]["thermal_params"].get("wall_temp_k").is_some());
-        assert!(arr.iter().any(|p| p["spatial_rule_dsl"].is_string()));
+        assert_eq!(arr.len(), 4);
+        assert_eq!(arr[0]["patch_type"], json!("velocity_inlet"));
+        assert_eq!(arr[0]["velocity_mag_ms"], json!(22.5));
+        assert!(arr[0]["thermal_bc_mode"].is_null());
+        assert!(arr[0]["shell_conduction"].is_null());
+        assert!(arr[0]["thermal_params"].as_object().unwrap().is_empty());
+        assert_eq!(arr[1]["patch_type"], json!("wall"));
+        assert_eq!(arr[1]["thermal_bc_mode"], json!("Mixed"));
+        assert_eq!(arr[1]["thermal_params"]["wall_temp_k"], json!(410.0));
+        assert_eq!(arr[1]["shell_conduction"]["enabled"], Value::Bool(true));
+        assert_eq!(arr[1]["shell_conduction"]["layers"], json!(3));
+        assert_eq!(arr[1]["spatial_rule_dsl"], json!("x > 0.05"));
+        assert_eq!(arr[2]["thermal_bc_mode"], json!("HeatFlux"));
+        assert_eq!(arr[2]["shell_conduction"]["enabled"], Value::Bool(true));
+        assert_eq!(arr[3]["patch_type"], json!("pressure_outlet"));
+        assert!(arr[3]["thermal_bc_mode"].is_null());
+    }
+
+    #[test]
+    fn builds_paket_3g_cell_zones_init_and_report_defs() {
+        use crate::state::setup_tree::RegionPatchRule;
+
+        let mut state = CockpitState::default();
+        state.setup_tree.cell_zones[0].mrf_enabled = true;
+        state.setup_tree.cell_zones[0].mrf_rpm = 1800.0;
+        state.setup_tree.cell_zones[1].heat_source_w_m3 = 5.0e5;
+        state.setup_tree.init_cfg.warmstart_ip_path = "run0/warm.ip".into();
+        state.setup_tree.init_cfg.region_patches.push(RegionPatchRule {
+            zone_or_register: "solid_blade".into(),
+            field: "T".into(),
+            value: 520.0,
+        });
+
+        let zones = build_cell_zones_json(&state);
+        let zarr = zones.as_array().expect("cell zones array");
+        assert_eq!(zarr.len(), 2);
+        assert_eq!(zarr[0]["mrf"]["enabled"], Value::Bool(true));
+        assert_eq!(zarr[0]["mrf"]["rpm"], json!(1800.0));
+        assert_eq!(zarr[0]["porous"]["enabled"], Value::Bool(false));
+        assert_eq!(zarr[1]["heat_source_w_m3"], json!(5.0e5));
+
+        let init = build_initialization_json(&state);
+        assert_eq!(init["method"], json!("hybrid"));
+        assert_eq!(init["warmstart_ip_path"], json!("run0/warm.ip"));
+        assert_eq!(init["region_patches"][0]["zone_or_register"], json!("solid_blade"));
+        assert_eq!(init["region_patches"][0]["value"], json!(520.0));
+
+        let reps = build_report_definitions_json(&state);
+        let rarr = reps.as_array().expect("report defs array");
+        assert_eq!(rarr.len(), 3);
+        assert_eq!(rarr[0]["name"], json!("report-cd"));
+        assert_eq!(rarr[0]["stop_criterion"]["enabled"], Value::Bool(true));
+        assert_eq!(rarr[0]["stop_criterion"]["window_iters"], json!(50));
     }
 
     #[test]

@@ -18,10 +18,7 @@ enum InspectorTab {
 pub fn draw_outliner_and_inspector(ctx: &egui::Context, state: &mut CockpitState) {
     if state.zen_mode
         || !state.show_right_panel
-        || matches!(
-            state.tab,
-            crate::state::WorkspaceTab::Solve | crate::state::WorkspaceTab::Meshing
-        )
+        || matches!(state.tab, crate::state::WorkspaceTab::Solve)
     {
         return;
     }

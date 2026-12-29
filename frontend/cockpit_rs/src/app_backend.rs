@@ -3,9 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::app_backend_payloads::{
-    apply_cell_scalars_to_post, build_mesh_generate_params, build_module_configs_json,
-    build_rich_patches_json, extract_field_scalars, extract_module_params_json,
-    fluid_rho_nu,
+    apply_cell_scalars_to_post, build_cell_zones_json, build_initialization_json,
+    build_mesh_generate_params, build_module_configs_json, build_report_definitions_json,
+    build_rich_patches_json, extract_field_scalars, extract_module_params_json, fluid_rho_nu,
 };
 pub(crate) use crate::app_backend_payloads::field_id_from_name;
 use crate::io::{
@@ -46,6 +46,9 @@ fn trigger_generate_case(state: &mut CockpitState, ipc: Option<&IpcClient>) {
         "fluid_material": state.selected_fluid_material,
         "solid_material": state.selected_solid_material,
         "patches": build_rich_patches_json(state),
+        "cell_zones": build_cell_zones_json(state),
+        "initialization": build_initialization_json(state),
+        "report_definitions": build_report_definitions_json(state),
         "active_modules": active_backend_modules(state),
         "module_configs": build_module_configs_json(state),
     });
@@ -149,6 +152,9 @@ pub fn dispatch_backend_actions(
                     "active_modules": active_backend_modules(state),
                     "materials": vec![state.selected_fluid_material.clone()],
                     "module_configs": build_module_configs_json(state),
+                    "cell_zones": build_cell_zones_json(state),
+                    "initialization": build_initialization_json(state),
+                    "report_definitions": build_report_definitions_json(state),
                 });
                 if let (Some(obj), Some(num)) = (params.as_object_mut(), extract_module_params_json(state, "Numerics")) {
                     obj.insert("numerics".into(), num);
@@ -571,6 +577,7 @@ pub fn handle_ipc_event(
             state.backend.last_material_upsert_msg = Some(msg.clone());
             if res.persisted {
                 state.materials = load_materials_db();
+                state.material_studio.hydrate_from_entries(&state.materials);
             }
             if let Some(ipc) = ipc {
                 let _ = ipc.request_materials_list();
