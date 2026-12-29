@@ -163,6 +163,58 @@ CFD_SOLVER_API int32_t cfd_solver_eval_turbomachinery_ami_hb(
     double* hb_e_mat_out             /* optional [N_T * N_T] skew-symmetric HB differentiation matrix E */
 );
 
+/* Phase 3F.5: Coupled Native 2-Way ALE-FSI Step (Harmonic/RBF Mesh Smoothing, Exact Simpson-BDF2-DGCL,
+ * Relative-Flux ALE NS w/ DILU-BiCGSTAB + AMG-PCG, Conservative RBF Traction Transfer, Nonlinear
+ * Solid-FVM & Dynamic Aitken Under-Relaxation). Returns CFD_SOLVER_DIVERGED (-25) on cell inversion/blowup. */
+CFD_SOLVER_API int32_t cfd_solver_run_fsi_2way_step(
+    int64_t n_f_cells,
+    int64_t n_f_faces,
+    int64_t n_f_pts,
+    const int64_t* f_owner,
+    const int64_t* f_neighbour,
+    const int64_t* f_face_pts_off,   /* [n_f_faces + 1] polygon vertex CSR offsets */
+    const int64_t* f_face_pts,       /* [f_face_pts_off[n_f_faces]] vertex indices */
+    const double* f_pts_ref,         /* [3 * n_f_pts] undeformed reference coordinates [m] */
+    const double* f_pts_prev,        /* optional [3 * n_f_pts] x^{n-1} (n_s_cells>0) or x^n (n_s_cells==0) */
+    double* f_pts_curr_io,           /* [3 * n_f_pts] x^n->x^{n+1} (n_s_cells>0) or prescribed x^{n+1} (n_s_cells==0) */
+    const int32_t* f_face_patch,     /* [n_f_faces] patch index per face (-1 internal) */
+    int32_t n_f_patches,
+    const SolverPatchBcC* f_patches, /* [n_f_patches] BC descriptors (BC_MOVING_WALL for FSI Gamma) */
+    const int32_t* f_pt_bc_type,     /* [n_f_pts] 0=free, 1=fixed, 2=fsi moving Gamma, 3=empty 2D slide (dz=0) */
+    const double* f_u_old,           /* optional [3 * n_f_cells] u^{n-1} (null on step 0) */
+    const double* f_vol_old,         /* optional [n_f_cells] V^{n-1} (null on step 0) */
+    const double* f_dV_prev,         /* optional [n_f_faces] swept face vol dV^n (null on step 0) */
+    double* f_u_io,                  /* [3 * n_f_cells] u^n -> u^{n+1} [m/s] */
+    double* f_p_io,                  /* [n_f_cells] p^n -> p^{n+1} [Pa] */
+    double* f_vol_curr_out,          /* optional [n_f_cells] V^{n+1} [m^3] */
+    double* f_dV_curr_out,           /* optional [n_f_faces] swept face vol dV^{n+1} [m^3] */
+    double* f_phi_fluid_io,          /* optional [n_f_faces] fluid flux u_f.S_f [m^3/s] */
+    double* f_phi_mesh_out,          /* optional [n_f_faces] DGCL swept mesh flux [m^3/s] */
+    int64_t n_s_cells,               /* 0 for fluid-only ALE step */
+    int64_t n_s_faces,
+    const int64_t* s_owner,
+    const int64_t* s_neighbour,
+    const double* s_cell_centres,    /* [3 * n_s_cells] reference centroids [m] */
+    const double* s_cell_volumes,    /* [n_s_cells] reference volumes [m^3] */
+    const double* s_face_centres,    /* [3 * n_s_faces] reference face centres [m] */
+    const double* s_face_areas,      /* [3 * n_s_faces] reference face area vectors [m^2] */
+    const int32_t* s_bc_type_face,   /* [n_s_faces] 0=trac, 1=dir, 2=sym, 3=press, 4=empty */
+    const double* s_bc_val_face,     /* [3 * n_s_faces] reference BC values */
+    int32_t n_s_fsi_faces,
+    const int64_t* s_fsi_face_ids,   /* [n_s_fsi_faces] solid face indices on FSI Gamma */
+    double* s_u_io,                  /* [3 * n_s_cells] solid displacement u^n -> u^{n+1} [m] */
+    double* s_v_io,                  /* optional [3 * n_s_cells] solid velocity (Newmark-beta) [m/s] */
+    double* s_a_io,                  /* optional [3 * n_s_cells] solid accel (Newmark-beta) [m/s^2] */
+    double* s_sigma_out,             /* optional [6 * n_s_cells] Cauchy stress [Pa] */
+    int32_t step_index,              /* 0 -> BDF1, >=1 -> BDF2 */
+    int32_t fsi_patch_id,            /* >=0 selects specific patch_id as Gamma; <0 uses all BC_MOVING_WALL */
+    const SolverConfigC* flow_cfg,
+    const SolverSolidConfigC* solid_cfg,
+    const SolverFsiConfigC* fsi_cfg,
+    double* metrics_out,             /* optional [10]: [dgcl_err, min_vol, fsi_rel_r, omega, fd_g, fl_g, rbf_f, rbf_w, u_max, div_max] */
+    SolverReportC* report_out
+);
+
 /* Phase 3G.1: Battery 2-RC Thevenin ECM + 4-Stage Hatchard-Spotnitz Thermal Runaway with Dynamic SEI Tunneling */
 CFD_SOLVER_API int32_t cfd_solver_step_battery_thermal_runaway(
     int64_t n_cells,

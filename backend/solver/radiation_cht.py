@@ -80,7 +80,7 @@ class RadiationConfig:
     enable_wsggm: int = 0
     enable_overhang_pixelation: bool = True
     enable_specular_sinkhorn: bool = True
-    max_rad_iters: int = 120
+    max_rad_iters: int = 240
     aa_depth: int = 6
     exact_isotherm_bc: bool = True
     absorption_coeff: float = 1.0

@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "fsi_ale_coupled.hpp"
 #include "fsi_ale_eulerian.hpp"
 #include "fvm_mesh_layout.hpp"
 #include "solid_fvm.hpp"
@@ -267,6 +268,47 @@ CFD_SOLVER_API int32_t cfd_solver_eval_turbomachinery_ami_hb(
         return CFD_SOLVER_OK;
     } catch (const std::invalid_argument&) {
         return CFD_SOLVER_INVALID_ARGUMENT;
+    } catch (...) {
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_run_fsi_2way_step(
+    int64_t n_f_cells, int64_t n_f_faces, int64_t n_f_pts,
+    const int64_t* f_owner, const int64_t* f_neighbour,
+    const int64_t* f_face_pts_off, const int64_t* f_face_pts,
+    const double* f_pts_ref, const double* f_pts_prev, double* f_pts_curr_io,
+    const int32_t* f_face_patch, int32_t n_f_patches, const SolverPatchBcC* f_patches,
+    const int32_t* f_pt_bc_type,
+    const double* f_u_old, const double* f_vol_old, const double* f_dV_prev,
+    double* f_u_io, double* f_p_io, double* f_vol_curr_out, double* f_dV_curr_out,
+    double* f_phi_fluid_io, double* f_phi_mesh_out,
+    int64_t n_s_cells, int64_t n_s_faces,
+    const int64_t* s_owner, const int64_t* s_neighbour,
+    const double* s_cell_centres, const double* s_cell_volumes,
+    const double* s_face_centres, const double* s_face_areas,
+    const int32_t* s_bc_type_face, const double* s_bc_val_face,
+    int32_t n_s_fsi_faces, const int64_t* s_fsi_face_ids,
+    double* s_u_io, double* s_v_io, double* s_a_io, double* s_sigma_out,
+    int32_t step_index, int32_t fsi_patch_id,
+    const SolverConfigC* flow_cfg, const SolverSolidConfigC* solid_cfg, const SolverFsiConfigC* fsi_cfg,
+    double* metrics_out, SolverReportC* report_out
+) {
+    try {
+        return cfd_solver::solid_fsi::run_fsi_2way_step_impl(
+            n_f_cells, n_f_faces, n_f_pts, f_owner, f_neighbour, f_face_pts_off, f_face_pts,
+            f_pts_ref, f_pts_prev, f_pts_curr_io, f_face_patch, n_f_patches, f_patches,
+            f_pt_bc_type, f_u_old, f_vol_old, f_dV_prev, f_u_io, f_p_io,
+            f_vol_curr_out, f_dV_curr_out, f_phi_fluid_io, f_phi_mesh_out,
+            n_s_cells, n_s_faces, s_owner, s_neighbour, s_cell_centres, s_cell_volumes,
+            s_face_centres, s_face_areas, s_bc_type_face, s_bc_val_face,
+            n_s_fsi_faces, s_fsi_face_ids, s_u_io, s_v_io, s_a_io, s_sigma_out,
+            step_index, fsi_patch_id, flow_cfg, solid_cfg, fsi_cfg, metrics_out, report_out
+        );
+    } catch (const std::invalid_argument&) {
+        return CFD_SOLVER_INVALID_ARGUMENT;
+    } catch (const std::domain_error&) {
+        return CFD_SOLVER_DIVERGED;
     } catch (...) {
         return CFD_SOLVER_EXCEPTION_OR_OOM;
     }

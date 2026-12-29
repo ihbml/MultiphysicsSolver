@@ -4,6 +4,7 @@
 #include "linear_solvers.hpp"
 #include "multiphase_cavitation_dpm.hpp"
 #include "multiphase_vof.hpp"
+#include "multiphase_vof_pimple.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -54,22 +55,26 @@ CFD_SOLVER_API int32_t cfd_solver_step_vof_multiphase(
         double mass_before = 0.0;
         for (int64_t i = 0; i < n_cells; ++i) mass_before += alpha[static_cast<size_t>(i)] * mesh.volume[static_cast<size_t>(i)];
 
-        // 1. VOF Advection (THINC/QQ + True Iterative Residual-Flux Multi-Pass MULES)
+        // 1. VOF Advection (THINC/QQ + Multi-Pass MULES with maxAlphaCo <= 0.25 sub-cycling)
+        cfd_solver::vof::VofAdvectStats adv_st;
         if (face_vol_flux && vof_cfg->dt > 0.0) {
             const double beta = (vof_cfg->thinc_beta > 0.0) ? vof_cfg->thinc_beta : 1.5;
-            cfd_solver::vof::advect_vof_thinc_mules(
+            adv_st = cfd_solver::vof::advect_vof_thinc_mules_ex(
                 mesh, face_vol_flux, vof_cfg->dt, beta, vof_cfg->advection_mode, vof_cfg->mules_iters, alpha
             );
         }
 
-        // 2. Curvature (7-Term Quartic Paraboloid or exact override)
+        // 2. Curvature (2D Height-Function on structured slabs / 3D 7-term quartic paraboloid / exact override)
         std::vector<double> kappa;
+        std::vector<uint8_t> has_kappa;
         if (exact_kappa_cell) {
             kappa.assign(exact_kappa_cell, exact_kappa_cell + n_cells);
+            has_kappa.assign(static_cast<size_t>(n_cells), 1);
         } else if (vof_cfg->enable_csf || kappa_out) {
-            kappa = cfd_solver::vof::compute_quartic_paraboloid_curvature(mesh, alpha);
+            kappa = cfd_solver::vof::compute_csf_curvature(mesh, alpha, nullptr, &has_kappa);
         } else {
             kappa.assign(static_cast<size_t>(n_cells), 0.0);
+            has_kappa.assign(static_cast<size_t>(n_cells), 0);
         }
         if (kappa_out) {
             for (int64_t i = 0; i < n_cells; ++i) kappa_out[i] = kappa[static_cast<size_t>(i)];
@@ -81,7 +86,7 @@ CFD_SOLVER_API int32_t cfd_solver_step_vof_multiphase(
             std::vector<double> u_vec;
             if (u_io) u_vec.assign(u_io, u_io + 3 * n_cells);
             cfd_solver::vof::balanced_force_csf_prgh_projection(
-                mesh, sp, alpha, kappa, *vof_cfg, p_rgh, u_io ? &u_vec : nullptr
+                mesh, sp, alpha, kappa, *vof_cfg, p_rgh, u_io ? &u_vec : nullptr, &has_kappa
             );
             for (int64_t i = 0; i < n_cells; ++i) p_rgh_io[i] = p_rgh[static_cast<size_t>(i)];
             if (u_io) {
@@ -108,8 +113,89 @@ CFD_SOLVER_API int32_t cfd_solver_step_vof_multiphase(
         report_out->iterations = 1;
         report_out->converged = 1;
         report_out->mass_imbalance = std::abs(mass_after - mass_before);
+        report_out->final_cfl = adv_st.max_co;
         report_out->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         return CFD_SOLVER_OK;
+    } catch (...) {
+        return CFD_SOLVER_EXCEPTION_OR_OOM;
+    }
+}
+
+CFD_SOLVER_API int32_t cfd_solver_run_vof_pimple(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const SolverVofConfigC* vof_cfg,
+    const double* patch_alpha_inlet,
+    const double* exact_kappa_cell,
+    int32_t n_steps,
+    int32_t n_outer,
+    int32_t n_corr,
+    double max_alpha_co,
+    double c_alpha,
+    double* alpha_io,
+    double* u_io,
+    double* p_rgh_io,
+    double* face_vol_flux_io,
+    double* kappa_out,
+    SolverReportC* report_out
+) {
+    try {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (n_cells <= 0 || n_faces <= 0 || !owner || !neighbour || !cell_centres ||
+            !cell_volumes || !face_centres || !face_areas || !vof_cfg ||
+            !alpha_io || !u_io || !p_rgh_io || !report_out || n_patches < 0 || n_steps <= 0) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+        if (n_patches > 0 && !patches) return CFD_SOLVER_INVALID_ARGUMENT;
+        if (!(vof_cfg->rho_l > 0.0) || !(vof_cfg->rho_g > 0.0) ||
+            !(vof_cfg->mu_l >= 0.0) || !(vof_cfg->mu_g >= 0.0) || !(vof_cfg->dt > 0.0)) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
+
+        const cfd_solver::PatchMap pm = cfd_solver::build_patch_map(n_faces, neighbour, n_patches, patches);
+        const cfd_solver::FvmMeshLayout mesh = cfd_solver::build_fvm_mesh_layout(
+            n_cells, n_faces, owner, neighbour, cell_centres, cell_volumes,
+            face_centres, face_areas, pm.face_patch_orig.data()
+        );
+
+        std::vector<double> alpha(alpha_io, alpha_io + n_cells);
+        std::vector<double> u_vec(u_io, u_io + 3 * n_cells);
+        std::vector<double> p_rgh(p_rgh_io, p_rgh_io + n_cells);
+        std::vector<double> phi_orig = face_vol_flux_io
+            ? std::vector<double>(face_vol_flux_io, face_vol_flux_io + n_faces)
+            : std::vector<double>(static_cast<size_t>(n_faces), 0.0);
+        std::vector<double> kappa(static_cast<size_t>(n_cells), 0.0);
+
+        const int32_t rc = cfd_solver::vof::run_vof_pimple_solver(
+            mesh, pm, *vof_cfg, patch_alpha_inlet, exact_kappa_cell,
+            n_steps, n_outer, n_corr, max_alpha_co, c_alpha,
+            alpha, u_vec, p_rgh, phi_orig, kappa, *report_out
+        );
+        const auto t1 = std::chrono::steady_clock::now();
+        report_out->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        if (rc == CFD_SOLVER_OK) {
+            for (int64_t i = 0; i < n_cells; ++i) {
+                alpha_io[i] = alpha[static_cast<size_t>(i)];
+                p_rgh_io[i] = p_rgh[static_cast<size_t>(i)];
+            }
+            for (int64_t i = 0; i < 3 * n_cells; ++i) u_io[i] = u_vec[static_cast<size_t>(i)];
+            if (face_vol_flux_io) {
+                for (int64_t f = 0; f < n_faces; ++f) face_vol_flux_io[f] = phi_orig[static_cast<size_t>(f)];
+            }
+            if (kappa_out) {
+                for (int64_t i = 0; i < n_cells; ++i) kappa_out[i] = kappa[static_cast<size_t>(i)];
+            }
+        }
+        return rc;
     } catch (...) {
         return CFD_SOLVER_EXCEPTION_OR_OOM;
     }

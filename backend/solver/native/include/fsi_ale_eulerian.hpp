@@ -83,23 +83,18 @@ struct RbfTransferMetrics {
     double work_err = 0.0;
 };
 
-// Dual-conservative Wendland-C2 RBF with linear polynomial exactness [1, x, y, z].
-// Computes u_fluid = H * u_solid and f_solid = H^T * f_fluid.
-inline RbfTransferMetrics eval_dual_conservative_rbf(
+// Builds row-major dual-conservative Wendland-C2 RBF transfer matrix H [n_fluid_pts x n_solid_pts]
+// with linear polynomial exactness [1, x, y, z] so u_fluid = H * u_solid and f_solid = H^T * f_fluid.
+inline std::vector<double> build_dual_conservative_rbf_matrix(
     int32_t n_fluid_pts,
     int32_t n_solid_pts,
     const double* solid_pts,
     const double* fluid_pts,
-    const double* u_solid_in,
-    const double* f_fluid_in,
-    double radius,
-    double* u_fluid_out,
-    double* f_solid_out
+    double radius
 ) {
-    RbfTransferMetrics metrics;
-    if (n_fluid_pts <= 0 || n_solid_pts <= 0) return metrics;
-    if (!solid_pts || !fluid_pts || !u_solid_in || !f_fluid_in || !u_fluid_out || !f_solid_out) {
-        throw std::invalid_argument("Null pointer in dual-conservative RBF transfer");
+    if (n_fluid_pts <= 0 || n_solid_pts <= 0) return {};
+    if (!solid_pts || !fluid_pts) {
+        throw std::invalid_argument("Null pointer in dual-conservative RBF matrix build");
     }
 
     const size_t ns = static_cast<size_t>(n_solid_pts);
@@ -176,6 +171,31 @@ inline RbfTransferMetrics eval_dual_conservative_rbf(
     if (failed.load()) {
         throw std::runtime_error("Singular Wendland-C2 RBF saddle-point matrix");
     }
+    return h_mat;
+}
+
+// Dual-conservative Wendland-C2 RBF with linear polynomial exactness [1, x, y, z].
+// Computes u_fluid = H * u_solid and f_solid = H^T * f_fluid.
+inline RbfTransferMetrics eval_dual_conservative_rbf(
+    int32_t n_fluid_pts,
+    int32_t n_solid_pts,
+    const double* solid_pts,
+    const double* fluid_pts,
+    const double* u_solid_in,
+    const double* f_fluid_in,
+    double radius,
+    double* u_fluid_out,
+    double* f_solid_out
+) {
+    RbfTransferMetrics metrics;
+    if (n_fluid_pts <= 0 || n_solid_pts <= 0) return metrics;
+    if (!solid_pts || !fluid_pts || !u_solid_in || !f_fluid_in || !u_fluid_out || !f_solid_out) {
+        throw std::invalid_argument("Null pointer in dual-conservative RBF transfer");
+    }
+    const size_t ns = static_cast<size_t>(n_solid_pts);
+    const size_t nf = static_cast<size_t>(n_fluid_pts);
+    const std::vector<double> h_mat =
+        build_dual_conservative_rbf_matrix(n_fluid_pts, n_solid_pts, solid_pts, fluid_pts, radius);
 
     // u_fluid = H * u_solid and f_solid = H^T * f_fluid
     for (size_t j = 0; j < 3 * ns; ++j) f_solid_out[j] = 0.0;
@@ -531,5 +551,225 @@ inline double step_eulerian_logconf_cells(
     for (double ev : cell_min_eig) min_eig = std::min(min_eig, ev);
     return min_eig;
 }
+
+// Distance-weighted SPD vertex-graph Harmonic Laplacian mesh smoother for large-displacement ALE-FSI.
+// Edge conductance w_ij = 1 / ((d_mid^2 + h_min^2) * max(L_ij, 1e-12)) preserves near-flag BL quality.
+class HarmonicLaplacianMeshSmoother {
+    int64_t n_pts_ = 0;
+    std::vector<int32_t> pt_bc_;
+    std::vector<int> row_, col_;
+    std::vector<double> val_, inv_diag_;
+
+public:
+    void build(
+        int64_t n_pts,
+        int64_t n_faces,
+        const int64_t* face_pts_off,
+        const int64_t* face_pts,
+        const double* pts_ref,
+        const int32_t* pt_bc_type,
+        double ale_eps
+    ) {
+        n_pts_ = n_pts;
+        const size_t np = static_cast<size_t>(n_pts);
+        pt_bc_.assign(pt_bc_type, pt_bc_type + np);
+
+        std::vector<int64_t> fsi_ids;
+        Vec3 bb_min{pts_ref[0], pts_ref[1], pts_ref[2]};
+        Vec3 bb_max = bb_min;
+        for (int64_t p = 0; p < n_pts; ++p) {
+            const Vec3 xp{pts_ref[3 * p + 0], pts_ref[3 * p + 1], pts_ref[3 * p + 2]};
+            bb_min.x = std::min(bb_min.x, xp.x); bb_max.x = std::max(bb_max.x, xp.x);
+            bb_min.y = std::min(bb_min.y, xp.y); bb_max.y = std::max(bb_max.y, xp.y);
+            bb_min.z = std::min(bb_min.z, xp.z); bb_max.z = std::max(bb_max.z, xp.z);
+            if (pt_bc_[static_cast<size_t>(p)] == 2) fsi_ids.push_back(p);
+        }
+        const double span = std::max(norm(bb_max - bb_min), 1e-6);
+        const double h_min = (ale_eps > 0.0) ? ale_eps : (0.015 * span);
+
+        std::vector<double> d_fsi(np, span);
+        if (!fsi_ids.empty()) {
+            std::atomic<bool> failed_d{false};
+            #pragma omp parallel for schedule(static) if (n_pts > 1024)
+            for (int64_t p = 0; p < n_pts; ++p) {
+                if (failed_d.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t sp = static_cast<size_t>(p);
+                    if (pt_bc_[sp] == 2) { d_fsi[sp] = 0.0; continue; }
+                    const Vec3 xp{pts_ref[3 * p + 0], pts_ref[3 * p + 1], pts_ref[3 * p + 2]};
+                    double d2_min = std::numeric_limits<double>::infinity();
+                    for (int64_t q : fsi_ids) {
+                        const Vec3 xq{pts_ref[3 * q + 0], pts_ref[3 * q + 1], pts_ref[3 * q + 2]};
+                        d2_min = std::min(d2_min, norm2(xp - xq));
+                    }
+                    d_fsi[sp] = std::sqrt(d2_min);
+                } catch (...) {
+                    failed_d.store(true, std::memory_order_relaxed);
+                }
+            }
+            if (failed_d.load()) throw std::runtime_error("HarmonicLaplacianMeshSmoother distance pass failed");
+        }
+
+        std::vector<std::vector<int>> adj(np);
+        for (int64_t f = 0; f < n_faces; ++f) {
+            const int64_t beg = face_pts_off[f];
+            const int64_t end = face_pts_off[f + 1];
+            const int64_t k = end - beg;
+            for (int64_t i = 0; i < k; ++i) {
+                const int64_t u = face_pts[beg + i];
+                const int64_t v = face_pts[beg + ((i + 1) % k)];
+                if (u != v && u >= 0 && u < n_pts && v >= 0 && v < n_pts) {
+                    adj[static_cast<size_t>(u)].push_back(static_cast<int>(v));
+                    adj[static_cast<size_t>(v)].push_back(static_cast<int>(u));
+                }
+            }
+        }
+        row_.assign(np + 1, 0);
+        for (size_t p = 0; p < np; ++p) {
+            auto& nb = adj[p];
+            std::sort(nb.begin(), nb.end());
+            nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+            row_[p + 1] = row_[p] + static_cast<int>(nb.size()) + 1;
+        }
+        const int nnz = row_[np];
+        col_.assign(static_cast<size_t>(nnz), 0);
+        val_.assign(static_cast<size_t>(nnz), 0.0);
+        inv_diag_.assign(np, 1.0);
+        const double h2 = h_min * h_min;
+
+        for (size_t p = 0; p < np; ++p) {
+            const int r0 = row_[p];
+            const auto& nb = adj[p];
+            const bool is_dir = (pt_bc_[p] == 1 || pt_bc_[p] == 2);
+            const Vec3 xp{pts_ref[3 * p + 0], pts_ref[3 * p + 1], pts_ref[3 * p + 2]};
+            double diag = 0.0;
+            int diag_slot = r0;
+            int pos = r0;
+            bool inserted_diag = false;
+            for (int q : nb) {
+                if (!inserted_diag && q > static_cast<int>(p)) {
+                    diag_slot = pos++;
+                    col_[static_cast<size_t>(diag_slot)] = static_cast<int>(p);
+                    inserted_diag = true;
+                }
+                const size_t sq = static_cast<size_t>(q);
+                const Vec3 xq{pts_ref[3 * sq + 0], pts_ref[3 * sq + 1], pts_ref[3 * sq + 2]};
+                const double len = std::max(norm(xq - xp), 1e-12);
+                const double dm = 0.5 * (d_fsi[p] + d_fsi[sq]);
+                const double w = 1.0 / ((dm * dm + h2) * len);
+                col_[static_cast<size_t>(pos)] = q;
+                val_[static_cast<size_t>(pos)] = is_dir ? 0.0 : -w;
+                if (!is_dir) diag += w;
+                ++pos;
+            }
+            if (!inserted_diag) {
+                diag_slot = pos++;
+                col_[static_cast<size_t>(diag_slot)] = static_cast<int>(p);
+            }
+            const double d_final = is_dir ? 1.0 : std::max(diag, 1e-30);
+            val_[static_cast<size_t>(diag_slot)] = d_final;
+            inv_diag_[p] = 1.0 / d_final;
+        }
+    }
+
+    void solve_component(const std::vector<double>& d_dir, std::vector<double>& x, bool zero_empty_plane) const {
+        const int n = static_cast<int>(n_pts_);
+        const size_t np = static_cast<size_t>(n_pts_);
+        if (x.size() != np) x.assign(np, 0.0);
+        if (zero_empty_plane) {
+            bool any_dir = false;
+            for (size_t p = 0; p < np; ++p) {
+                if (pt_bc_[p] == 2 && std::abs(d_dir[p]) > 1e-15) { any_dir = true; break; }
+            }
+            if (!any_dir) {
+                std::fill(x.begin(), x.end(), 0.0);
+                return;
+            }
+        }
+        std::vector<double> b(np, 0.0);
+        for (size_t p = 0; p < np; ++p) {
+            if (pt_bc_[p] == 2) {
+                b[p] = d_dir[p];
+                x[p] = d_dir[p];
+            } else if (pt_bc_[p] == 1 || (zero_empty_plane && pt_bc_[p] == 3)) {
+                b[p] = 0.0;
+                x[p] = 0.0;
+            }
+        }
+        // Symmetric elimination of Dirichlet columns to preserve SPD for PCG.
+        std::vector<double> r(np, 0.0), z(np, 0.0), p_vec(np, 0.0), ap(np, 0.0);
+        auto matvec = [&](const std::vector<double>& in, std::vector<double>& out) {
+            std::atomic<bool> fail_mv{false};
+            #pragma omp parallel for schedule(static) if (n > 2048)
+            for (int i = 0; i < n; ++i) {
+                if (fail_mv.load(std::memory_order_relaxed)) continue;
+                try {
+                    const size_t si = static_cast<size_t>(i);
+                    if (pt_bc_[si] == 1 || pt_bc_[si] == 2 || (zero_empty_plane && pt_bc_[si] == 3)) {
+                        out[si] = in[si];
+                        continue;
+                    }
+                    double s = 0.0;
+                    for (int k = row_[si]; k < row_[si + 1]; ++k) {
+                        const int j = col_[static_cast<size_t>(k)];
+                        s += val_[static_cast<size_t>(k)] * in[static_cast<size_t>(j)];
+                    }
+                    out[si] = s;
+                } catch (...) { fail_mv.store(true, std::memory_order_relaxed); }
+            }
+            if (fail_mv.load()) throw std::runtime_error("HarmonicLaplacian matvec failed");
+        };
+        matvec(x, ap);
+        double rz = 0.0, b_norm2 = 0.0;
+        for (size_t i = 0; i < np; ++i) {
+            if (pt_bc_[i] == 1 || pt_bc_[i] == 2 || (zero_empty_plane && pt_bc_[i] == 3)) {
+                r[i] = 0.0;
+                z[i] = 0.0;
+                p_vec[i] = 0.0;
+                b_norm2 += b[i] * b[i];
+            } else {
+                r[i] = -ap[i];
+                z[i] = r[i] * inv_diag_[i];
+                p_vec[i] = z[i];
+                rz += r[i] * z[i];
+            }
+        }
+        const double rhs_scale = std::max(std::sqrt(b_norm2), 1e-12);
+        auto r_norm = [&]() -> double {
+            double s = 0.0;
+            for (size_t i = 0; i < np; ++i) s += r[i] * r[i];
+            return std::sqrt(s);
+        };
+        if (r_norm() <= 1e-12 * rhs_scale) return;
+
+        for (int it = 0; it < 1500; ++it) {
+            matvec(p_vec, ap);
+            double pap = 0.0;
+            for (size_t i = 0; i < np; ++i) pap += p_vec[i] * ap[i];
+            if (!(pap > 1e-300)) break;
+            const double alpha = rz / pap;
+            double r2 = 0.0;
+            for (size_t i = 0; i < np; ++i) {
+                if (pt_bc_[i] == 1 || pt_bc_[i] == 2 || (zero_empty_plane && pt_bc_[i] == 3)) continue;
+                x[i] += alpha * p_vec[i];
+                r[i] -= alpha * ap[i];
+                r2 += r[i] * r[i];
+            }
+            if (std::sqrt(r2) <= 1e-12 * rhs_scale) break;
+            double rz_new = 0.0;
+            for (size_t i = 0; i < np; ++i) {
+                if (pt_bc_[i] == 1 || pt_bc_[i] == 2 || (zero_empty_plane && pt_bc_[i] == 3)) continue;
+                z[i] = r[i] * inv_diag_[i];
+                rz_new += r[i] * z[i];
+            }
+            const double beta = rz_new / std::max(rz, 1e-300);
+            for (size_t i = 0; i < np; ++i) {
+                if (pt_bc_[i] == 1 || pt_bc_[i] == 2 || (zero_empty_plane && pt_bc_[i] == 3)) continue;
+                p_vec[i] = z[i] + beta * p_vec[i];
+            }
+            rz = rz_new;
+        }
+    }
+};
 
 }  // namespace cfd_solver::solid_fsi

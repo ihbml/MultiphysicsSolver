@@ -69,7 +69,7 @@ struct FlowExDivergenceState {
             u_max = std::max(u_max, um);
             p_abs_max = std::max(p_abs_max, pa);
         }
-        if (has_transient && (u_max > 1e3 * u_scale_ref || p_abs_max > 1e5 * p_scale_ref)) return true;
+        if (has_transient && (u_max > 1e2 * u_scale_ref || p_abs_max > 1e5 * p_scale_ref)) return true;
         return (u_max > u_div_limit) || (p_abs_max > p_div_limit) ||
                (outer >= 5 && std::isfinite(res_u) && res_u > 1e4 && u_max > 1e3 * u_scale_ref);
     }
@@ -179,6 +179,52 @@ inline void snapshot_corrected_face_vel(
     u_face_prev[sf] = (ub_corr - n_unit * dot(ub_corr, n_unit)) + n_unit * u_n_corr;
     u_bar_prev[sf] = ub_corr;
 }
+
+inline double compute_max_courant(
+    const FvmMeshLayout& mesh,
+    const std::vector<int32_t>& region,
+    const std::vector<double>& rho_cell,
+    const std::vector<double>& face_mass,
+    double dt
+) noexcept {
+    double co_max = 0.0;
+    const int64_t nc = mesh.n_cells;
+    for (int64_t i = 0; i < nc; ++i) {
+        const size_t si = static_cast<size_t>(i);
+        if (region[si] != 0) continue;
+        double sum_abs = 0.0;
+        int64_t r0 = 0, r1 = 0;
+        mesh.cell_faces.row_bounds(i, r0, r1);
+        for (int64_t k = r0; k < r1; ++k) {
+            sum_abs += std::abs(face_mass[static_cast<size_t>(mesh.cell_faces.faces[static_cast<size_t>(k)])]);
+        }
+        const double co_i = 0.5 * sum_abs * dt / std::max(rho_cell[si] * mesh.volume[si], 1e-30);
+        if (std::isfinite(co_i)) co_max = std::max(co_max, co_i);
+    }
+    return co_max;
+}
+
+struct FastSimpleCtrl {
+    double mom_rel_drop = 0.1, p_rel_drop = 0.1, best_res = 1e30;
+    int mom_max_it = 25, p_max_it = 40, stall_cnt = 0;
+    bool active = false;
+    explicit FastSimpleCtrl(bool fast) : active(fast) {
+        if (!fast) { mom_rel_drop = 0.0; p_rel_drop = 0.0; mom_max_it = 400; p_max_it = 250; }
+    }
+    void update(int outer, double res_u, double res_p, double tol_rel) noexcept {
+        if (!active) return;
+        const double r = std::max(res_u, res_p);
+        if (!std::isfinite(r)) return;
+        if (r < 0.95 * best_res) { best_res = r; stall_cnt = 0; }
+        else if (outer >= 25) { ++stall_cnt; }
+        if (stall_cnt >= 40) {
+            mom_rel_drop = 0.005; mom_max_it = 120; p_rel_drop = 0.005; p_max_it = 150;
+        } else if (stall_cnt >= 15 || (r < 5e-3 && tol_rel < 1e-4 && outer >= 60)) {
+            mom_rel_drop = std::min(mom_rel_drop, 0.02); mom_max_it = std::max(mom_max_it, 60);
+            p_rel_drop = std::min(p_rel_drop, 0.02); p_max_it = std::max(p_max_it, 100);
+        }
+    }
+};
 
 inline void apply_flow_ex_anderson(
     linear::AndersonAccelerator& anderson,

@@ -292,7 +292,8 @@ int32_t run_radiation_cht_impl(
         }
     }
 
-    const SolverRadiationConfigC rcfg = rad_cfg_in ? *rad_cfg_in : SolverRadiationConfigC{};
+    SolverRadiationConfigC rcfg = rad_cfg_in ? *rad_cfg_in : SolverRadiationConfigC{};
+    if (rcfg.max_rad_iters <= 0) rcfg.max_rad_iters = (rcfg.model == RAD_FVDOM) ? 240 : 120;
     const SolverChtConfigC ccfg = cht_cfg_in ? *cht_cfg_in : SolverChtConfigC{};
     std::vector<double> patch_eps(pm.patches.size(), -1.0), patch_spec(pm.patches.size(), -1.0);
     for (size_t i = 0; i < pm.patches.size(); ++i) {

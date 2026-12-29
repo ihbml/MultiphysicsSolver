@@ -347,52 +347,15 @@ int32_t run_coupled_impl_b(
     const int max_iters = std::max(1, cfg.max_iters);
     const double tol_rel = (cfg.tol_rel > 0.0) ? cfg.tol_rel : 1e-6;
     const double lin_tol = (cfg.linear_tol > 0.0) ? std::min(cfg.linear_tol, 1e-5) : 1e-5;
-    double cfl_pseudo = std::max(cfg.pseudo_cfl, 2.0);
-    if (cfl_pseudo <= 50.0) {
-        cfl_pseudo = 1e4; // Near-Newton step default when caller omits pseudo_cfl boost
-        if constexpr (B == 5) {
-            if (cfg.beta_thermal != 0.0 && has_fluid_cells) {
-                double t_min_bc = 1e30, t_max_bc = -1e30;
-                for (const auto& bc : pm.patches) {
-                    if (bc.num_faces > 0 && bc.t_bc_type == TBC_FIXED_VALUE) {
-                        t_min_bc = std::min(t_min_bc, bc.t_val);
-                        t_max_bc = std::max(t_max_bc, bc.t_val);
-                    }
-                }
-                const double dt_bc = (t_max_bc > t_min_bc) ? (t_max_bc - t_min_bc) : 0.0;
-                double xmin = 1e30, xmax = -1e30, ymin = 1e30, ymax = -1e30, zmin = 1e30, zmax = -1e30;
-                for (int64_t i = 0; i < n_cells; ++i) {
-                    const Vec3 xc = mesh.cell(i);
-                    xmin = std::min(xmin, xc.x); xmax = std::max(xmax, xc.x);
-                    ymin = std::min(ymin, xc.y); ymax = std::max(ymax, xc.y);
-                    zmin = std::min(zmin, xc.z); zmax = std::max(zmax, xc.z);
-                }
-                const double g_mag = std::sqrt(cfg.gravity[0] * cfg.gravity[0] + cfg.gravity[1] * cfg.gravity[1] + cfg.gravity[2] * cfg.gravity[2]);
-                if (g_mag > 1e-12 && dt_bc > 0.0) {
-                    const double l_g = std::max(
-                        (std::abs(cfg.gravity[0]) * (xmax - xmin) +
-                         std::abs(cfg.gravity[1]) * (ymax - ymin) +
-                         std::abs(cfg.gravity[2]) * (zmax - zmin)) / g_mag,
-                        1e-6
-                    );
-                    double u_in_max = 0.0;
-                    for (const auto& bc : pm.patches) {
-                        if (bc.num_faces > 0 && (bc.bc_type == BC_INLET_VELOCITY || bc.bc_type == BC_MOVING_WALL)) {
-                            const double um = std::sqrt(bc.u_val[0] * bc.u_val[0] + bc.u_val[1] * bc.u_val[1] + bc.u_val[2] * bc.u_val[2]);
-                            u_in_max = std::max(u_in_max, um);
-                        }
-                    }
-                    const double nu = cfg.mu / cfg.rho;
-                    const double alpha_th = cfg.kappa / (cfg.rho * cfg.cp);
-                    const double ra_g = g_mag * std::abs(cfg.beta_thermal) * dt_bc * (l_g * l_g * l_g) / std::max(nu * alpha_th, 1e-30);
-                    const double ri_g = (u_in_max > 1e-12) ? (g_mag * std::abs(cfg.beta_thermal) * dt_bc * l_g / (u_in_max * u_in_max)) : 1e30;
-                    if (ra_g > 1.0e4 && ri_g > 1.0) {
-                        cfl_pseudo = 25.0;
-                    }
-                }
-            }
+    // Honor explicit positive pseudo_cfl; only fall back to 1e4 when omitted (<= 0).
+    double cfl_pseudo = (cfg.pseudo_cfl > 0.0) ? std::max(cfg.pseudo_cfl, 2.0) : 1e4;
+    double u_scale_ref = 1.0;
+    for (const auto& bc : pm.patches) {
+        if (bc.num_faces > 0 && (bc.bc_type == BC_INLET_VELOCITY || bc.bc_type == BC_MOVING_WALL)) {
+            u_scale_ref = std::max(u_scale_ref, std::hypot(bc.u_val[0], std::hypot(bc.u_val[1], bc.u_val[2])));
         }
     }
+    u_scale_ref = std::max(u_scale_ref, max_abs_u_io);
 
     linear::GcroDrState gcro_state;
     int outer_done = 0;
@@ -407,7 +370,9 @@ int32_t run_coupled_impl_b(
     bool gu_ready = need_gu_nonorth;
     // Exact 2nd-order HO Newton momentum Jacobian + safeguarded Anderson Acceleration on 4x4 flow.
     // On 5x5 coupled energy/CHT/buoyancy, keep Picard momentum LHS (exact energy Jacobian dRT_dm stays active).
-    const double newton_mom_w = (B == 4) ? 1.0 : 0.0;
+    double newton_mom_w = (B == 4) ? 1.0 : 0.0;
+    int rollback_count = 0;
+    bool coupled_diverged = false;
     constexpr int reuse_max = 8;
     constexpr int aa_m = 5;
     constexpr double ew_max = 0.05;
@@ -486,6 +451,15 @@ int32_t run_coupled_impl_b(
             aa_scales_set = false;
             aa_last_cfl = cfl_pseudo;
             rolled_back_once = true;
+            ++rollback_count;
+            if constexpr (B == 4) {
+                if (newton_mom_w > 0.0) newton_mom_w = 0.0;
+            }
+            if (rollback_count >= 6 && cfl_pseudo <= 0.5) {
+                coupled_diverged = true;
+                outer_done = outer + 1;
+                break;
+            }
             --outer;
             continue;
         }
@@ -500,6 +474,35 @@ int32_t run_coupled_impl_b(
         std::copy(ws.ho_corr_prev.begin(), ws.ho_corr_prev.end(), ho_good.begin());
         has_ho_good = ws.has_ho_prev;
 
+        // Row-equilibrate energy row (B == 5) so Krylov stopping norm balances momentum, continuity, and energy equally.
+        double eng_row_scale = 1.0;
+        if constexpr (B == 5) {
+            double dm_sum = 0.0, de_sum = 0.0;
+            int64_t f_cnt = 0;
+            for (int64_t i = 0; i < n_cells; ++i) {
+                const size_t si = static_cast<size_t>(i);
+                if (region[si] != 0) continue;
+                const auto& db = ws.bsr.val[static_cast<size_t>(ws.bsr.diag_pos[si])];
+                dm_sum += std::abs(db.m[0][0]) + std::abs(db.m[1][1]) + std::abs(db.m[2][2]);
+                de_sum += std::abs(db.m[4][4]);
+                ++f_cnt;
+            }
+            if (f_cnt > 0 && de_sum > 0.0 && dm_sum > 0.0) {
+                const double ratio_em = (de_sum / static_cast<double>(f_cnt)) / (dm_sum / (3.0 * static_cast<double>(f_cnt)));
+                if (ratio_em > 10.0 || ratio_em < 0.1) {
+                    eng_row_scale = 1.0 / ratio_em;
+                    for (int64_t i = 0; i < n_cells; ++i) {
+                        const size_t si = static_cast<size_t>(i);
+                        ws.rhs_defect[si * 5 + 4] *= eng_row_scale;
+                        for (int bk = ws.bsr.row[si]; bk < ws.bsr.row[si + 1]; ++bk) {
+                            auto& bm = ws.bsr.val[static_cast<size_t>(bk)];
+                            for (int c = 0; c < 5; ++c) bm.m[4][c] *= eng_row_scale;
+                        }
+                    }
+                    precond_valid = false; // ensure preconditioner matches scaled energy row
+                }
+            }
+        }
         // Eisenstat-Walker Choice 2 adaptive Krylov forcing term (eliminates machine-precision oversolve cliff)
         const double rel_steady = ws.steady_res_norm / std::max(res0_norm, 1e-30);
         double lin_tol_k = lin_tol;
@@ -580,11 +583,20 @@ int32_t run_coupled_impl_b(
         if (precond_age == 0) precond_kit_ref = k_it;
         last_kit = k_it;
         ++precond_age;
+        if constexpr (B == 4) {
+            if (newton_mom_w > 0.0 && k_it >= 120) {
+                // Adaptive Picard fallback when non-M-matrix Newton momentum Jacobian stalls Krylov
+                newton_mom_w = 0.0;
+                precond_valid = false;
+            }
+        }
 
-        // Apply update with simple damped check against divergence
+        // Apply update with damped backtracking against non-finite, unphysical T, or excessive velocity jumps
         double relax = 1.0;
-        for (int ls = 0; ls < 3; ++ls) {
-            bool all_finite = true;
+        bool step_applied = false;
+        for (int ls = 0; ls < 5; ++ls) {
+            bool all_ok = true;
+            double u_cand_max = 0.0;
             for (int64_t i = 0; i < n_cells; ++i) {
                 const size_t si = static_cast<size_t>(i);
                 const size_t b0 = si * B;
@@ -593,6 +605,7 @@ int32_t run_coupled_impl_b(
                     uy_t[si] = uy[si] + relax * dx[b0 + 1];
                     uz_t[si] = uz[si] + relax * dx[b0 + 2];
                     p_t[si] = p[si] + relax * dx[b0 + 3];
+                    u_cand_max = std::max(u_cand_max, std::hypot(ux_t[si], std::hypot(uy_t[si], uz_t[si])));
                 } else {
                     ux_t[si] = 0.0;
                     uy_t[si] = 0.0;
@@ -601,16 +614,23 @@ int32_t run_coupled_impl_b(
                 }
                 if constexpr (B == 5) {
                     t_t[si] = temp[si] + relax * dx[b0 + 4];
+                    if (t_t[si] < 1.0 || t_t[si] > 1e5) { all_ok = false; break; }
                 } else {
                     t_t[si] = temp[si];
                 }
                 if (!std::isfinite(ux_t[si]) || !std::isfinite(uy_t[si]) || !std::isfinite(uz_t[si]) ||
                     !std::isfinite(p_t[si]) || !std::isfinite(t_t[si])) {
-                    all_finite = false;
+                    all_ok = false;
                     break;
                 }
             }
-            if (all_finite) {
+            if (all_ok && (B != 5 || u_cand_max <= 25.0 * u_scale_ref || ls == 4)) {
+                if constexpr (B == 5) {
+                    if (u_cand_max > 25.0 * u_scale_ref) {
+                        coupled_diverged = true;
+                        break;
+                    }
+                }
                 if constexpr (aa_m > 0) {
                     if (relax == 1.0) {
                         if (!aa_scales_set) {
@@ -667,7 +687,8 @@ int32_t run_coupled_impl_b(
                                 const double np = fl ? (x_aa[b0 + 3] * aa_scale_p) : 0.0;
                                 const double nt = (B == 5) ? (cfg.t_ref + x_aa[b0 + 4] * aa_scale_t) : temp[si];
                                 if (!std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
-                                    !std::isfinite(np) || !std::isfinite(nt)) {
+                                    !std::isfinite(np) || !std::isfinite(nt) ||
+                                    (B == 5 && (nt < 1.0 || nt > 1e5 || std::hypot(nx, std::hypot(ny, nz)) > 25.0 * u_scale_ref))) {
                                     aa_ok = false;
                                     break;
                                 }
@@ -682,10 +703,22 @@ int32_t run_coupled_impl_b(
                 uz.swap(uz_t);
                 p.swap(p_t);
                 temp.swap(t_t);
+                step_applied = true;
                 break;
             }
             relax *= 0.5;
             cfl_pseudo = std::max(5.0, cfl_pseudo * 0.5);
+        }
+        if (coupled_diverged || !step_applied) {
+            coupled_diverged = true;
+            std::copy(ux_good.begin(), ux_good.end(), ux.begin());
+            std::copy(uy_good.begin(), uy_good.end(), uy.begin());
+            std::copy(uz_good.begin(), uz_good.end(), uz.begin());
+            std::copy(p_good.begin(), p_good.end(), p.begin());
+            std::copy(t_good.begin(), t_good.end(), temp.begin());
+            std::copy(fm_good.begin(), fm_good.end(), face_mass.begin());
+            outer_done = outer + 1;
+            break;
         }
 
         if (pa.any_anchor) project_component_zero_mean(p, mesh.volume, pa);
@@ -756,9 +789,9 @@ int32_t run_coupled_impl_b(
     const auto t1 = std::chrono::steady_clock::now();
     const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (report_out) {
-        report_out->status = CFD_SOLVER_OK;
+        report_out->status = coupled_diverged ? CFD_SOLVER_DIVERGED : CFD_SOLVER_OK;
         report_out->iterations = outer_done;
-        report_out->converged = converged ? 1 : 0;
+        report_out->converged = (!coupled_diverged && converged) ? 1 : 0;
         report_out->pressure_solves = outer_done;
         report_out->n_seg0_fast = mesh.n_seg0();
         report_out->n_seg1_corr = mesh.n_seg1();
@@ -774,7 +807,7 @@ int32_t run_coupled_impl_b(
         report_out->aa_steps_accepted = outer_aa.accepted_steps;
         report_out->final_cfl = cfl_pseudo;
     }
-    return CFD_SOLVER_OK;
+    return coupled_diverged ? CFD_SOLVER_DIVERGED : CFD_SOLVER_OK;
 }
 
 } // namespace

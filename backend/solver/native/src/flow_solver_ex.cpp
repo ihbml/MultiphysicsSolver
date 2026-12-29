@@ -205,11 +205,8 @@ int32_t run_flow_ex_impl(
     std::vector<double> tb1_old_n = turb1, tb2_old_n = turb2;
 
     const bool is_simple = (cfg.coupling_mode == SOLVER_MODE_SIMPLE);
-    const bool fast_simple = is_simple && (n_cells >= 512);
-    const double mom_rel_drop = fast_simple ? 0.1 : 0.0;
-    const int mom_max_it = fast_simple ? 25 : 400;
-    const double p_rel_drop = fast_simple ? 0.1 : 0.0;
-    const int p_max_it = fast_simple ? 40 : 250;
+    FastSimpleCtrl fs_ctrl(is_simple && (n_cells >= 512));
+    double nonorth_lim = 0.5;
     linear::CSR<double> mom_mat = sparsity.create_zero_matrix();
     std::vector<double> mom_rhs(nc, 0.0);
     linear::CSR<double> pmat = sparsity.create_zero_matrix();
@@ -278,7 +275,11 @@ int32_t run_flow_ex_impl(
     }
     std::vector<Vec3> gux(nc), guy(nc), guz(nc), gp(nc), gp_pass(nc), gpc(nc);
 
-    for (int outer = 0; outer < max_iters; ++outer) {
+    bool step_diverged = false;
+    for (int outer = 0; outer < max_iters && !step_diverged; ++outer) {
+        const int n_sub = has_transient ? std::clamp(static_cast<int>(std::ceil(compute_max_courant(mesh, region, rho_cell, face_mass, dt_safe) / 0.9)), 1, 8) : 1;
+        const double dt_step = has_transient ? (dt_safe / static_cast<double>(n_sub)) : dt_safe;
+        for (int sub = 0; sub < n_sub; ++sub) {
         const std::vector<double> ux_prev = ux, uy_prev = uy, uz_prev = uz, p_prev = p, t_prev = temp;
         refresh_thermo_cells();
 
@@ -351,8 +352,8 @@ int32_t run_flow_ex_impl(
                             div_m_i += static_cast<double>(mesh.cell_faces.signs[skd]) * face_mass[static_cast<size_t>(mesh.cell_faces.faces[skd])];
                         }
                     }
-                    double diag_unrel = (has_transient ? (rho_cell[si] * v_i / dt_safe) : 0.0) + std::max(-div_m_i, 0.0);
-                    double b_i = has_transient ? ((rho_cell[si] * v_i / dt_safe) * (*vel_old_ptrs[comp])[si]) : 0.0;
+                    double diag_unrel = (has_transient ? (rho_cell[si] * v_i / dt_step) : 0.0) + std::max(-div_m_i, 0.0);
+                    double b_i = has_transient ? ((rho_cell[si] * v_i / dt_step) * (*vel_old_ptrs[comp])[si]) : 0.0;
                     const double gp_c = (comp == 0) ? gp[si].x : (comp == 1 ? gp[si].y : gp[si].z);
                     b_i -= gp_c * v_i;
 
@@ -413,7 +414,7 @@ int32_t run_flow_ex_impl(
                             if (has_transient) {
                                 const auto& uc_prev = *vel_prev_ptrs[comp];
                                 const double rho_f_dc = rho_cell[pn] * (1.0 - beta) + rho_cell[nb] * beta;
-                                const double co_f = std::abs(face_mass[sf]) * dt_safe / std::max(rho_f_dc * std::min(mesh.volume[pn], mesh.volume[nb]), 1e-30);
+                                const double co_f = std::abs(face_mass[sf]) * dt_step / std::max(rho_f_dc * std::min(mesh.volume[pn], mesh.volume[nb]), 1e-30);
                                 const double dc_w = (co_f <= 1.0) ? 1.0 : (1.0 / co_f);
                                 b_i -= sgn * bounded_linear_upwind_dc(
                                     face_mass[sf], uc_prev[static_cast<size_t>(pn)], uc_prev[static_cast<size_t>(nb)],
@@ -421,17 +422,19 @@ int32_t run_flow_ex_impl(
                                 );
                             }
 
-                            // OpenFOAM "limited corrected 0.5" non-orthogonal cross-diffusion correction
+                            // OpenFOAM "limited corrected" non-orthogonal cross-diffusion correction (tightened on high skew/non-orth)
+                            const Vec3 kc_f = face_k_corr(mesh, f);
+                            const double k_rat = norm(kc_f) / std::max(mesh.faces.area_mag[sf], 1e-30);
                             const Vec3 gf = g_vec_f[pn] * (1.0 - beta) + g_vec_f[nb] * beta;
                             const double dphi_pn = (*vel_prev_ptrs[comp])[static_cast<size_t>(nb)] -
                                                    (*vel_prev_ptrs[comp])[static_cast<size_t>(pn)];
-                            b_i += sgn * limited_nonorth_flux(mu_f, af_eff, dphi_pn, gf, face_k_corr(mesh, f), 0.5);
+                            b_i += sgn * limited_nonorth_flux(mu_f, af_eff, dphi_pn, gf, kc_f, (k_rat > 0.7) ? std::min(nonorth_lim, 0.33) : nonorth_lim);
                             if (implicit_wls && af_eff > mesh.faces.alpha[sf]) {
                                 const double du_edge = (*vel_prev_ptrs[comp])[other] - (*vel_prev_ptrs[comp])[si];
                                 b_i += mu_f * (af_eff - mesh.faces.alpha[sf]) * du_edge;
                             }
 
-                            // CRITICAL: Viscous Transpose + Divergence Trace Deferred Flux mu_eff * [(grad u)^T - 2/3 (div u) I] . S_f
+                            // Viscous Transpose + Divergence Trace Deferred Flux (damped on severely skewed/non-orth faces)
                             if (enable_visc_trans && use_ho_vt) {
                                 const Vec3 gx_f = gux[pn] * (1.0 - beta) + gux[nb] * beta;
                                 const Vec3 gy_f = guy[pn] * (1.0 - beta) + guy[nb] * beta;
@@ -442,7 +445,8 @@ int32_t run_flow_ex_impl(
                                     : (comp == 1)
                                         ? (gx_f.y * s_f.x + gy_f.y * s_f.y + gz_f.y * s_f.z - (2.0 / 3.0) * div_f * s_f.y)
                                         : (gx_f.z * s_f.x + gy_f.z * s_f.y + gz_f.z * s_f.z - (2.0 / 3.0) * div_f * s_f.z);
-                                b_i += sgn * mu_f * ft;
+                                const double vt_w = (k_rat > 0.35) ? (1.0 / (1.0 + 0.5 * k_rat * k_rat)) : 1.0;
+                                b_i += sgn * mu_f * vt_w * ft;
                             }
                         } else if (other >= 0) {
                             diag_unrel += mu_eff[si] * fluid_solid_wall_alpha(mesh, f, i, sgn);
@@ -492,7 +496,7 @@ int32_t run_flow_ex_impl(
 
             const auto srep = dispatch_linear_solve(
                 mesh, sparsity, mat, rhs, vel_prev_ptrs[comp], false, cfg, exec_cfg,
-                std::min(lin_tol, 1e-8), mom_max_it, nullptr, mom_rel_drop
+                std::min(lin_tol, 1e-8), fs_ctrl.mom_max_it, nullptr, fs_ctrl.mom_rel_drop
             );
             total_lin_iters += srep.iterations;
             vel_comps[comp] = srep.x;
@@ -530,8 +534,8 @@ int32_t run_flow_ex_impl(
                             ops::Vec3T<double>(u_bar_old_n[sf]),
                             directional_mobility(d_bar_v, s_f), mesh.faces.alpha[sf],
                             ops::Vec3T<double>(s_f), ops::Vec3T<double>(mesh.fdelta(f)),
-                            p[nb] - p[pn], ops::Vec3T<double>(gp_bar), alpha_u, rho_f, v_f, dt_safe,
-                            directional_mobility(ap_bar_v, s_f), has_transient
+                            p[nb] - p[pn], ops::Vec3T<double>(gp_bar), alpha_u, rho_f, v_f, dt_step,
+                            directional_mobility(ap_bar_v, s_f) / alpha_u, has_transient
                         );
                         u_bar_curr[sf] = u_bar;
                         face_mass[sf] = rho_f * dot(Vec3{uf_t.x, uf_t.y, uf_t.z}, s_f);
@@ -604,7 +608,7 @@ int32_t run_flow_ex_impl(
                     pmat.val[static_cast<size_t>(sparsity.diag_pos[si])] = std::max(pdiag, 1e-30);
                     double time_drho = 0.0;
                     if (has_transient && psi_cell[si] > 0.0) {
-                        time_drho = mesh.volume[si] * psi_cell[si] * (p[si] - p_old_n[si]) / dt_safe;
+                        time_drho = mesh.volume[si] * psi_cell[si] * (p[si] - p_old_n[si]) / dt_step;
                     }
                     prhs[si] = -(div_m + time_drho);
                 } catch (...) {
@@ -618,7 +622,7 @@ int32_t run_flow_ex_impl(
             }
             const auto prep = dispatch_linear_solve(
                 mesh, sparsity, pmat, prhs, nullptr, true, cfg, exec_cfg,
-                std::min(lin_tol, 1e-10), p_max_it, cached_p_amg.get(), p_rel_drop
+                std::min(lin_tol, 1e-10), fs_ctrl.p_max_it, cached_p_amg.get(), fs_ctrl.p_rel_drop
             );
             ++pressure_solves;
             total_lin_iters += prep.iterations;
@@ -654,6 +658,8 @@ int32_t run_flow_ex_impl(
                     }
                 }
                 if (pass == n_piso - 1) {
+                    // Use corrected face velocity everywhere: prevents exponential non-orth checkerboard growth (BS-12)
+                    // while preserving steady mass balance (FAIR-01) and transient old-time Rhie-Chow consistency (BS-04).
                     snapshot_corrected_face_vel(mesh, pm, region, ux, uy, uz, rho_cell, face_mass, u_bar_curr, u_face_prev, u_bar_prev, f);
                 }
             }
@@ -662,7 +668,7 @@ int32_t run_flow_ex_impl(
         // 4. Solve Turbulence Transport Equations (1-, 2-, 3-, 4-, or 7-Equation Models)
         turb::solve_turbulence_equations_step(
             mesh, sparsity, pm, region, face_mass, tbuf, tcfg,
-            k_init, w_init, nu_init, alpha_tb, dt_safe, has_transient, rho_cell,
+            k_init, w_init, nu_init, alpha_tb, dt_step, has_transient, rho_cell,
             tb1_old_n, tb2_old_n, turb1, turb2, turb_extra, cfg, exec_cfg, total_lin_iters, &turb_mat
         );
 
@@ -672,7 +678,7 @@ int32_t run_flow_ex_impl(
             solve_energy_equation(
                 mesh, sparsity, pm, region, ux, uy, uz, p, p_old_n, t_old_n,
                 face_mass, rho_cell, cp_cell, kap_eff, mu_eff, gux, guy, guz, gp_pass,
-                tbuf.is_wall_cell, tbuf.wall_h_eff, has_transient, dt_safe, alpha_t,
+                tbuf.is_wall_cell, tbuf.wall_h_eff, has_transient, dt_step, alpha_t,
                 cfg, exec_cfg, thermo_cfg, temp, total_lin_iters
             );
         }
@@ -688,16 +694,16 @@ int32_t run_flow_ex_impl(
             ux, uy, uz, p, temp, ux_prev, uy_prev, uz_prev, p_prev, t_prev, face_mass, cfg.enable_energy != 0
         );
         res_u = stats.res_u; res_p = stats.res_p; res_t = stats.res_t;
-        outer_done = outer + 1;
+        if (sub == n_sub - 1) outer_done = outer + 1;
         if (div_guard.is_diverged(outer, region, stats.all_finite, res_u, ux, uy, uz, p, temp, energy_active, has_transient)) {
             if (!has_transient && div_guard.rollback_count < 2 && div_guard.has_valid_prev) {
                 div_guard.restore(ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, &u_face_prev, &u_bar_prev);
                 anderson.reset(); cached_p_amg.reset();
-                alpha_u = std::max(0.1, 0.5 * alpha_u);
-                alpha_p = std::max(0.05, 0.5 * alpha_p);
+                alpha_u = std::max(0.1, 0.5 * alpha_u); alpha_p = std::max(0.05, 0.5 * alpha_p); nonorth_lim = std::min(nonorth_lim, 0.25);
                 ++div_guard.rollback_count;
-                continue;
+                break;
             }
+            outer_done = outer + 1;
             div_guard.restore(ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, nullptr, nullptr);
             write_flow_ex_outputs(mesh, ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, u_io, p_io, t_io, turb_io, rho_io, face_mass_out);
             const auto t_div = std::chrono::steady_clock::now();
@@ -710,20 +716,17 @@ int32_t run_flow_ex_impl(
             return CFD_SOLVER_DIVERGED;
         }
         div_guard.snapshot(ux, uy, uz, p, temp, turb1, turb2, rho_cell, face_mass, u_face_prev, u_bar_prev);
-
+        fs_ctrl.update(outer, res_u, res_p, tol_rel);
         const bool step_conv = std::isfinite(res_u) && std::isfinite(res_p) &&
             res_u < tol_rel && res_p < tol_rel && (!cfg.enable_energy || (std::isfinite(res_t) && res_t < tol_rel));
-        if (!has_transient && outer >= 2 && step_conv) {
-            converged = true;
-            break;
-        }
-        if (has_transient) converged = step_conv;
+        if (!has_transient && outer >= 2 && step_conv) { converged = true; step_diverged = true; break; }
         if (has_transient) {
+            converged = step_conv;
             ux_old_n = ux; uy_old_n = uy; uz_old_n = uz; p_old_n = p; t_old_n = temp;
-            tb1_old_n = turb1; tb2_old_n = turb2;
-            turb_extra.advance_old_time(tcfg);
+            tb1_old_n = turb1; tb2_old_n = turb2; turb_extra.advance_old_time(tcfg);
             u_face_old_n = u_face_prev; u_bar_old_n = u_bar_prev;
         }
+        } // sub-step loop
     }
 
     max_cont_err = 0.0;

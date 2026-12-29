@@ -134,6 +134,19 @@ def _bind_vof(dll: ctypes.CDLL) -> None:
             ctypes.c_int32, dbl_p, dbl_p, dbl_p, i64_p, i32_p, i32_p, dbl_p, dbl_p,
         ]
         dll.cfd_solver_step_dpm_wallfilm_ex.restype = ctypes.c_int32
+    if hasattr(dll, "cfd_solver_run_vof_pimple"):
+        dll.cfd_solver_run_vof_pimple.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, i64_p, i64_p,
+            dbl_p, dbl_p, dbl_p, dbl_p,
+            ctypes.c_int32, ctypes.POINTER(SolverPatchBcC),
+            ctypes.POINTER(SolverVofConfigC),
+            dbl_p, dbl_p,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_double, ctypes.c_double,
+            dbl_p, dbl_p, dbl_p, dbl_p, dbl_p,
+            ctypes.POINTER(SolverReportC),
+        ]
+        dll.cfd_solver_run_vof_pimple.restype = ctypes.c_int32
     dll._phase3e_bound = True
 
 
@@ -280,6 +293,87 @@ class MultiphaseVofSolver:
             "kappa": kappa_out,
             "mdot_cav": mdot_out,
             "dmdot_dp": dmdp_out,
+            "report": rep,
+        }
+
+    def run_vof_pimple(
+        self,
+        mesh: UnstructuredMesh,
+        patches: Sequence[PatchBC],
+        alpha_init: np.ndarray,
+        u_init: np.ndarray,
+        p_rgh_init: np.ndarray,
+        config: VofConfig,
+        *,
+        n_steps: int = 1,
+        n_outer: int = 2,
+        n_corr: int = 2,
+        max_alpha_co: float = 0.25,
+        c_alpha: float = 1.0,
+        patch_alpha_inlet: Optional[Sequence[float]] = None,
+        exact_kappa: Optional[np.ndarray] = None,
+        face_vol_flux: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
+        """Run coupled 2-phase variable-(rho, mu) + balanced-force CSF + p_rgh PIMPLE solver."""
+        if not hasattr(self._dll, "cfd_solver_run_vof_pimple"):
+            raise RuntimeError("Loaded native DLL does not export cfd_solver_run_vof_pimple")
+        nc = int(mesh.num_cells)
+        nf = int(mesh.num_faces)
+        owner = np.ascontiguousarray(mesh.owner, dtype=np.int64)
+        neighbour = np.ascontiguousarray(mesh.neighbour, dtype=np.int64)
+        cc = np.ascontiguousarray(mesh.cell_centres, dtype=np.float64)
+        cv = np.ascontiguousarray(mesh.cell_volumes, dtype=np.float64)
+        fc = np.ascontiguousarray(mesh.face_centres, dtype=np.float64)
+        fa = np.ascontiguousarray(mesh.face_areas, dtype=np.float64)
+
+        p_c_list = [p.to_c() for p in patches]
+        n_patches = len(p_c_list)
+        p_arr = (SolverPatchBcC * n_patches)(*p_c_list) if n_patches > 0 else None
+
+        dbl_p = ctypes.POINTER(ctypes.c_double)
+        i64_p = ctypes.POINTER(ctypes.c_int64)
+        def _dp(arr: Optional[np.ndarray]) -> Any:
+            return arr.ctypes.data_as(dbl_p) if arr is not None else ctypes.cast(0, dbl_p)
+
+        pa_in = (
+            np.ascontiguousarray(patch_alpha_inlet, dtype=np.float64).reshape(n_patches)
+            if patch_alpha_inlet is not None
+            else None
+        )
+        ek_a = np.ascontiguousarray(exact_kappa, dtype=np.float64).reshape(nc) if exact_kappa is not None else None
+        alpha_io = np.ascontiguousarray(alpha_init, dtype=np.float64).reshape(nc).copy()
+        u_io = np.ascontiguousarray(u_init, dtype=np.float64).reshape(nc, 3).copy()
+        prgh_io = np.ascontiguousarray(p_rgh_init, dtype=np.float64).reshape(nc).copy()
+        phi_io = (
+            np.ascontiguousarray(face_vol_flux, dtype=np.float64).reshape(nf).copy()
+            if face_vol_flux is not None
+            else np.zeros(nf, dtype=np.float64)
+        )
+        kappa_out = np.zeros(nc, dtype=np.float64)
+        rep = SolverReportC()
+        c_cfg = config.to_c()
+
+        rc = self._dll.cfd_solver_run_vof_pimple(
+            nc, nf,
+            owner.ctypes.data_as(i64_p), neighbour.ctypes.data_as(i64_p),
+            _dp(cc), _dp(cv), _dp(fc), _dp(fa),
+            ctypes.c_int32(n_patches),
+            p_arr if p_arr is not None else ctypes.cast(0, ctypes.POINTER(SolverPatchBcC)),
+            ctypes.byref(c_cfg),
+            _dp(pa_in), _dp(ek_a),
+            ctypes.c_int32(int(n_steps)), ctypes.c_int32(int(n_outer)), ctypes.c_int32(int(n_corr)),
+            ctypes.c_double(float(max_alpha_co)), ctypes.c_double(float(c_alpha)),
+            _dp(alpha_io), _dp(u_io), _dp(prgh_io), _dp(phi_io), _dp(kappa_out),
+            ctypes.byref(rep),
+        )
+        if rc != 0:
+            raise RuntimeError(f"cfd_solver_run_vof_pimple failed with rc={rc} (status={rep.status})")
+        return {
+            "alpha": alpha_io,
+            "u": u_io,
+            "p_rgh": prgh_io,
+            "face_vol_flux": phi_io,
+            "kappa": kappa_out,
             "report": rep,
         }
 

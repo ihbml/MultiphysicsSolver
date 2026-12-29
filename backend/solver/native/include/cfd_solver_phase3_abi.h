@@ -270,4 +270,31 @@ CFD_SOLVER_API int32_t cfd_solver_step_dpm_wallfilm_ex(
     double* mass_escaped_out          /* optional scalar: mass escaped through open flow boundaries */
 );
 
+CFD_SOLVER_API int32_t cfd_solver_run_vof_pimple(
+    int64_t n_cells,
+    int64_t n_faces,
+    const int64_t* owner,
+    const int64_t* neighbour,
+    const double* cell_centres,
+    const double* cell_volumes,
+    const double* face_centres,
+    const double* face_areas,
+    int32_t n_patches,
+    const SolverPatchBcC* patches,
+    const SolverVofConfigC* vof_cfg,
+    const double* patch_alpha_inlet,  /* optional [n_patches] fixed inlet alpha in [0, 1]; nullptr -> 1.0 */
+    const double* exact_kappa_cell,   /* optional [n_cells] exact curvature override */
+    int32_t n_steps,                  /* number of macro time steps of size vof_cfg->dt */
+    int32_t n_outer,                  /* PIMPLE outer correctors per step (<= 0 -> 2) */
+    int32_t n_corr,                   /* PISO pressure correctors per outer iter (<= 0 -> 2) */
+    double max_alpha_co,              /* target max alpha Courant number (<= 0 -> 0.25) */
+    double c_alpha,                   /* MULES interface compression factor (< 0 -> 0.0) */
+    double* alpha_io,                 /* [n_cells] liquid volume fraction in [0, 1] */
+    double* u_io,                     /* [3 * n_cells] mixture velocity [m/s] */
+    double* p_rgh_io,                 /* [n_cells] dynamic pressure p_rgh = p - rho (g.x) [Pa] */
+    double* face_vol_flux_io,         /* optional [n_faces] volumetric flux U_f . S_f [m^3/s] */
+    double* kappa_out,                /* optional [n_cells] final interface curvature [m^-1] */
+    SolverReportC* report_out
+);
+
 #include "cfd_solver_phase3f_abi.h"

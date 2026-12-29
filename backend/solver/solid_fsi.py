@@ -6,12 +6,17 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 import logging
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 
 from backend.meshing.models import UnstructuredMesh
-from backend.solver.native_driver import SolverReportC, get_solver_dll
+from backend.solver.native_driver import (
+    SolverConfigC,
+    SolverPatchBcC,
+    SolverReportC,
+    get_solver_dll,
+)
 
 _LOGGER = logging.getLogger(__name__)
 SOLVER_SOLID_CONFIG_BYTES = 80
@@ -193,6 +198,19 @@ def _bind_phase3f(dll: ctypes.CDLL) -> None:
         ctypes.c_int32, ctypes.c_double, dbl_p,
     ]
     dll.cfd_solver_eval_turbomachinery_ami_hb.restype = ctypes.c_int32
+
+    if hasattr(dll, "cfd_solver_run_fsi_2way_step"):
+        dll.cfd_solver_run_fsi_2way_step.argtypes = [
+            ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, i64_p, i64_p, i64_p, i64_p,
+            dbl_p, dbl_p, dbl_p, i32_p, ctypes.c_int32, ctypes.POINTER(SolverPatchBcC), i32_p,
+            dbl_p, dbl_p, dbl_p, dbl_p, dbl_p, dbl_p, dbl_p, dbl_p, dbl_p,
+            ctypes.c_int64, ctypes.c_int64, i64_p, i64_p, dbl_p, dbl_p, dbl_p, dbl_p,
+            i32_p, dbl_p, ctypes.c_int32, i64_p, dbl_p, dbl_p, dbl_p, dbl_p,
+            ctypes.c_int32, ctypes.c_int32,
+            ctypes.POINTER(SolverConfigC), ctypes.POINTER(SolverSolidConfigC),
+            ctypes.POINTER(SolverFsiConfigC), dbl_p, ctypes.POINTER(SolverReportC),
+        ]
+        dll.cfd_solver_run_fsi_2way_step.restype = ctypes.c_int32
     dll._phase3f_bound = True
 
 
@@ -454,3 +472,237 @@ class SolidFsiSolver:
             _LOGGER.error("cfd_solver_eval_turbomachinery_ami_hb failed with rc=%d", rc)
             raise RuntimeError(f"cfd_solver_eval_turbomachinery_ami_hb failed with rc={rc}")
         return {"t_nb_4x4": t_nb, "ami_weights": ami_w, "hb_e_mat": hb_e}
+
+    def run_fsi_2way_step(
+        self,
+        *,
+        f_owner: np.ndarray,
+        f_neighbour: np.ndarray,
+        f_face_pts_off: np.ndarray,
+        f_face_pts: np.ndarray,
+        f_pts_ref: np.ndarray,
+        f_pts_curr: np.ndarray,
+        f_pt_bc_type: np.ndarray,
+        f_patches: Sequence[SolverPatchBcC],
+        f_u: np.ndarray,
+        f_p: np.ndarray,
+        flow_cfg: SolverConfigC,
+        fsi_cfg: FsiConfig,
+        f_face_patch: Optional[np.ndarray] = None,
+        f_pts_prev: Optional[np.ndarray] = None,
+        f_u_old: Optional[np.ndarray] = None,
+        f_vol_old: Optional[np.ndarray] = None,
+        f_dV_prev: Optional[np.ndarray] = None,
+        f_phi_fluid: Optional[np.ndarray] = None,
+        solid_mesh: Optional[UnstructuredMesh] = None,
+        solid_cfg: Optional[SolidConfig] = None,
+        s_bc_type_face: Optional[np.ndarray] = None,
+        s_bc_val_face: Optional[np.ndarray] = None,
+        s_fsi_face_ids: Optional[np.ndarray] = None,
+        s_u: Optional[np.ndarray] = None,
+        s_v: Optional[np.ndarray] = None,
+        s_a: Optional[np.ndarray] = None,
+        step_index: int = 0,
+        fsi_patch_id: int = -1,
+    ) -> Dict[str, Any]:
+        """Executes one coupled native 2-way ALE-FSI step (or fluid-only ALE step when solid_mesh is None).
+
+        Raises:
+            RuntimeError: If the native C-ABI call fails or returns CFD_SOLVER_DIVERGED (-25).
+        """
+        i64_p = ctypes.POINTER(ctypes.c_int64)
+        fo = np.ascontiguousarray(f_owner, dtype=np.int64)
+        fn = np.ascontiguousarray(f_neighbour, dtype=np.int64)
+        fpo = np.ascontiguousarray(f_face_pts_off, dtype=np.int64)
+        fp_idx = np.ascontiguousarray(f_face_pts, dtype=np.int64)
+        nfc = int(f_u.shape[0])
+        nff = int(fo.shape[0])
+        nfp = int(f_pts_ref.shape[0])
+        pts_ref = np.ascontiguousarray(f_pts_ref, dtype=np.float64).reshape(nfp, 3)
+        pts_prev = np.ascontiguousarray(f_pts_prev, dtype=np.float64).reshape(nfp, 3) if f_pts_prev is not None else None
+        pts_curr = np.ascontiguousarray(f_pts_curr, dtype=np.float64).reshape(nfp, 3).copy()
+        pt_bc = np.ascontiguousarray(f_pt_bc_type, dtype=np.int32).reshape(nfp)
+        fpatch = np.ascontiguousarray(f_face_patch, dtype=np.int32).reshape(nff) if f_face_patch is not None else None
+        n_patches = len(f_patches)
+        c_patches = (SolverPatchBcC * n_patches)(*f_patches) if n_patches > 0 else ctypes.cast(0, ctypes.POINTER(SolverPatchBcC))
+
+        u_old = np.ascontiguousarray(f_u_old, dtype=np.float64).reshape(nfc, 3) if f_u_old is not None else None
+        v_old = np.ascontiguousarray(f_vol_old, dtype=np.float64).reshape(nfc) if f_vol_old is not None else None
+        dv_prev = np.ascontiguousarray(f_dV_prev, dtype=np.float64).reshape(nff) if f_dV_prev is not None else None
+        u_io = np.ascontiguousarray(f_u, dtype=np.float64).reshape(nfc, 3).copy()
+        p_io = np.ascontiguousarray(f_p, dtype=np.float64).reshape(nfc).copy()
+        vol_out = np.zeros(nfc, dtype=np.float64)
+        dv_out = np.zeros(nff, dtype=np.float64)
+        phi_f_io = np.ascontiguousarray(f_phi_fluid, dtype=np.float64).reshape(nff).copy() if f_phi_fluid is not None else np.zeros(nff, dtype=np.float64)
+        phi_m_out = np.zeros(nff, dtype=np.float64)
+
+        null_i64 = ctypes.cast(0, i64_p)
+        null_sc = ctypes.cast(0, ctypes.POINTER(SolverSolidConfigC))
+        s_sig_out: Optional[np.ndarray] = None
+        if solid_mesh is not None and solid_cfg is not None:
+            nsc = int(solid_mesh.num_cells)
+            nsf = int(solid_mesh.num_faces)
+            so = np.ascontiguousarray(solid_mesh.owner, dtype=np.int64)
+            sn = np.ascontiguousarray(solid_mesh.neighbour, dtype=np.int64)
+            scc = np.ascontiguousarray(solid_mesh.cell_centres, dtype=np.float64)
+            scv = np.ascontiguousarray(solid_mesh.cell_volumes, dtype=np.float64)
+            sfc = np.ascontiguousarray(solid_mesh.face_centres, dtype=np.float64)
+            sfa = np.ascontiguousarray(solid_mesh.face_areas, dtype=np.float64)
+            sbct = np.ascontiguousarray(s_bc_type_face, dtype=np.int32).reshape(nsf)
+            sbcv = np.ascontiguousarray(s_bc_val_face, dtype=np.float64).reshape(nsf, 3)
+            s_ids = np.ascontiguousarray(s_fsi_face_ids, dtype=np.int64)
+            nsi = int(s_ids.shape[0])
+            s_u_io = np.ascontiguousarray(s_u, dtype=np.float64).reshape(nsc, 3).copy() if s_u is not None else np.zeros((nsc, 3), dtype=np.float64)
+            s_v_io = np.ascontiguousarray(s_v, dtype=np.float64).reshape(nsc, 3).copy() if s_v is not None else None
+            s_a_io = np.ascontiguousarray(s_a, dtype=np.float64).reshape(nsc, 3).copy() if s_a is not None else None
+            s_sig_out = np.zeros((nsc, 6), dtype=np.float64)
+            c_scfg = solid_cfg.to_c()
+            s_cfg_ptr = ctypes.byref(c_scfg)
+            so_p, sn_p, sids_p = so.ctypes.data_as(i64_p), sn.ctypes.data_as(i64_p), s_ids.ctypes.data_as(i64_p)
+        else:
+            nsc, nsf, nsi = 0, 0, 0
+            scc = scv = sfc = sfa = sbct = sbcv = s_u_io = s_v_io = s_a_io = None
+            so_p = sn_p = sids_p = null_i64
+            s_cfg_ptr = null_sc
+
+        c_fcfg = fsi_cfg.to_c()
+        metrics = np.zeros(10, dtype=np.float64)
+        rep = SolverReportC()
+        rc = self._dll.cfd_solver_run_fsi_2way_step(
+            nfc, nff, nfp, fo.ctypes.data_as(i64_p), fn.ctypes.data_as(i64_p),
+            fpo.ctypes.data_as(i64_p), fp_idx.ctypes.data_as(i64_p),
+            _dbl_ptr(pts_ref), _dbl_ptr(pts_prev), _dbl_ptr(pts_curr),
+            _i32_ptr(fpatch), n_patches, c_patches, _i32_ptr(pt_bc),
+            _dbl_ptr(u_old), _dbl_ptr(v_old), _dbl_ptr(dv_prev),
+            _dbl_ptr(u_io), _dbl_ptr(p_io), _dbl_ptr(vol_out), _dbl_ptr(dv_out),
+            _dbl_ptr(phi_f_io), _dbl_ptr(phi_m_out),
+            nsc, nsf, so_p, sn_p, _dbl_ptr(scc), _dbl_ptr(scv), _dbl_ptr(sfc), _dbl_ptr(sfa),
+            _i32_ptr(sbct), _dbl_ptr(sbcv), nsi, sids_p,
+            _dbl_ptr(s_u_io), _dbl_ptr(s_v_io), _dbl_ptr(s_a_io), _dbl_ptr(s_sig_out),
+            int(step_index), int(fsi_patch_id),
+            ctypes.byref(flow_cfg), s_cfg_ptr, ctypes.byref(c_fcfg),
+            _dbl_ptr(metrics), ctypes.byref(rep),
+        )
+        if rc != 0:
+            _LOGGER.error("cfd_solver_run_fsi_2way_step failed with rc=%d", rc)
+            raise RuntimeError(f"cfd_solver_run_fsi_2way_step failed with rc={rc}")
+        return {
+            "f_pts": pts_curr,
+            "f_u": u_io,
+            "f_p": p_io,
+            "f_vol": vol_out,
+            "f_dV": dv_out,
+            "f_phi_fluid": phi_f_io,
+            "f_phi_mesh": phi_m_out,
+            "s_u": s_u_io,
+            "s_v": s_v_io,
+            "s_a": s_a_io,
+            "s_sigma": s_sig_out,
+            "report": rep,
+            "metrics": {
+                "dgcl_err": float(metrics[0]),
+                "min_cell_vol": float(metrics[1]),
+                "fsi_rel_res": float(metrics[2]),
+                "omega_final": float(metrics[3]),
+                "fd_gamma": float(metrics[4]),
+                "fl_gamma": float(metrics[5]),
+                "rbf_force_err": float(metrics[6]),
+                "rbf_work_err": float(metrics[7]),
+                "u_max": float(metrics[8]),
+                "max_div_fluid": float(metrics[9]),
+            },
+        }
+
+    def run_fsi_2way_transient(
+        self,
+        *,
+        n_steps: int,
+        f_owner: np.ndarray,
+        f_neighbour: np.ndarray,
+        f_face_pts_off: np.ndarray,
+        f_face_pts: np.ndarray,
+        f_pts_ref: np.ndarray,
+        f_pt_bc_type: np.ndarray,
+        patches_fn: Callable[[float], Sequence[SolverPatchBcC]],
+        f_u_init: np.ndarray,
+        f_p_init: np.ndarray,
+        flow_cfg: SolverConfigC,
+        solid_mesh: UnstructuredMesh,
+        solid_cfg: SolidConfig,
+        fsi_cfg: FsiConfig,
+        s_bc_type_face: np.ndarray,
+        s_bc_val_face: np.ndarray,
+        s_fsi_face_ids: np.ndarray,
+        f_face_patch: Optional[np.ndarray] = None,
+        fsi_patch_id: int = -1,
+    ) -> Dict[str, Any]:
+        """Advances n_steps of strongly coupled BDF1/BDF2 2-way ALE-FSI with exact DGCL and Aitken."""
+        dt = float(flow_cfg.dt)
+        nsc = int(solid_mesh.num_cells)
+        pts_curr = np.ascontiguousarray(f_pts_ref, dtype=np.float64).copy()
+        pts_prev: Optional[np.ndarray] = None
+        f_u = np.ascontiguousarray(f_u_init, dtype=np.float64).copy()
+        f_p = np.ascontiguousarray(f_p_init, dtype=np.float64).copy()
+        fo_arr = np.ascontiguousarray(f_owner, dtype=np.int64)
+        fn_arr = np.ascontiguousarray(f_neighbour, dtype=np.int64)
+        int_mask = fn_arr >= 0
+        f_u_old: Optional[np.ndarray] = None
+        f_vol_prev: Optional[np.ndarray] = None
+        f_vol_old: Optional[np.ndarray] = None
+        f_dv_prev: Optional[np.ndarray] = None
+        f_phi_fluid: Optional[np.ndarray] = None
+        s_u = np.zeros((nsc, 3), dtype=np.float64)
+        s_v = np.zeros((nsc, 3), dtype=np.float64)
+        s_a = np.zeros((nsc, 3), dtype=np.float64)
+        history: List[Dict[str, Any]] = []
+        for step in range(int(n_steps)):
+            t_np1 = (step + 1) * dt
+            res = self.run_fsi_2way_step(
+                f_owner=fo_arr, f_neighbour=fn_arr,
+                f_face_pts_off=f_face_pts_off, f_face_pts=f_face_pts,
+                f_pts_ref=f_pts_ref, f_pts_prev=pts_prev, f_pts_curr=pts_curr,
+                f_pt_bc_type=f_pt_bc_type, f_patches=patches_fn(t_np1),
+                f_face_patch=f_face_patch,
+                f_u=f_u, f_p=f_p, f_u_old=f_u_old, f_vol_old=f_vol_old,
+                f_dV_prev=f_dv_prev, f_phi_fluid=f_phi_fluid,
+                flow_cfg=flow_cfg, solid_mesh=solid_mesh, solid_cfg=solid_cfg, fsi_cfg=fsi_cfg,
+                s_bc_type_face=s_bc_type_face, s_bc_val_face=s_bc_val_face,
+                s_fsi_face_ids=s_fsi_face_ids, s_u=s_u, s_v=s_v, s_a=s_a,
+                step_index=step, fsi_patch_id=fsi_patch_id,
+            )
+            pts_prev = pts_curr
+            pts_curr = res["f_pts"]
+            f_u_old = f_u
+            f_u = res["f_u"]
+            f_p = res["f_p"]
+            f_dv_prev = res["f_dV"]
+            if step == 0 and dt > 0.0:
+                v0 = res["f_vol"].copy()
+                np.add.at(v0, fo_arr, -f_dv_prev)
+                if np.any(int_mask):
+                    np.add.at(v0, fn_arr[int_mask], f_dv_prev[int_mask])
+                f_vol_old = v0
+            else:
+                f_vol_old = f_vol_prev
+            f_vol_prev = res["f_vol"]
+            f_phi_fluid = res["f_phi_fluid"]
+            s_u = res["s_u"]
+            s_v = res["s_v"]
+            s_a = res["s_a"]
+            history.append({
+                "step": step,
+                "t": t_np1,
+                "aitken_iters": int(res["report"].iterations),
+                "converged": bool(res["report"].converged),
+                **res["metrics"],
+            })
+        return {
+            "f_pts": pts_curr,
+            "f_u": f_u,
+            "f_p": f_p,
+            "s_u": s_u,
+            "s_v": s_v,
+            "s_a": s_a,
+            "s_sigma": res["s_sigma"] if history else None,
+            "history": history,
+        }
