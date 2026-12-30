@@ -63,11 +63,17 @@ CFD_SOLVER_API int32_t cfd_solver_run_solid_fvm(
         mat.nu = solid_cfg->poisson_ratio;
         mat.rho = (solid_cfg->rho_solid > 0.0) ? solid_cfg->rho_solid : 7850.0;
         mat.alpha_T = solid_cfg->alpha_thermal;
+        if (!std::isfinite(mat.alpha_T) || !std::isfinite(solid_cfg->t_ref)) {
+            return CFD_SOLVER_INVALID_ARGUMENT;
+        }
 
         const size_t nc = static_cast<size_t>(n_cells);
         std::vector<double> cell_dT(nc, 0.0);
         if (t_cell) {
-            for (size_t c = 0; c < nc; ++c) cell_dT[c] = t_cell[c] - solid_cfg->t_ref;
+            for (size_t c = 0; c < nc; ++c) {
+                if (!std::isfinite(t_cell[c])) return CFD_SOLVER_INVALID_ARGUMENT;
+                cell_dT[c] = t_cell[c] - solid_cfg->t_ref;
+            }
         }
 
         std::vector<cfd_solver::Vec3> u(nc), v(nc), a(nc);

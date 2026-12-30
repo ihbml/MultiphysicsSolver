@@ -300,4 +300,323 @@ inline WsggmBandState eval_wsggm(int32_t mode, double T_k, double p_pa, double x
     return st;
 }
 
+// Compute region-isolated WLS temperature gradient with per-face CHT interface temperatures
+// and Barth-Jespersen / Venkatakrishnan slope limiting on skewed/high-non-orthogonality cells.
+inline std::vector<Vec3> compute_region_grad_t_limited(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const std::vector<int32_t>& region,
+    int32_t active_region,
+    const std::vector<SymMat3>& k_mat,
+    const std::vector<double>& temp,
+    double r_contact
+) {
+    const int64_t nc = mesh.n_cells;
+    std::vector<Vec3> grad(static_cast<size_t>(nc));
+    std::atomic<bool> failed{false};
+
+    // Pass 1: orthogonal interface conductance & face temperature estimates per cell
+    #pragma omp parallel for schedule(static) if (nc > 2048)
+    for (int64_t i = 0; i < nc; ++i) {
+        if (failed.load(std::memory_order_relaxed)) continue;
+        try {
+            const size_t si = static_cast<size_t>(i);
+            if (region[si] != active_region) continue;
+            const Vec3 xi = mesh.cell(i);
+            const double ti = temp[si];
+            std::array<ops::WlsStencilEntry, 32> ent_stack{};
+            std::array<Vec3, 32> wt_stack{};
+            std::array<double, 32> bound_vals{};
+            std::vector<ops::WlsStencilEntry> ent_heap;
+            std::vector<Vec3> wt_heap;
+            int64_t r0 = 0, r1 = 0;
+            mesh.cell_faces.row_bounds(i, r0, r1);
+            const size_t deg = static_cast<size_t>((std::max)(int64_t{0}, r1 - r0));
+            ops::WlsStencilEntry* entries = ent_stack.data();
+            Vec3* weights = wt_stack.data();
+            if (deg > ent_stack.size()) {
+                ent_heap.resize(deg);
+                wt_heap.resize(deg);
+                entries = ent_heap.data();
+                weights = wt_heap.data();
+            }
+
+            size_t cnt = 0, n_bval = 0;
+            double t_min = ti, t_max = ti;
+            bool high_nonorth = false;
+
+            for (int64_t k = r0; k < r1; ++k) {
+                const size_t sk = static_cast<size_t>(k);
+                const int64_t f = mesh.cell_faces.faces[sk];
+                const size_t sf = static_cast<size_t>(f);
+                const int64_t p = mesh.faces.owner[sf], n = mesh.faces.neighbor[sf];
+                const int64_t other = (p == i) ? n : p;
+                const double sgn = static_cast<double>(mesh.cell_faces.signs[sk]);
+                const Vec3 xf = mesh.fcenter(f);
+                const Vec3 rf = xf - xi;
+                const Vec3 sf_out = mesh.farea(f) * sgn;
+                const double smag = (std::max)(mesh.faces.area_mag[sf], 1e-30);
+
+                ops::WlsStencilEntry ent{};
+                ent.rf = rf;
+                ent.sf_out = sf_out;
+                ent.beta_other = 1.0;
+                ent.face_id = f;
+
+                if (other >= 0) {
+                    const size_t so = static_cast<size_t>(other);
+                    const Vec3 d_io = mesh.cell(other) - xi;
+                    const double dmag = (std::max)(norm(d_io), 1e-30);
+                    const double cos_g = dot(sf_out, d_io) / (smag * dmag);
+                    if (cos_g < 0.70710678) high_nonorth = true; // > 45 deg
+
+                    if (region[so] == active_region) {
+                        ent.delta = d_io;
+                        ent.dv = temp[so] - ti;
+                        ent.beta_other = (p == i) ? mesh.faces.beta[sf] : (1.0 - mesh.faces.beta[sf]);
+                        ent.has_dv = 1;
+                        t_min = (std::min)(t_min, temp[so]);
+                        t_max = (std::max)(t_max, temp[so]);
+                    } else {
+                        // Exact orthogonal 2-region interface face temperature estimate T_{f,i}
+                        const Vec3 d_of = xf - mesh.cell(other);
+                        const double di2 = (std::max)(norm2(rf), 1e-30);
+                        const double do2 = (std::max)(norm2(d_of), 1e-30);
+                        const Vec3 s_i = k_mat[si].mul(sf_out);
+                        const Vec3 s_o = k_mat[so].mul(-sf_out);
+                        const double G_i = (std::max)(dot(s_i, rf) / di2, 0.05 * (norm(s_i) / std::sqrt(di2)));
+                        const double G_o = (std::max)(dot(s_o, d_of) / do2, 0.05 * (norm(s_o) / std::sqrt(do2)));
+                        const double U_io = 1.0 / (1.0 / (std::max)(G_i, 1e-30) + r_contact / smag + 1.0 / (std::max)(G_o, 1e-30));
+                        const double t_fi = ti - (U_io / (std::max)(G_i, 1e-30)) * (ti - temp[so]);
+                        ent.delta = rf;
+                        ent.dv = t_fi - ti;
+                        ent.has_dv = 1;
+                        t_min = (std::min)(t_min, t_fi);
+                        t_max = (std::max)(t_max, t_fi);
+                        const double cos_f = dot(sf_out, rf) / (smag * std::sqrt(di2));
+                        if (cos_f < 0.70710678) high_nonorth = true;
+                        if (n_bval < bound_vals.size()) bound_vals[n_bval++] = t_fi;
+                    }
+                } else {
+                    const int32_t pi = mesh.faces.patch_idx[sf];
+                    if (pi < 0) continue;
+                    const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+                    if (pbc.bc_type == BC_EMPTY) continue;
+                    const double rmag = (std::max)(norm(rf), 1e-30);
+                    if (dot(sf_out, rf) / (smag * rmag) < 0.70710678) high_nonorth = true;
+                    if (pbc.bc_type == BC_SYMMETRY || pbc.t_bc_type == TBC_ZERO_GRADIENT || pbc.t_bc_type == TBC_FIXED_FLUX) {
+                        const double s2 = (std::max)(norm2(sf_out), 1e-30);
+                        ent.delta = sf_out * (2.0 * dot(rf, sf_out) / s2);
+                        ent.dv = 0.0;
+                        ent.has_dv = 0;
+                    } else if (pbc.t_bc_type == TBC_FIXED_VALUE) {
+                        ent.delta = rf;
+                        ent.dv = pbc.t_val - ti;
+                        ent.has_dv = 1;
+                        t_min = (std::min)(t_min, pbc.t_val);
+                        t_max = (std::max)(t_max, pbc.t_val);
+                        if (n_bval < bound_vals.size()) bound_vals[n_bval++] = pbc.t_val;
+                    } else if (pbc.t_bc_type == TBC_ROBIN_CHT) {
+                        const double di2 = (std::max)(norm2(rf), 1e-30);
+                        const Vec3 s_i = k_mat[si].mul(sf_out);
+                        const double Dw = (std::max)(dot(s_i, rf) / di2, 0.05 * (norm(s_i) / std::sqrt(di2)));
+                        const double ha = (std::max)(pbc.q_val, 0.0) * smag;
+                        const double t_fw = (Dw * ti + ha * pbc.t_val) / (std::max)(Dw + ha, 1e-30);
+                        ent.delta = rf;
+                        ent.dv = t_fw - ti;
+                        ent.has_dv = 1;
+                        t_min = (std::min)(t_min, t_fw);
+                        t_max = (std::max)(t_max, t_fw);
+                        if (n_bval < bound_vals.size()) bound_vals[n_bval++] = t_fw;
+                    } else {
+                        continue;
+                    }
+                }
+                if (norm2(ent.delta) <= 1e-30) continue;
+                entries[cnt++] = ent;
+            }
+
+            ops::compute_cell_wls_weights_safe(entries, cnt, mesh.volume[si], weights);
+            Vec3 g{};
+            for (size_t k = 0; k < cnt; ++k) {
+                if (!entries[k].has_dv) continue;
+                g += weights[k] * entries[k].dv;
+            }
+
+            // Barth-Jespersen / Venkatakrishnan slope limiter (strict monotonicity for non-orth > 45 deg)
+            const double span = t_max - t_min;
+            const double field_scale = (std::max)({std::abs(ti), span, 1e-12});
+            const double h_i = std::cbrt((std::max)(mesh.volume[si], 1e-30));
+            const double eps_abs = high_nonorth ? 0.0 : (5.0 * std::pow(h_i, 1.5));
+            const double eps2_abs = eps_abs * eps_abs;
+            double psi = 1.0;
+            for (size_t k = 0; k < cnt; ++k) {
+                if (!entries[k].has_dv) continue;
+                const double df = dot(g, entries[k].rf);
+                if (std::abs(df) <= 1e-15 * field_scale) continue;
+                const double dm = (df > 0.0) ? (t_max - ti) : (t_min - ti);
+                if (dm * df <= 0.0) { psi = 0.0; break; }
+                const double y = dm / df;
+                const double pk = high_nonorth
+                    ? (std::min)(1.0, y)
+                    : ops::venkatakrishnan_phi(y, eps2_abs / (df * df));
+                psi = (std::min)(psi, pk);
+            }
+            (void)n_bval;
+            grad[si] = g * std::clamp(psi, 0.0, 1.0);
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+        }
+    }
+    if (failed.load()) throw std::runtime_error("compute_region_grad_t_limited failed in OpenMP region");
+    return grad;
+}
+
+// Cap tangential non-orthogonal vector |T_f| <= cap_ratio * |E_f| ("limited corrected 0.5" geometric cap).
+inline Vec3 cap_nonorth_vector(const Vec3& tf_star, double ef_mag, double cap_ratio = 0.5) noexcept {
+    const double tf_mag = norm(tf_star);
+    const double lim = cap_ratio * ef_mag;
+    if (tf_mag > lim && tf_mag > 1e-30) return tf_star * (lim / tf_mag);
+    return tf_star;
+}
+
+inline void eval_same_reg_face_terms(
+    const FvmMeshLayout& mesh,
+    const std::vector<SymMat3>& k_mat,
+    const std::vector<double>& mdot,
+    const std::vector<double>& cp_cell,
+    const std::vector<double>& temp,
+    int64_t f,
+    bool use_grad,
+    const std::vector<Vec3>& gT,
+    double& D_star,
+    double& deferred,
+    double& mf_p,
+    double& mf_n
+) noexcept {
+    const size_t sf = static_cast<size_t>(f);
+    const int64_t P = mesh.faces.owner[sf], N = mesh.faces.neighbor[sf];
+    const Vec3 dPN = mesh.cell(N) - mesh.cell(P), Sf = mesh.farea(f);
+    const double d2 = (std::max)(norm2(dPN), 1e-30);
+    const double d_mag = std::sqrt(d2);
+    const double wN = mesh.faces.beta[sf], wP = 1.0 - wN;
+    const SymMat3 Kf = harmonic_tensor_avg(k_mat[static_cast<size_t>(P)], k_mat[static_cast<size_t>(N)], wN, wP);
+    const Vec3 Sf_star = Kf.mul(Sf);
+    D_star = (std::max)(dot(Sf_star, dPN) / d2, 0.05 * (norm(Sf_star) / d_mag));
+    if (use_grad) {
+        const double cos_g = dot(Sf, dPN) / ((std::max)(mesh.faces.area_mag[sf], 1e-30) * d_mag);
+        const Vec3 Tf_raw = Sf_star - D_star * dPN;
+        const Vec3 Tf_cap = cap_nonorth_vector(Tf_raw, D_star * d_mag, 0.5);
+        // Smooth skew damping above 45 deg geometric non-orthogonality + limitedSnGrad flux cap (psi = 0.5).
+        const double skew_w = (cos_g >= 0.70710678) ? 1.0 : std::clamp(cos_g / 0.70710678, 0.0, 1.0);
+        const double raw_def = -dot(gT[static_cast<size_t>(P)] * wP + gT[static_cast<size_t>(N)] * wN, Tf_cap) * skew_w;
+        const double ortho_mag = D_star * std::abs(temp[static_cast<size_t>(N)] - temp[static_cast<size_t>(P)]);
+        const double lim = (cos_g >= 0.70710678) ? ortho_mag : (0.5 * ortho_mag);
+        deferred = std::clamp(raw_def, -lim, lim);
+    } else {
+        deferred = 0.0;
+    }
+    const double mf = mdot[sf];
+    const double cpf = wP * cp_cell[static_cast<size_t>(P)] + wN * cp_cell[static_cast<size_t>(N)];
+    mf_p = (std::max)(0.0, mf) * cpf;
+    mf_n = (std::min)(0.0, mf) * cpf;
+}
+
+inline void eval_interface_face_terms(
+    const FvmMeshLayout& mesh,
+    const std::vector<SymMat3>& k_mat,
+    const std::vector<double>& temp,
+    double r_contact,
+    int64_t f,
+    bool use_grad,
+    const std::vector<Vec3>& gT,
+    double& U_PN,
+    double& corr_PN
+) noexcept {
+    const size_t sf = static_cast<size_t>(f);
+    const int64_t P = mesh.faces.owner[sf], N = mesh.faces.neighbor[sf];
+    const Vec3 xf = mesh.fcenter(f), Sf = mesh.farea(f);
+    const double Af = (std::max)(mesh.faces.area_mag[sf], 1e-30);
+    const Vec3 dPf = xf - mesh.cell(P), dNf = xf - mesh.cell(N);
+    const double dp2 = (std::max)(norm2(dPf), 1e-30), dn2 = (std::max)(norm2(dNf), 1e-30);
+    const double dp_mag = std::sqrt(dp2), dn_mag = std::sqrt(dn2);
+    const Vec3 sP = k_mat[static_cast<size_t>(P)].mul(Sf), sN = k_mat[static_cast<size_t>(N)].mul(-Sf);
+    const double G_P = (std::max)(dot(sP, dPf) / dp2, 0.05 * (norm(sP) / dp_mag));
+    const double G_N = (std::max)(dot(sN, dNf) / dn2, 0.05 * (norm(sN) / dn_mag));
+    U_PN = 1.0 / (1.0 / (std::max)(G_P, 1e-30) + r_contact / Af + 1.0 / (std::max)(G_N, 1e-30));
+    if (use_grad) {
+        const Vec3 ts_P = cap_nonorth_vector(sP - G_P * dPf, G_P * dp_mag, 0.5);
+        const Vec3 ts_N = cap_nonorth_vector(sN - G_N * dNf, G_N * dn_mag, 0.5);
+        const double cos_p = dot(Sf, dPf) / (Af * dp_mag);
+        const double cos_n = dot(-Sf, dNf) / (Af * dn_mag);
+        const double w_p = (cos_p >= 0.70710678) ? 1.0 : std::clamp(cos_p / 0.70710678, 0.0, 1.0);
+        const double w_n = (cos_n >= 0.70710678) ? 1.0 : std::clamp(cos_n / 0.70710678, 0.0, 1.0);
+        const double cP = (dot(gT[static_cast<size_t>(P)], ts_P) / (std::max)(G_P, 1e-30)) * w_p;
+        const double cN = (dot(gT[static_cast<size_t>(N)], ts_N) / (std::max)(G_N, 1e-30)) * w_n;
+        // Exact series resistance sign: q = U_PN * ((T_P - T_N) - (cP - cN)).
+        const double raw_corr = cP - cN;
+        const double max_corr = 0.5 * std::abs(temp[static_cast<size_t>(P)] - temp[static_cast<size_t>(N)]);
+        corr_PN = std::clamp(raw_corr, -max_corr, max_corr);
+    } else {
+        corr_PN = 0.0;
+    }
+}
+
+inline void eval_outer_bdy_terms(
+    const FvmMeshLayout& mesh,
+    const PatchMap& pm,
+    const std::vector<SymMat3>& k_mat,
+    const std::vector<double>& mdot,
+    const std::vector<double>& cp_cell,
+    const std::vector<double>& temp,
+    double t_ref,
+    int64_t f,
+    bool use_grad,
+    const std::vector<Vec3>& gT,
+    double& d_add,
+    double& r_add
+) noexcept {
+    const size_t sf = static_cast<size_t>(f);
+    const int32_t pi = mesh.faces.patch_idx[sf];
+    d_add = 0.0; r_add = 0.0;
+    if (pi < 0) return;
+    const auto& pbc = pm.patches[static_cast<size_t>(pi)];
+    const int64_t P = mesh.faces.owner[sf];
+    if (pbc.bc_type != BC_EMPTY && pbc.bc_type != BC_SYMMETRY) {
+        const double mf = mdot[sf];
+        const double cp_p = cp_cell[static_cast<size_t>(P)];
+        if (mf < 0.0) {
+            const double t_in = (pbc.t_bc_type == TBC_FIXED_VALUE) ? pbc.t_val : ((t_ref > 1.0) ? t_ref : 300.0);
+            d_add += (-mf) * cp_p;
+            r_add += (-mf) * cp_p * t_in;
+        }
+    }
+    if (pbc.bc_type == BC_EMPTY || pbc.bc_type == BC_SYMMETRY || pbc.t_bc_type == TBC_ZERO_GRADIENT) return;
+    const double Af = (std::max)(mesh.faces.area_mag[sf], 1e-30);
+    if (pbc.t_bc_type == TBC_FIXED_FLUX) { r_add += pbc.q_val * Af; return; }
+    const Vec3 dPf = mesh.fcenter(f) - mesh.cell(P), Sf = mesh.farea(f);
+    const double d2 = (std::max)(norm2(dPf), 1e-30);
+    const double d_mag = std::sqrt(d2);
+    const Vec3 Sf_star = k_mat[static_cast<size_t>(P)].mul(Sf);
+    const double Dw = (std::max)(dot(Sf_star, dPf) / d2, 0.05 * (norm(Sf_star) / d_mag));
+    double Cnon = 0.0;
+    if (use_grad) {
+        const double cos_g = dot(Sf, dPf) / (Af * d_mag);
+        const Vec3 Tf_cap = cap_nonorth_vector(Sf_star - Dw * dPf, Dw * d_mag, 0.5);
+        const double skew_w = (cos_g >= 0.70710678) ? 1.0 : std::clamp(cos_g / 0.70710678, 0.0, 1.0);
+        const double raw = -dot(gT[static_cast<size_t>(P)], Tf_cap) * skew_w;
+        const double lim = 0.5 * Dw * std::abs(pbc.t_val - temp[static_cast<size_t>(P)]);
+        Cnon = std::clamp(raw, -lim, lim);
+    }
+    if (pbc.t_bc_type == TBC_FIXED_VALUE) {
+        d_add += Dw;
+        r_add += Dw * pbc.t_val - Cnon;
+    } else if (pbc.t_bc_type == TBC_ROBIN_CHT) {
+        const double ha = (std::max)(pbc.q_val, 0.0) * Af;
+        const double geff = (Dw * ha) / (std::max)(Dw + ha, 1e-30);
+        d_add += geff;
+        r_add += geff * pbc.t_val - (geff / (std::max)(Dw, 1e-30)) * Cnon;
+    }
+}
+
 } // namespace cfd_solver::rad

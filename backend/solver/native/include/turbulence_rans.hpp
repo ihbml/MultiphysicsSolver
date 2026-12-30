@@ -105,8 +105,12 @@ inline AllYplusWallState eval_all_yplus_wall(
     constexpr double kappa = 0.41;
     constexpr double E_wall = 9.8;
     constexpr double y_plus_lam = 11.06;
+    // Match OpenFOAM omegaWallFunction: in the log layer, omega_log depends on k_p
+    // (sqrt(k) / (Cmu^0.25 * kappa * y)), not max(u_tau, Cmu^0.25 * sqrt(k)).
+    // Using u_tau inflates omega_wall in accelerating throats where k lags behind shear,
+    // suppressing k and eddy viscosity downstream.
     const double ut_eff = (k_p > 0.0)
-        ? std::max(ut, std::pow(cmu_s, 0.25) * std::sqrt(std::max(k_p, 1e-12)))
+        ? (std::pow(cmu_s, 0.25) * std::sqrt(std::max(k_p, 1e-12)))
         : ut;
     const double omega_vis = 6.0 * nus / (0.075 * y * y);
     const double omega_log = ut_eff / (std::sqrt(cmu_s) * kappa * y);

@@ -212,18 +212,33 @@ inline Mat3 compute_thermo_elastic_stress(const Mat3& grad_u, const SolidMateria
     return eps * (2.0 * mat.mu()) + Mat3::identity() * (mat.lambda() * eps.trace() - mat.beta_T() * dT);
 }
 
-inline Mat3 compute_pk1_stress(const Mat3& F, const SolidMaterial& mat, int32_t material_model) noexcept {
+inline double thermal_stretch(const SolidMaterial& mat, double dT) noexcept {
+    return (dT != 0.0 && mat.alpha_T != 0.0) ? std::max(1.0 + mat.alpha_T * dT, 0.5) : 1.0;
+}
+
+inline Mat3 compute_pk1_stress(
+    const Mat3& F,
+    const SolidMaterial& mat,
+    int32_t material_model,
+    double dT = 0.0
+) noexcept {
     const double mu = mat.mu();
     const double lam = mat.lambda();
     if (material_model == SOLID_MAT_SVK) {
         const Mat3 e_gl = 0.5 * (F.transpose() * F - Mat3::identity());
-        const Mat3 s = (2.0 * mu) * e_gl + Mat3::identity() * (lam * e_gl.trace());
+        const double th = (dT != 0.0 && mat.alpha_T != 0.0) ? (mat.beta_T() * dT) : 0.0;
+        const Mat3 s = (2.0 * mu) * e_gl + Mat3::identity() * (lam * e_gl.trace() - th);
         return F * s;
     }
-    const double j_det = F.det();
+    // Compressible Neo-Hookean multiplicative thermal split F = Fe * (s_th * I),
+    // Psi_0(F, T) = s_th^3 * Psi_e(Fe) => P(F, T) = s_th^2 * Pe(Fe).
+    const double s_th = thermal_stretch(mat, dT);
+    const Mat3 Fe = (s_th == 1.0) ? F : (F * (1.0 / s_th));
+    const double j_det = Fe.det();
     const double j_safe = (j_det > 1e-12) ? j_det : 1e-12;
-    const Mat3 f_inv_t = F.inv_transpose();
-    return mu * (F - f_inv_t) + (lam * std::log(j_safe)) * f_inv_t;
+    const Mat3 fe_inv_t = Fe.inv_transpose();
+    const Mat3 Pe = mu * (Fe - fe_inv_t) + (lam * std::log(j_safe)) * fe_inv_t;
+    return (s_th == 1.0) ? Pe : (Pe * (s_th * s_th));
 }
 
 inline Mat3 face_stiffness_tensor(const Vec3& n_unit, double ke_f, double mu_f) noexcept {
@@ -531,7 +546,8 @@ inline Mat3 compute_pk1_tangent(
     const Mat3& S_svk,
     const Mat3& dF,
     const SolidMaterial& mat,
-    int32_t material_model
+    int32_t material_model,
+    double dT = 0.0
 ) noexcept {
     const double mu = mat.mu();
     const double lam = mat.lambda();
@@ -542,9 +558,11 @@ inline Mat3 compute_pk1_tangent(
     if (material_model == SOLID_MAT_SVK) {
         const Mat3 dE = (dF.transpose() * F + F.transpose() * dF) * 0.5;
         const Mat3 dS = dE * (2.0 * mu) + Mat3::identity() * (lam * dE.trace());
+        // S_svk already carries -beta_T * dT * I, so dF * S_svk includes -beta_T * dT * dF.
         return dF * S_svk + F * dS;
     }
-    // Compressible Neo-Hookean: P = mu*F + (lam*ln(J) - mu)*F^{-T}.
+    // Compressible Neo-Hookean: P(F) = s_th^2 * Pe(F / s_th) => dP[dF] = s_th * dPe[dF].
+    // G_inv_t = Fe^{-T} and ln_j = ln(det(Fe)) for Fe = F / s_th.
     double g_ddot_df = 0.0;
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
@@ -552,7 +570,9 @@ inline Mat3 compute_pk1_tangent(
         }
     }
     const Mat3 dG = (G_inv_t * dF.transpose() * G_inv_t) * (-1.0);
-    return dF * mu + dG * (lam * ln_j - mu) + G_inv_t * (lam * g_ddot_df);
+    const Mat3 dPe = dF * mu + dG * (lam * ln_j - mu) + G_inv_t * (lam * g_ddot_df);
+    const double s_th = thermal_stretch(mat, dT);
+    return (s_th == 1.0) ? dPe : (dPe * s_th);
 }
 
 inline double solid_max_abs_vec3(const std::vector<Vec3>& v) {
@@ -641,11 +661,16 @@ struct SolidTangentBase {
     std::vector<Mat3> G_inv_t;
     std::vector<double> ln_j;
     std::vector<Mat3> S_svk;
+    std::vector<double> dT_scaled;
     std::vector<std::array<double, 81>> cell_ainv_nl;  // exact J_c(F_c)^{-1} per Neumann cell
     std::vector<Mat3> face_F_dir;  // base F_b = I + grad_b on Dirichlet boundary faces (consistent tangent)
     std::vector<Mat3> face_kp_inv;  // cached inverse of face_stiffness_tensor for bnd_neumann_faces
     std::vector<Mat3> face_householder;
     std::vector<double> block_max_dfu;
+
+    double dT_at(size_t sc) const noexcept {
+        return (sc < dT_scaled.size()) ? dT_scaled[sc] : 0.0;
+    }
 
     Mat3 pk1_tangent_at(size_t sc, const Mat3& dF, const SolidMaterial& mat, int32_t material_model) const noexcept {
         const Mat3 empty_m{};
@@ -654,7 +679,7 @@ struct SolidTangentBase {
             (material_model == SOLID_MAT_NEO_HOOKEAN) ? G_inv_t[sc] : empty_m,
             (material_model == SOLID_MAT_NEO_HOOKEAN) ? ln_j[sc] : 0.0,
             (material_model == SOLID_MAT_SVK) ? S_svk[sc] : empty_m,
-            dF, mat, material_model
+            dF, mat, material_model, dT_at(sc)
         );
     }
 
@@ -698,11 +723,14 @@ struct SolidTangentBase {
         int64_t nc,
         const std::vector<Mat3>& grad_u,
         const SolidMaterial& mat,
-        int32_t material_model
+        int32_t material_model,
+        const std::vector<double>* cell_dT = nullptr,
+        double load_scale = 1.0
     ) {
         if (material_model == SOLID_MAT_LINEAR_ELASTIC) return;
         const size_t snc = static_cast<size_t>(nc);
         F.resize(snc);
+        dT_scaled.assign(snc, 0.0);
         if (material_model == SOLID_MAT_SVK) {
             S_svk.resize(snc);
         } else {
@@ -711,6 +739,8 @@ struct SolidTangentBase {
         }
         const double mu = mat.mu();
         const double lam = mat.lambda();
+        const double beta_t = mat.beta_T();
+        const bool has_dt = (cell_dT != nullptr && cell_dT->size() >= snc && mat.alpha_T != 0.0 && load_scale != 0.0);
         std::atomic<bool> failed{false};
         #pragma omp parallel for schedule(static) if (nc > 512)
         for (int64_t c = 0; c < nc; ++c) {
@@ -718,15 +748,20 @@ struct SolidTangentBase {
             try {
                 const size_t sc = static_cast<size_t>(c);
                 const Mat3 fc = Mat3::identity() + grad_u[sc];
+                const double dT_c = has_dt ? ((*cell_dT)[sc] * load_scale) : 0.0;
                 F[sc] = fc;
+                dT_scaled[sc] = dT_c;
                 if (material_model == SOLID_MAT_SVK) {
                     const Mat3 e_gl = 0.5 * (fc.transpose() * fc - Mat3::identity());
-                    S_svk[sc] = (2.0 * mu) * e_gl + Mat3::identity() * (lam * e_gl.trace());
+                    const double th = (dT_c != 0.0) ? (beta_t * dT_c) : 0.0;
+                    S_svk[sc] = (2.0 * mu) * e_gl + Mat3::identity() * (lam * e_gl.trace() - th);
                 } else {
-                    const double j_det = fc.det();
+                    const double s_th = thermal_stretch(mat, dT_c);
+                    const Mat3 fe = (s_th == 1.0) ? fc : (fc * (1.0 / s_th));
+                    const double j_det = fe.det();
                     const double j_safe = (j_det > 1e-12) ? j_det : 1e-12;
                     ln_j[sc] = std::log(j_safe);
-                    G_inv_t[sc] = fc.inv_transpose();
+                    G_inv_t[sc] = fe.inv_transpose();
                 }
             } catch (...) {
                 failed.store(true, std::memory_order_relaxed);
@@ -806,7 +841,7 @@ inline double evaluate_solid_residual(
                 try {
                     const size_t sc = static_cast<size_t>(cells[static_cast<size_t>(i)]);
                     wk.stress[sc] = finite_strain
-                        ? compute_pk1_stress(Mat3::identity() + wk.grad_u[sc], mat, cfg.material_model)
+                        ? compute_pk1_stress(Mat3::identity() + wk.grad_u[sc], mat, cfg.material_model, cell_dT[sc])
                         : compute_thermo_elastic_stress(wk.grad_u[sc], mat, cell_dT[sc]);
                 } catch (...) {
                     fail_s.store(true, std::memory_order_relaxed);
@@ -867,7 +902,7 @@ inline double evaluate_solid_residual(
         try {
             const size_t sc = static_cast<size_t>(c);
             wk.stress[sc] = finite_strain
-                ? compute_pk1_stress(Mat3::identity() + wk.grad_u[sc], mat, cfg.material_model)
+                ? compute_pk1_stress(Mat3::identity() + wk.grad_u[sc], mat, cfg.material_model, cell_dT[sc])
                 : compute_thermo_elastic_stress(wk.grad_u[sc], mat, cell_dT[sc]);
         } catch (...) {
             fail_st.store(true, std::memory_order_relaxed);
@@ -1035,7 +1070,7 @@ inline void apply_solid_tangent_op(
                             (cfg.material_model == SOLID_MAT_NEO_HOOKEAN) ? tbase.G_inv_t[sc] : empty_m,
                             (cfg.material_model == SOLID_MAT_NEO_HOOKEAN) ? tbase.ln_j[sc] : 0.0,
                             (cfg.material_model == SOLID_MAT_SVK) ? tbase.S_svk[sc] : empty_m,
-                            wk.grad_u[sc], mat, cfg.material_model
+                            wk.grad_u[sc], mat, cfg.material_model, tbase.dT_at(sc)
                         );
                     } else {
                         const Mat3 deps = wk.grad_u[sc].sym();
@@ -1097,7 +1132,7 @@ inline void apply_solid_tangent_op(
                     (cfg.material_model == SOLID_MAT_NEO_HOOKEAN) ? tbase.G_inv_t[sc] : empty_m,
                     (cfg.material_model == SOLID_MAT_NEO_HOOKEAN) ? tbase.ln_j[sc] : 0.0,
                     (cfg.material_model == SOLID_MAT_SVK) ? tbase.S_svk[sc] : empty_m,
-                    wk.grad_u[sc], mat, cfg.material_model
+                    wk.grad_u[sc], mat, cfg.material_model, tbase.dT_at(sc)
                 );
             } else {
                 const Mat3 deps = wk.grad_u[sc].sym();
@@ -1318,17 +1353,23 @@ struct SolidNeumannEliminator {
         const SolidMaterial& mat,
         int32_t material_model,
         const std::vector<Mat3>& grad_u,
-        SolidTangentBase& tbase
+        SolidTangentBase& tbase,
+        const std::vector<double>* cell_dT = nullptr,
+        double load_scale = 1.0
     ) const {
         const int64_t n_nc = static_cast<int64_t>(cache.bnd_neumann_cells.size());
+        const bool has_dt = (cell_dT != nullptr && cell_dT->size() >= static_cast<size_t>(mesh.n_cells) &&
+                             mat.alpha_T != 0.0 && load_scale != 0.0);
         tbase.cell_ainv_nl.resize(static_cast<size_t>(n_nc));
         solid_omp_for(n_nc, 512, "SolidNeumannEliminator build_tangent_nl failed", [&](int64_t ic) {
             const int64_t c = cache.bnd_neumann_cells[static_cast<size_t>(ic)];
-            const Mat3 F_c = Mat3::identity() + grad_u[static_cast<size_t>(c)];
+            const size_t sc = static_cast<size_t>(c);
+            const Mat3 F_c = Mat3::identity() + grad_u[sc];
+            const double dT_c = has_dt ? ((*cell_dT)[sc] * load_scale) : 0.0;
             double jac[9][9];
             double inv[9][9];
             nl_detail::assemble_cell_neumann_jacobian_nl(
-                c, mesh, cache, face_mub, mat, material_model, F_c, jac
+                c, mesh, cache, face_mub, mat, material_model, F_c, jac, dT_c
             );
             auto& out = tbase.cell_ainv_nl[static_cast<size_t>(ic)];
             if (nl_detail::invert_9x9(jac, inv, 1e-12, nullptr)) {
@@ -1449,8 +1490,9 @@ struct SolidNeumannEliminator {
                 const size_t sni = static_cast<size_t>(ni);
                 gc = apply_ainv(has_nl_ainv ? tbase->cell_ainv_nl[sni] : cell_ainv[sni], gb);
                 if (use_nl_res) {
+                    const double dT_c = cell_dT[sc] * load_scale;
                     if (!nl_detail::solve_cell_neumann_nl(
-                            c, mesh, cache, face_mub, mat, cfg.material_model, gb, gc)) {
+                            c, mesh, cache, face_mub, mat, cfg.material_model, gb, gc, dT_c)) {
                         local_nl_fail.store(true, std::memory_order_relaxed);
                     }
                 }
@@ -1462,7 +1504,9 @@ struct SolidNeumannEliminator {
             if (use_nl_tan) {
                 wk.stress[sc] = tbase->pk1_tangent_at(sc, gc, mat, cfg.material_model);
             } else if (use_nl_res) {
-                wk.stress[sc] = compute_pk1_stress(Mat3::identity() + gc, mat, cfg.material_model);
+                wk.stress[sc] = compute_pk1_stress(
+                    Mat3::identity() + gc, mat, cfg.material_model, cell_dT[sc] * load_scale
+                );
             } else {
                 const double dT_eff = inc_bc ? (cell_dT[sc] * load_scale) : 0.0;
                 wk.stress[sc] = compute_thermo_elastic_stress(gc, mat, dT_eff);
@@ -1515,10 +1559,14 @@ struct SolidNeumannEliminator {
                     Mat3 sig_b;
                     if (use_nl_tan) {
                         sig_b = (tbase->face_F_dir.size() == snf)
-                            ? nl_detail::pk1_tangent_from_f(tbase->face_F_dir[sf], gbf, mat, cfg.material_model)
+                            ? nl_detail::pk1_tangent_from_f(
+                                tbase->face_F_dir[sf], gbf, mat, cfg.material_model, tbase->dT_at(sp)
+                              )
                             : tbase->pk1_tangent_at(sp, gbf, mat, cfg.material_model);
                     } else if (use_nl_res) {
-                        sig_b = compute_pk1_stress(Mat3::identity() + gbf, mat, cfg.material_model);
+                        sig_b = compute_pk1_stress(
+                            Mat3::identity() + gbf, mat, cfg.material_model, cell_dT[sp] * load_scale
+                        );
                     } else {
                         sig_b = compute_thermo_elastic_stress(
                             gbf, mat, inc_bc ? (cell_dT[sp] * load_scale) : 0.0
@@ -1930,11 +1978,17 @@ inline SolidSolveStats solve_solid_fvm_system(
             true, finite_strain, nullptr, wk, &min_j
         );
     }
+    double max_face_force = 0.0;
+    for (int64_t f = 0; f < mesh.n_faces; ++f) {
+        const size_t sf = static_cast<size_t>(f);
+        max_face_force = std::max(max_face_force, norm(wk.face_trac[sf]) * mesh.faces.area_mag[sf]);
+    }
+    const double r_abs_tol = std::max(1e-13, 1e-13 * max_face_force);
     const double r0 = solid_vec3_l2(wk.res);
     const double scale = (r0 > 1e-30) ? r0 : 1.0;
     stats.min_det_F = min_j;
 
-    if (r0 <= 1e-13) {
+    if (r0 <= r_abs_tol) {
         stats.converged = true;
         stats.rel_res = 0.0;
     } else if (ndof <= 240) {
@@ -1946,7 +2000,7 @@ inline SolidSolveStats solve_solid_fvm_system(
         std::vector<double> rhs(static_cast<size_t>(ndof), 0.0);
 
         for (int iter = 1; iter <= max_newton; ++iter) {
-            tbase.update_nonlinear_state(nc, wk.grad_u, mat, cfg.material_model);
+            tbase.update_nonlinear_state(nc, wk.grad_u, mat, cfg.material_model, &cell_dT, 1.0);
             std::fill(mat_d.begin(), mat_d.end(), 0.0);
             for (int c = 0; c < static_cast<int>(nc); ++c) {
                 for (int dir = 0; dir < 3; ++dir) {
@@ -2073,8 +2127,10 @@ inline SolidSolveStats solve_solid_fvm_system(
 
             for (int iter = 1; iter <= stage_max_it; ++iter) {
                 if (finite_strain) {
-                    tbase.update_nonlinear_state(nc, wk_stage.grad_u, mat, cfg.material_model);
-                    ne_elim.build_tangent_nl(mesh, cache, mat, cfg.material_model, wk_stage.grad_u, tbase);
+                    tbase.update_nonlinear_state(nc, wk_stage.grad_u, mat, cfg.material_model, &cell_dT, lam);
+                    ne_elim.build_tangent_nl(
+                        mesh, cache, mat, cfg.material_model, wk_stage.grad_u, tbase, &cell_dT, lam
+                    );
                     ne_elim.build_dirichlet_face_state(mesh, cache, u_stage, wk_stage.grad_u, lam, tbase);
                 }
                 const double cur_rel = r_prev / scale;
@@ -2086,7 +2142,7 @@ inline SolidSolveStats solve_solid_fvm_system(
                 auto matvec = [&](const std::vector<Vec3>& vin, std::vector<Vec3>& vout) {
                     ne_elim.eval_operator(
                         mesh, cache, mat, cfg, cell_dT, vin, u_old, v_old, a_old,
-                        false, finite_strain, finite_strain ? &tbase : nullptr, wk_t, nullptr, 1.0
+                        false, finite_strain, finite_strain ? &tbase : nullptr, wk_t, nullptr, lam
                     );
                     vout.resize(static_cast<size_t>(nc));
                     solid_omp_for(nc, 2048, "solid tangent negate failed", [&](int64_t c) {

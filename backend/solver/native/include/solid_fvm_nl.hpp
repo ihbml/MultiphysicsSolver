@@ -94,25 +94,29 @@ inline bool solve_9x9(
     return true;
 }
 
-// Consistent PK1 directional derivative dP/dF[F](dF) with base state recomputed from F.
+// Consistent PK1 directional derivative dP/dF[F, dT](dF) with base state recomputed from F.
 inline Mat3 pk1_tangent_from_f(
     const Mat3& F,
     const Mat3& dF,
     const SolidMaterial& mat,
-    int32_t material_model
+    int32_t material_model,
+    double dT = 0.0
 ) noexcept {
     Mat3 s_svk{};
     Mat3 g_inv_t{};
     double ln_j = 0.0;
     if (material_model == SOLID_MAT_SVK) {
         const Mat3 e_gl = 0.5 * (F.transpose() * F - Mat3::identity());
-        s_svk = (2.0 * mat.mu()) * e_gl + Mat3::identity() * (mat.lambda() * e_gl.trace());
+        const double th = (dT != 0.0 && mat.alpha_T != 0.0) ? (mat.beta_T() * dT) : 0.0;
+        s_svk = (2.0 * mat.mu()) * e_gl + Mat3::identity() * (mat.lambda() * e_gl.trace() - th);
     } else if (material_model == SOLID_MAT_NEO_HOOKEAN) {
-        const double j_det = F.det();
+        const double s_th = thermal_stretch(mat, dT);
+        const Mat3 Fe = (s_th == 1.0) ? F : (F * (1.0 / s_th));
+        const double j_det = Fe.det();
         ln_j = std::log((j_det > 1e-12) ? j_det : 1e-12);
-        g_inv_t = F.inv_transpose();
+        g_inv_t = Fe.inv_transpose();
     }
-    return compute_pk1_tangent(F, g_inv_t, ln_j, s_svk, dF, mat, material_model);
+    return compute_pk1_tangent(F, g_inv_t, ln_j, s_svk, dF, mat, material_model, dT);
 }
 
 inline Vec3 neumann_kinv(const Vec3& n_u, double mub, double ke, const Vec3& v) noexcept {
@@ -141,7 +145,8 @@ inline void assemble_cell_neumann_jacobian_nl(
     const SolidMaterial& mat,
     int32_t material_model,
     const Mat3& F_c,
-    double jac[9][9]
+    double jac[9][9],
+    double dT_c = 0.0
 ) noexcept {
     for (int r = 0; r < 9; ++r) {
         for (int j = 0; j < 9; ++j) jac[r][j] = (r == j) ? 1.0 : 0.0;
@@ -154,12 +159,15 @@ inline void assemble_cell_neumann_jacobian_nl(
     double ln_j = 0.0;
     if (material_model == SOLID_MAT_SVK) {
         const Mat3 e_gl = 0.5 * (F_c.transpose() * F_c - Mat3::identity());
-        s_svk = (2.0 * mu) * e_gl + Mat3::identity() * (lam * e_gl.trace());
+        const double th = (dT_c != 0.0 && mat.alpha_T != 0.0) ? (mat.beta_T() * dT_c) : 0.0;
+        s_svk = (2.0 * mu) * e_gl + Mat3::identity() * (lam * e_gl.trace() - th);
     } else if (material_model == SOLID_MAT_NEO_HOOKEAN) {
-        const double j_det = F_c.det();
+        const double s_th = thermal_stretch(mat, dT_c);
+        const Mat3 Fe = (s_th == 1.0) ? F_c : (F_c * (1.0 / s_th));
+        const double j_det = Fe.det();
         const double j_safe = (j_det > 1e-12) ? j_det : 1e-12;
         ln_j = std::log(j_safe);
-        g_inv_t = F_c.inv_transpose();
+        g_inv_t = Fe.inv_transpose();
     }
 
     int64_t b = 0, e = 0;
@@ -168,7 +176,7 @@ inline void assemble_cell_neumann_jacobian_nl(
         for (int q = 0; q < 3; ++q) {
             Mat3 E = Mat3::zero();
             E(r, q) = 1.0;
-            const Mat3 dP = compute_pk1_tangent(F_c, g_inv_t, ln_j, s_svk, E, mat, material_model);
+            const Mat3 dP = compute_pk1_tangent(F_c, g_inv_t, ln_j, s_svk, E, mat, material_model, dT_c);
             const int col_idx = 3 * r + q;
             for (int64_t k = b; k < e; ++k) {
                 const size_t sk = static_cast<size_t>(k);
@@ -201,10 +209,11 @@ inline Mat3 eval_cell_neumann_phi(
     const SolidMaterial& mat,
     int32_t material_model,
     const Mat3& gb,
-    const Mat3& gc
+    const Mat3& gc,
+    double dT_c = 0.0
 ) noexcept {
     const double ke = mat.ke();
-    const Mat3 p_cur = compute_pk1_stress(Mat3::identity() + gc, mat, material_model);
+    const Mat3 p_cur = compute_pk1_stress(Mat3::identity() + gc, mat, material_model, dT_c);
     Mat3 phi = gc - gb;
     int64_t b = 0, e = 0;
     mesh.cell_faces.row_bounds(c, b, e);
@@ -232,10 +241,11 @@ inline bool solve_cell_neumann_nl(
     const SolidMaterial& mat,
     int32_t material_model,
     const Mat3& gb,
-    Mat3& gc_io
+    Mat3& gc_io,
+    double dT_c = 0.0
 ) noexcept {
     const double gb_norm = gb.frob_norm();
-    const double scale = std::max(gb_norm, 1.0);
+    const double scale = std::max({gb_norm, (dT_c != 0.0) ? std::abs(mat.alpha_T * dT_c) : 0.0, 1.0});
     const double tol_phi = 1e-13 * scale;
     const double j_floor = (material_model == SOLID_MAT_NEO_HOOKEAN) ? 1e-8 : 1e-4;
 
@@ -243,7 +253,7 @@ inline bool solve_cell_neumann_nl(
         gc_io = Mat3::zero();
     }
 
-    Mat3 phi = eval_cell_neumann_phi(c, mesh, cache, face_mub, mat, material_model, gb, gc_io);
+    Mat3 phi = eval_cell_neumann_phi(c, mesh, cache, face_mub, mat, material_model, gb, gc_io, dT_c);
     double r_phi = phi.frob_norm();
     if (!std::isfinite(r_phi)) return false;
     if (r_phi <= tol_phi) return true;
@@ -253,7 +263,7 @@ inline bool solve_cell_neumann_nl(
     double dvec[9];
     for (int it = 0; it < 16; ++it) {
         const Mat3 F_c = Mat3::identity() + gc_io;
-        assemble_cell_neumann_jacobian_nl(c, mesh, cache, face_mub, mat, material_model, F_c, jac);
+        assemble_cell_neumann_jacobian_nl(c, mesh, cache, face_mub, mat, material_model, F_c, jac, dT_c);
         mat3_to_vec9(phi * (-1.0), rhs);
         if (!solve_9x9(jac, rhs, dvec, 1e-12)) return false;
         const Mat3 dg = mat3_from_vec9(dvec);
@@ -267,7 +277,7 @@ inline bool solve_cell_neumann_nl(
             gc_cand = gc_io + dg * step;
             const double j_cand = (Mat3::identity() + gc_cand).det();
             if (std::isfinite(j_cand) && j_cand > j_floor) {
-                phi_cand = eval_cell_neumann_phi(c, mesh, cache, face_mub, mat, material_model, gb, gc_cand);
+                phi_cand = eval_cell_neumann_phi(c, mesh, cache, face_mub, mat, material_model, gb, gc_cand, dT_c);
                 r_cand = phi_cand.frob_norm();
                 if (std::isfinite(r_cand) && (r_cand < r_phi || r_cand <= tol_phi)) {
                     accepted = true;

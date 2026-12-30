@@ -208,6 +208,11 @@ class RadiationChtSolver:
         k_arr = np.ascontiguousarray(cell_kappa, dtype=np.float64) if cell_kappa is not None else None
         reg_arr = np.ascontiguousarray(cell_region, dtype=np.int32) if cell_region is not None else arrs["cell_regions"]
         qv_arr = np.ascontiguousarray(cell_q_vol, dtype=np.float64) if cell_q_vol is not None else None
+        if qv_arr is not None:
+            if qv_arr.ndim != 1 or qv_arr.size != nc:
+                raise ValueError(f"cell_q_vol must be 1D of length {nc}, got shape {qv_arr.shape}")
+            if not np.all(np.isfinite(qv_arr)):
+                raise ValueError("cell_q_vol contains non-finite values")
         mf_arr = np.ascontiguousarray(face_mass_flux, dtype=np.float64) if face_mass_flux is not None else None
         eps_arr = np.ascontiguousarray(patch_emissivity, dtype=np.float64) if patch_emissivity is not None else None
         sp_arr = np.ascontiguousarray(patch_specularity, dtype=np.float64) if patch_specularity is not None else None

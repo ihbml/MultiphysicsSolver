@@ -304,7 +304,12 @@ int32_t run_radiation_cht_impl(
     std::vector<double> temp(t_io, t_io + nc), g_rad(nc, 0.0);
     if (g_io) std::copy(g_io, g_io + nc, g_rad.begin());
     std::vector<double> q_vol(nc, 0.0), mdot(nf, 0.0), cp_cell(nc, cfg.cp > 0.0 ? cfg.cp : 1005.0);
-    if (cell_q_vol) std::copy(cell_q_vol, cell_q_vol + nc, q_vol.begin());
+    if (cell_q_vol) {
+        for (size_t i = 0; i < nc; ++i) {
+            if (!std::isfinite(cell_q_vol[i])) throw std::invalid_argument("non-finite cell_q_vol");
+            q_vol[i] = cell_q_vol[i];
+        }
+    }
     if (face_mass_flux) {
         for (int64_t f = 0; f < n_faces; ++f) {
             mdot[static_cast<size_t>(f)] = face_mass_flux[mesh.faces.orig_face_id[static_cast<size_t>(f)]];
@@ -368,95 +373,22 @@ int32_t run_radiation_cht_impl(
     const double r_contact = (ccfg.r_contact > 0.0) ? ccfg.r_contact : 0.0;
     const bool rad_coupled = (ccfg.enable_radiation_coupling != 0) && (rcfg.model == RAD_P1 || rcfg.model == RAD_FVDOM);
 
-    // Precompute interface face list & boundary face temperature estimates for accurate multi-region WLS gradients
-    std::vector<double> iface_tf_p(nf, 300.0), iface_tf_n(nf, 300.0);
     auto compute_grad_t = [&](int32_t reg_filter) {
-        auto bc_ev = [&](int64_t f, double v_i, double& ov) -> ops::ScalarBcKind {
-            const int32_t pi = mesh.faces.patch_idx[static_cast<size_t>(f)];
-            if (pi < 0) return ops::ScalarBcKind::internal;
-            const auto& pbc = pm.patches[static_cast<size_t>(pi)];
-            if (pbc.bc_type == BC_EMPTY) return ops::ScalarBcKind::empty;
-            if (pbc.bc_type == BC_SYMMETRY || pbc.t_bc_type == TBC_ZERO_GRADIENT) return ops::ScalarBcKind::neumann_zero;
-            if (pbc.t_bc_type == TBC_FIXED_VALUE) { ov = pbc.t_val; return ops::ScalarBcKind::dirichlet; }
-            ov = v_i;
-            return ops::ScalarBcKind::neumann_zero;
-        };
-        return ops::compute_gradients_wls(mesh, temp, bc_ev, region.data(), reg_filter);
+        return rad::compute_region_grad_t_limited(mesh, pm, region, reg_filter, k_mat, temp, r_contact);
     };
 
     auto same_reg_face_terms = [&](int64_t f, bool use_grad, const std::vector<Vec3>& gT,
                                    double& D_star, double& deferred, double& mf_p, double& mf_n) noexcept {
-        const size_t sf = static_cast<size_t>(f);
-        const int64_t P = mesh.faces.owner[sf], N = mesh.faces.neighbor[sf];
-        const Vec3 dPN = mesh.cell(N) - mesh.cell(P), Sf = mesh.farea(f);
-        const double d2 = (std::max)(norm2(dPN), 1e-30);
-        const double wN = mesh.faces.beta[sf], wP = 1.0 - wN;
-        const rad::SymMat3 Kf = rad::harmonic_tensor_avg(k_mat[static_cast<size_t>(P)], k_mat[static_cast<size_t>(N)], wN, wP);
-        const Vec3 Sf_star = Kf.mul(Sf);
-        D_star = (std::max)(dot(Sf_star, dPN) / d2, 0.05 * (norm(Sf_star) / std::sqrt(d2)));
-        const Vec3 Tf_star = Sf_star - D_star * dPN;
-        deferred = use_grad ? (-dot(gT[static_cast<size_t>(P)] * wP + gT[static_cast<size_t>(N)] * wN, Tf_star)) : 0.0;
-        const double mf = mdot[sf];
-        const double cpf = wP * cp_cell[static_cast<size_t>(P)] + wN * cp_cell[static_cast<size_t>(N)];
-        mf_p = (std::max)(0.0, mf) * cpf;
-        mf_n = (std::min)(0.0, mf) * cpf;
+        rad::eval_same_reg_face_terms(mesh, k_mat, mdot, cp_cell, temp, f, use_grad, gT, D_star, deferred, mf_p, mf_n);
     };
 
     auto interface_face_terms = [&](int64_t f, bool use_grad, const std::vector<Vec3>& gT,
                                     double& U_PN, double& corr_PN) noexcept {
-        const size_t sf = static_cast<size_t>(f);
-        const int64_t P = mesh.faces.owner[sf], N = mesh.faces.neighbor[sf];
-        const Vec3 xf = mesh.fcenter(f), Sf = mesh.farea(f);
-        const double Af = (std::max)(mesh.faces.area_mag[sf], 1e-30);
-        const Vec3 dPf = xf - mesh.cell(P), dNf = xf - mesh.cell(N);
-        const double dp2 = (std::max)(norm2(dPf), 1e-30), dn2 = (std::max)(norm2(dNf), 1e-30);
-        const Vec3 sP = k_mat[static_cast<size_t>(P)].mul(Sf), sN = k_mat[static_cast<size_t>(N)].mul(-Sf);
-        const double G_P = (std::max)(dot(sP, dPf) / dp2, 0.05 * (norm(sP) / std::sqrt(dp2)));
-        const double G_N = (std::max)(dot(sN, dNf) / dn2, 0.05 * (norm(sN) / std::sqrt(dn2)));
-        const Vec3 ts_P = sP - G_P * dPf, ts_N = sN - G_N * dNf;
-        U_PN = 1.0 / (1.0 / (std::max)(G_P, 1e-30) + r_contact / Af + 1.0 / (std::max)(G_N, 1e-30));
-        const double cP = use_grad ? (dot(gT[static_cast<size_t>(P)], ts_P) / G_P) : 0.0;
-        const double cN = use_grad ? (dot(gT[static_cast<size_t>(N)], ts_N) / G_N) : 0.0;
-        corr_PN = cP + cN;
+        rad::eval_interface_face_terms(mesh, k_mat, temp, r_contact, f, use_grad, gT, U_PN, corr_PN);
     };
 
     auto outer_bdy_terms = [&](int64_t f, bool use_grad, const std::vector<Vec3>& gT, double& d_add, double& r_add) noexcept {
-        const size_t sf = static_cast<size_t>(f);
-        const int32_t pi = mesh.faces.patch_idx[sf];
-        d_add = 0.0; r_add = 0.0;
-        if (pi < 0) return;
-        const auto& pbc = pm.patches[static_cast<size_t>(pi)];
-        const int64_t P = mesh.faces.owner[sf];
-        // Upwind convective boundary flux in non-conservative bounded form (div(phi,T) - Sp(div(phi),T)):
-        // outflow contributes 0; inflow contributes (-mf)*cp*(T_P - T_in).
-        if (pbc.bc_type != BC_EMPTY && pbc.bc_type != BC_SYMMETRY) {
-            const double mf = mdot[sf];
-            const double cp_p = cp_cell[static_cast<size_t>(P)];
-            if (mf < 0.0) {
-                const double t_in = (pbc.t_bc_type == TBC_FIXED_VALUE)
-                                        ? pbc.t_val
-                                        : ((cfg.t_ref > 1.0) ? cfg.t_ref : 300.0);
-                d_add += (-mf) * cp_p;
-                r_add += (-mf) * cp_p * t_in;
-            }
-        }
-        if (pbc.bc_type == BC_EMPTY || pbc.bc_type == BC_SYMMETRY || pbc.t_bc_type == TBC_ZERO_GRADIENT) return;
-        const double Af = mesh.faces.area_mag[sf];
-        if (pbc.t_bc_type == TBC_FIXED_FLUX) { r_add += pbc.q_val * Af; return; }
-        const Vec3 dPf = mesh.fcenter(f) - mesh.cell(P), Sf = mesh.farea(f);
-        const double d2 = (std::max)(norm2(dPf), 1e-30);
-        const Vec3 Sf_star = k_mat[static_cast<size_t>(P)].mul(Sf);
-        const double Dw = (std::max)(dot(Sf_star, dPf) / d2, 0.05 * (norm(Sf_star) / std::sqrt(d2)));
-        const double Cnon = use_grad ? (-dot(gT[static_cast<size_t>(P)], Sf_star - Dw * dPf)) : 0.0;
-        if (pbc.t_bc_type == TBC_FIXED_VALUE) {
-            d_add += Dw;
-            r_add += Dw * pbc.t_val - Cnon;
-        } else if (pbc.t_bc_type == TBC_ROBIN_CHT) {
-            const double ha = (std::max)(pbc.q_val, 0.0) * Af;
-            const double geff = (Dw * ha) / (std::max)(Dw + ha, 1e-30);
-            d_add += geff;
-            r_add += geff * pbc.t_val - (geff / (std::max)(Dw, 1e-30)) * Cnon;
-        }
+        rad::eval_outer_bdy_terms(mesh, pm, k_mat, mdot, cp_cell, temp, cfg.t_ref, f, use_grad, gT, d_add, r_add);
     };
 
     const int max_cht = (ccfg.max_cht_iters > 0) ? ccfg.max_cht_iters : 35;
